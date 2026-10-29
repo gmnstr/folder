@@ -221,6 +221,12 @@ pub enum ProjectionError {
     Unaccounted(MsgId),
     /// The accepted projection points at a block that no longer exists.
     DanglingCover { msg: MsgId, block: BlockId },
+    /// The accepted projection claims a block that does not represent this
+    /// message, so the claim could not have passed acceptance.
+    CoverNotInBlock { msg: MsgId, block: BlockId },
+    /// The accepted projection carries a disposition for a message outside the
+    /// committed binding.
+    UnboundAccounting { msg: MsgId },
     /// The accepted projection is internally contradictory.
     Contradictory(MsgId),
 }
@@ -371,11 +377,18 @@ impl Kernel {
         Ok(kernel)
     }
 
-    /// Load-time check of the accepted projection: internal consistency only.
-    /// Gaps are legal (a rewrite can invalidate coverage and demand fresh
-    /// planning), but a dangling cover or a contradictory entry is never legal.
+    /// Load-time check of the accepted projection: internal consistency *and* the
+    /// same coverage predicate acceptance applies. Gaps are legal (a rewrite can
+    /// invalidate coverage and demand fresh planning), but a dangling cover, a
+    /// cover by a block that does not represent the message, a disposition for a
+    /// message outside the committed binding, or a contradictory entry is never
+    /// legal — a durable record that could not have been accepted proves damage.
     fn check_accounting_state(&self) -> Result<(), ProjectionError> {
+        let bound: BTreeSet<MsgId> = self.state.binding.items.iter().map(|m| m.id).collect();
         for (msg, accounted) in &self.state.accounting {
+            if !bound.contains(msg) {
+                return Err(ProjectionError::UnboundAccounting { msg: *msg });
+            }
             if accounted.retain && accounted.omit.is_some() {
                 return Err(ProjectionError::Contradictory(*msg));
             }
@@ -389,6 +402,9 @@ impl Kernel {
                         return Err(ProjectionError::DanglingCover { msg: *msg, block })
                     }
                     Some(_) => {}
+                }
+                if !self.transitive_sources(block).contains(msg) {
+                    return Err(ProjectionError::CoverNotInBlock { msg: *msg, block });
                 }
             }
         }

@@ -22,8 +22,8 @@ provider delivery, no filesystem code.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `test result: ok. 51 passed; 0
-failed` (library 0 tests, one integration binary with 51).
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `test result: ok. 58 passed; 0
+failed` (library 0 tests, one integration binary with 58).
 
 All tests live in ONE integration binary, `tests/conformance.rs`, and need no
 files outside this directory, so the compiled binary is self-contained:
@@ -37,7 +37,7 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 ## Mutation check (do the tests discriminate?)
 
 `./mutants.sh` disables exactly one guard at a time, runs the suite, prints the
-catching tests, and restores `src/` from a pristine copy. Observed: **21/21
+catching tests, and restores `src/` from a pristine copy. Observed: **26/26
 mutants killed**, no survivor:
 
 | mutant | disabled guard | caught by |
@@ -63,6 +63,11 @@ mutants killed**, no survivor:
 | M19 | rejected reconciliation still journals | `a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing` |
 | M20 | reconcile forgets accepted accounting | `a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap` |
 | M21 | accept drops coverage accounting | many (it breaks the accepted-projection invariant) |
+| M22 | accept publishes the kernel before the durability gate | `host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel` |
+| M23 | reconcile publishes the kernel before the durability gate | `host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel` |
+| M24 | load skips the coverage predicate | `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message` |
+| M25 | load accepts accounting outside the binding | `recovery_rejects_accounting_for_a_message_outside_the_binding` |
+| M26 | recovery skips the history/binding check | `recovery_rejects_a_history_that_contradicts_the_committed_binding`, `recovery_rejects_a_history_that_is_shorter_than_the_committed_binding` |
 
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
@@ -183,6 +188,22 @@ complete state per boundary — never a hybrid
 (`crash_at_every_record_boundary_recovers_exactly_one_complete_state` covers all
 eight record boundaries of a log with three accepted commits).
 
+The commit boundary is all-or-nothing across both layers. Acceptance and
+reconciliation mutate a *staged* kernel copy and publish it only after the gate
+has appended both records, so a rejected gate (a log that does not end at the
+kernel's revision, i.e. a commit decision lost by the medium) leaves the
+in-memory kernel byte-identical and the log unextended
+(`host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel`,
+`host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel`).
+This is what makes "restart yields exactly one complete state" true even when the
+process keeps running after a failed write: the publish rule keeps the two layers
+equal in memory, and the recovery rule (a tail payload whose commit decision never
+landed is an uncommitted candidate and is discarded) keeps them equal across a
+medium that loses the second record. Either rule alone would be enough to leave a
+gap; together they are what the invariant rests on. Here the medium is an
+infallible in-memory `Vec`, so the gate cannot fail *between* its two pushes —
+which is a property of this prototype, not of a real disk.
+
 **What this does not establish:** per-record atomicity is *assumed*, not
 achieved. There is no `fsync`, no `rename`, no O_DIRECT, no device cache
 behaviour, no torn-sector reasoning, no checksum, no authentication, no DB
@@ -214,13 +235,23 @@ prototype deliberately does not make.
   (`documented_boundary_cross_store_refs_collide_without_a_store_id`). Isolating
   stores, imports, backups or rollbacks requires a durable `StoreId` folded into
   every epoch and view id; that is not modelled here and must not be assumed.
+  Both open gaps (store identity, view fencing) are evaluated with options,
+  estimates and proposed contract wording in
+  [`docs/store-identity-and-view-fencing.md`](docs/store-identity-and-view-fencing.md).
 - `Host::reconcile` records a rewrite transition durably. A reconciliation attempt
   before a rewrite is a *verdict*, not a durability failure: it returns
   `Reconciliation::Rejected(NotARewrite)` with `None` and writes no journal record
   (`a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing`).
-- Recovery validates the committed projection: a record whose accounting points at
-  a block the payload no longer contains fails closed at load
-  (`recovery_rejects_a_committed_projection_that_dangles`).
+- Recovery validates the committed projection against the same predicate
+  acceptance applies: a record whose accounting points at a block the payload no
+  longer contains, claims a block that does not (transitively) represent the
+  message, or carries a disposition for a message outside the committed binding
+  fails closed at load
+  (`recovery_rejects_a_committed_projection_that_dangles`,
+  `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message`,
+  `recovery_rejects_accounting_for_a_message_outside_the_binding`). Gaps stay
+  legal: a rewrite that invalidated coverage still recovers and still reports the
+  gap (`recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap`).
 
 ## Layout
 

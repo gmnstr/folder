@@ -4,7 +4,7 @@
 //! compiled test binary can be executed directly by a reviewer without cargo.
 
 use acp_txn::history::{Authored, GroupError, History};
-use acp_txn::journal::{Host, Kind, RecoverError};
+use acp_txn::journal::{DurabilityError, Host, HostError, Kind, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, Kernel, OmitReason, Op, Prepared,
     Accounted, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation, State, View, ViewError,
@@ -1299,5 +1299,232 @@ fn recovery_rejects_a_committed_projection_that_dangles() {
     assert_eq!(
         Host::recover(h.clone(), log).unwrap_err(),
         RecoverError::InvalidState(Fault::Projection(ProjectionError::DanglingCover { msg: MsgId(1), block }))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// host durability gate is all-or-nothing across kernel and log
+// ---------------------------------------------------------------------------
+
+/// A failed durability gate must not leave the in-memory kernel ahead of the log.
+#[test]
+fn host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel() {
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1)];
+    let p = host
+        .kernel
+        .prepare(&h, def(1, v, vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids)))
+        .unwrap();
+    host.accept(&p).unwrap();
+    assert_eq!(host.kernel.state().commit_rev, CommitRev(1));
+
+    // Crash damage: the commit decision for revision 1 never reached the medium,
+    // so the log ends at commit 0 while the kernel still believes it is at 1.
+    host.log.records.pop();
+
+    // A second proposal, prepared against a fresh view (view allocation itself is
+    // ordinary in-memory progress, so the reference snapshot is taken after it).
+    let v2 = host.kernel.issue_view(&h).unwrap();
+    let ids2 = vec![MsgId(2)];
+    let p2 = host
+        .kernel
+        .prepare(&h, def(2, v2, vec![fold(host.kernel.view(v2).unwrap(), &ids2, vec![], "s")], cover_with(&h, &ids2)))
+        .unwrap();
+    let before = snapshot(&host.kernel);
+    let log_before = host.log.clone();
+    assert_eq!(
+        host.accept(&p2).unwrap_err(),
+        HostError::NotDurable(DurabilityError::NotNextCommit { last: 0, candidate: 2 })
+    );
+
+    // All-or-nothing: no record was appended, and the kernel is byte-identical to
+    // the state it had before the rejected call, so it cannot be a commit ahead.
+    assert_eq!(
+        host.kernel.state().commit_rev,
+        before.commit_rev,
+        "the in-memory kernel advanced past the durable log"
+    );
+    assert_eq!(snapshot(&host.kernel), before, "a failed durability gate rolls the in-memory kernel back");
+    assert_eq!(host.log, log_before, "a failed durability gate appends nothing");
+}
+
+/// The same all-or-nothing rule on the rewrite path.
+#[test]
+fn host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel() {
+    let mut h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1)];
+    let p = host
+        .kernel
+        .prepare(&h, def(1, v, vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids)))
+        .unwrap();
+    host.accept(&p).unwrap();
+    host.log.records.pop(); // the commit decision for revision 1 was lost
+
+    let authored = h.carry_all();
+    h.rewrite(&authored).unwrap();
+    host.history = h.clone();
+    let before = snapshot(&host.kernel);
+    let log_before = host.log.clone();
+
+    assert_eq!(
+        host.reconcile().unwrap_err(),
+        HostError::NotDurable(DurabilityError::NotNextCommit { last: 0, candidate: 2 })
+    );
+
+    assert_eq!(
+        host.kernel.state().epoch,
+        before.epoch,
+        "the in-memory kernel moved into the new epoch without a durable record"
+    );
+    assert_eq!(snapshot(&host.kernel), before, "a failed durability gate rolls the in-memory kernel back");
+    assert_eq!(host.log, log_before, "a failed durability gate appends nothing");
+}
+
+// ---------------------------------------------------------------------------
+// load-time projection enforces the accept-time coverage predicate
+// ---------------------------------------------------------------------------
+
+/// Recovery must reject a cover that names a block which does not represent the message.
+#[test]
+fn recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message() {
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1), MsgId(2)];
+    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
+    let p = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &ids))).unwrap();
+    host.accept(&p).unwrap();
+    let block = *host.kernel.state().blocks.keys().next().unwrap();
+    assert!(host.kernel.projection().unwrap().is_some());
+
+    // Forge the committed record: message 3 is now claimed as covered by the
+    // block. The block exists and shares the epoch, but its sources are only
+    // messages 1 and 2 — the claim is false and must not survive a restart.
+    let mut log = host.log.clone();
+    for r in log.records.iter_mut() {
+        if let Kind::Payload { state } = &mut r.kind {
+            if let Some(a) = state.accounting.get_mut(&MsgId(3)) {
+                *a = Accounted { retain: false, cover: Some(block), omit: None };
+            }
+        }
+    }
+    assert_eq!(
+        Host::recover(h.clone(), log).unwrap_err(),
+        RecoverError::InvalidState(Fault::Projection(ProjectionError::CoverNotInBlock { msg: MsgId(3), block }))
+    );
+}
+
+/// Recovery must reject accounting for a message the committed binding does not hold.
+#[test]
+fn recovery_rejects_accounting_for_a_message_outside_the_binding() {
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1), MsgId(2)];
+    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
+    let p = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &ids))).unwrap();
+    host.accept(&p).unwrap();
+
+    // Forge a stale disposition for a message that no longer exists in the
+    // committed binding: the projection is a disposition of *the* binding.
+    let mut log = host.log.clone();
+    for r in log.records.iter_mut() {
+        if let Kind::Payload { state } = &mut r.kind {
+            if !state.accounting.is_empty() {
+                state.accounting.insert(MsgId(99), Accounted { retain: true, cover: None, omit: None });
+            }
+        }
+    }
+    assert_eq!(
+        Host::recover(h.clone(), log).unwrap_err(),
+        RecoverError::InvalidState(Fault::Projection(ProjectionError::UnboundAccounting { msg: MsgId(99) }))
+    );
+}
+
+/// Positive control: pinned coverage and a legal post-rewrite gap both still recover.
+#[test]
+fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
+    let mut h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1), MsgId(2)];
+    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
+    let dispositions =
+        vec![Disposition::pinned_cover(MsgId(1), 0), Disposition::cover(MsgId(2), 0), Disposition::retain(MsgId(3))];
+    let p = host.kernel.prepare(&h, def(1, v, ops, dispositions)).unwrap();
+    host.accept(&p).unwrap();
+    let block = *host.kernel.state().blocks.keys().next().unwrap();
+    let projection = host.kernel.projection().unwrap().unwrap();
+    assert_eq!(
+        projection[0].accounted,
+        Accounted { retain: true, cover: Some(block), omit: None },
+        "retained and covered at once is legal"
+    );
+
+    // A retained-and-covered entry, and coverage of a message the block really
+    // represents, are exactly what recovery must accept.
+    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    assert_eq!(restarted.kernel.projection().unwrap(), Some(projection), "pinned coverage survives recovery");
+
+    // Same raw identity, changed content: the block's source binding is broken,
+    // so coverage lapses into an explicit, legal gap that must be re-planned.
+    let authored = vec![
+        Authored::carry(&h.items()[0]),
+        Authored { carry: Some(MsgId(2)), content: "edited text".to_string(), group: None },
+        Authored::carry(&h.items()[2]),
+    ];
+    h.rewrite(&authored).unwrap();
+    host.history = h.clone();
+    let (outcome, durable) = host.reconcile().unwrap();
+    assert!(matches!(outcome, Reconciliation::Reconciled { .. }));
+    assert_eq!(durable, Some(CommitRev(2)));
+
+    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    assert_eq!(
+        restarted.kernel.projection(),
+        Err(ProjectionError::Unaccounted(MsgId(2))),
+        "a legal gap still recovers; only a false coverage claim is rejected"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Recovery validates the supplied history against the committed binding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn recovery_rejects_a_history_that_contradicts_the_committed_binding() {
+    let host = Host::bootstrap(hist(3)).unwrap();
+    let log = host.log.clone();
+
+    // Same identities and order, different contents: a substituted or drifted
+    // history. The durable binding names the original bytes, so recovery must
+    // refuse the pairing rather than hand back two disagreeing authorities.
+    let mut drifted = History::new();
+    for i in 0..3 {
+        drifted.append(format!("DIFFERENT {}", i + 1));
+    }
+    let err = Host::recover(drifted, log.clone()).unwrap_err();
+    assert!(
+        matches!(err, RecoverError::InvalidState(Fault::Bind(BindError::PrefixDiverged { at: 0 }))),
+        "recovery must reject a history that diverges from the committed binding, got {err:?}"
+    );
+
+    // The same log with the history it was bound to still recovers.
+    let replay = Host::bootstrap(hist(3)).unwrap();
+    assert_eq!(replay.log, log, "bootstrap is deterministic for the same history");
+    assert!(Host::recover(hist(3), log).is_ok(), "the bound history must still recover");
+}
+
+#[test]
+fn recovery_rejects_a_history_that_is_shorter_than_the_committed_binding() {
+    let host = Host::bootstrap(hist(3)).unwrap();
+    let err = Host::recover(hist(2), host.log.clone()).unwrap_err();
+    assert!(
+        matches!(err, RecoverError::InvalidState(Fault::Bind(BindError::Truncated { .. }))),
+        "a history shorter than the committed binding cannot certify the store, got {err:?}"
     );
 }

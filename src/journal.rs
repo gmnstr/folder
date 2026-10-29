@@ -236,15 +236,23 @@ impl Host {
 
     /// Restart: the kernel is a function of recovered durable records only. The
     /// in-memory kernel that may have been ahead is discarded, not trusted.
+    ///
+    /// The supplied history is checked against the committed binding before the
+    /// pair is returned: a host that recovers with a different history than the
+    /// one the last commit was bound to would otherwise hold two disagreeing
+    /// authorities until its first mutation failed. Recovery reports that as an
+    /// invalid state instead.
     pub fn recover(history: History, log: Log) -> Result<Host, RecoverError> {
         let kernel = Log::recovered_kernel(&log)?;
+        kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
         Ok(Host { kernel, history, log })
     }
 
-    /// The durability gate. The in-memory kernel already mutated; only after
-    /// both records are appended does the binding become durable. A failed gate
-    /// leaves the durable binding untouched, and restart yields exactly one
-    /// complete state.
+    /// The durability gate. The caller mutates a staged kernel copy and publishes
+    /// it only after this returns `Ok`, so only after both records are appended
+    /// does the binding become durable. A failed gate therefore leaves both the
+    /// durable binding and the in-memory kernel untouched, and restart yields
+    /// exactly one complete state.
     fn durably_record(&mut self, candidate: &State) -> Result<CommitRev, DurabilityError> {
         let last = self.log.last_commit_rev().ok_or(DurabilityError::NoCommittedState)?;
         let next = last.0 + 1;
@@ -257,13 +265,20 @@ impl Host {
     }
 
     /// Accept, then persist. `None` means nothing new became durable.
+    ///
+    /// All-or-nothing across both layers: the kernel accepts into a staged copy
+    /// and is only published once the durability gate has appended its records,
+    /// so a gate failure can never leave the in-memory kernel a commit ahead of
+    /// the log.
     pub fn accept(&mut self, prepared: &Prepared) -> Result<(AcceptOutcome, Option<CommitRev>), HostError> {
         let before = self.kernel.state().commit_rev;
-        let outcome = self.kernel.accept(&self.history, prepared)?;
-        if self.kernel.state().commit_rev == before {
+        let mut staged = self.kernel.clone();
+        let outcome = staged.accept(&self.history, prepared)?;
+        if staged.state().commit_rev == before {
             return Ok((outcome, None));
         }
-        let durable = self.durably_record(&self.kernel.state().clone())?;
+        let durable = self.durably_record(staged.state())?;
+        self.kernel = staged;
         Ok((outcome, Some(durable)))
     }
 
@@ -272,11 +287,13 @@ impl Host {
     /// opened a new epoch) is reported as such and writes nothing to the journal:
     /// it is not a durability failure.
     pub fn reconcile(&mut self) -> Result<(Reconciliation, Option<CommitRev>), HostError> {
-        let outcome = self.kernel.reconcile(&self.history);
+        let mut staged = self.kernel.clone();
+        let outcome = staged.reconcile(&self.history);
         if matches!(outcome, Reconciliation::Rejected(_)) {
             return Ok((outcome, None));
         }
-        let durable = self.durably_record(&self.kernel.state().clone())?;
+        let durable = self.durably_record(staged.state())?;
+        self.kernel = staged;
         Ok((outcome, Some(durable)))
     }
 }

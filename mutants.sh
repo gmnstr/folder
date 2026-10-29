@@ -97,6 +97,21 @@ run_mutant "M12-payload-without-commit-ok" journal.rs \
 run_mutant "M19-reconciliation-rejection-writes" journal.rs \
   'if matches!(outcome, Reconciliation::Rejected(_)) {' '        if false {'
 
+# --- review repair: durability gate atomicity, load-time coverage predicate ---
+run_mutant "M22-accept-publishes-kernel-before-durability-gate" journal.rs \
+  '        let outcome = staged.accept(&self.history, prepared)?;' \
+  '        let outcome = staged.accept(&self.history, prepared)?; self.kernel = staged.clone();'
+run_mutant "M23-reconcile-publishes-kernel-before-durability-gate" journal.rs \
+  '        let outcome = staged.reconcile(&self.history);' \
+  '        let outcome = staged.reconcile(&self.history); self.kernel = staged.clone();'
+run_mutant "M24-load-skips-coverage-predicate" kernel.rs \
+  '                if !self.transitive_sources(block).contains(msg) {' '                if false {'
+run_mutant "M25-load-accepts-accounting-outside-binding" kernel.rs \
+  '            if !bound.contains(msg) {' '            if false {'
+run_mutant "M26-recover-skips-binding-check" journal.rs \
+  'kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
+  '        let _ = &history;'
+
 restore
 echo "--- restored ---"
 cargo test --test conformance 2>&1 | grep -E "^test result:"

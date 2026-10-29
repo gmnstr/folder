@@ -2,8 +2,8 @@
 
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
-1459 lines of library code, 1303 lines of tests, std-only)
-Evidence depth: 51 executable conformance tests + 21/21 killed mutants.
+1492 lines of library code, 1530 lines of tests, std-only)
+Evidence depth: 58 executable conformance tests + 26/26 killed mutants.
 
 Short verdict: **the transactional core of the contract is implementable as
 specified and the contract's claims C1–C6 survive unmodified in spirit.** Seven
@@ -57,7 +57,10 @@ and two failure classes the contract does not name turned out to be
 5. **Durability is a separate layer, not part of acceptance.** The kernel performs
    an in-memory state transition; the host appends `Payload` then `Commit` records
    and only then reports a receipt. This keeps §4's "acceptance ≠ persistence"
-   honest and makes crash recovery a property of the host, not of the kernel.
+   honest and makes crash recovery a property of the host, not of the kernel. The
+   separation must not leak the other way: the host publishes the mutated kernel
+   only after the gate succeeds, so a failed append cannot leave an accepted-looking
+   in-memory state with no durable record behind it (see §7).
 6. **Group immutability is a hard boundary.** A published group is complete:
    `append_grouped` refuses to extend it (`GroupError::GroupExtended`), and
    `check_binding` detects growth structurally if a host bypasses the API
@@ -93,6 +96,19 @@ and two failure classes the contract does not name turned out to be
   commit record for a different revision must be rejected
   (`missing_payload_or_swapped_payloads_are_rejected`), otherwise a swapped
   payload commits state that was never decided.
+- **The commit boundary must be atomic across layers, not just across records.**
+  "Append payload then commit" says nothing about what happens to the in-memory
+  kernel when the append fails. Mutating it first and persisting second leaves a
+  live kernel one commit ahead of its own log, and every later attempt then fails
+  the next-revision gate (`host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel`,
+  mutant M22).
+- **Load must re-prove what acceptance proved.** A durable projection that could
+  not have been accepted — coverage by a block that does not represent the
+  message, or a disposition for a message outside the committed binding — is
+  evidence of damage, not state to trust. Recovering it would make the restart
+  path weaker than the live path, and `projection()` would report a coverage claim
+  no block supports (`recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message`,
+  `recovery_rejects_accounting_for_a_message_outside_the_binding`, mutants M24/M25).
 
 ## 4. Discriminating evidence
 
@@ -100,10 +116,10 @@ Commands (exact):
 
 ```
 cargo test
-# test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+# test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 21 mutants, 21 killed, 0 survivors, 0 compile failures
+# 25 mutants, 25 killed, 0 survivors, 0 compile failures
 ```
 
 The integration test binary is self-contained (no filesystem access), so it can
@@ -181,3 +197,25 @@ which is exactly the information `applied` cannot answer, and it is pruned by
 - Durability remains a simulation: per-record atomicity is assumed, and there is
   no `fsync`, `rename`, torn-sector, checksum or authentication argument. `accept`
   succeeding still does not prove any byte reached a device.
+
+## 7. Second repair round (durability gate, load-time projection, recovery binding)
+
+Two further defects were reported against the result of §6, re-verified against
+the source with a red test before any change, and both were real.
+
+| # | Claim | Independent verdict | Fix | Regression test / mutant |
+|---|---|---|---|---|
+| FR7 | a failed durability gate leaves the in-memory kernel ahead of the log | **real** — `Host::accept` called `Kernel::accept` (mutating `self.kernel`) and only then `durably_record`; the `?` on `DurabilityError` returned with the kernel one commit ahead and the log unchanged, so every later attempt fails the next-revision gate. `Host::reconcile` had the same shape | both paths mutate a staged kernel clone and publish it only after the gate appends its records (`let mut staged = self.kernel.clone(); … let durable = self.durably_record(staged.state())?; self.kernel = staged;`) | `host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel`, `host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel` / M22, M23 |
+| FR8 | load-time projection validation is weaker than the accept-time predicate | **real** — `check_accounting_state` only required the covering block to exist and share the epoch; it never required the block to represent the message (`check_accounting`'s `CoverNotInSources` predicate) and never required accounting keys to be inside `state.binding.items`, so a forged payload recovered into a projection with a false coverage claim or a stale entry | `ProjectionError::{CoverNotInBlock, UnboundAccounting}`, checked at load via `transitive_sources(block).contains(msg)` and a `bound` set built from the binding; gaps after a rewrite stay legal | `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message`, `recovery_rejects_accounting_for_a_message_outside_the_binding`, positive control `recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap` / M24, M25 |
+| FR9 | recovery accepts a history that contradicts the committed binding | **real** — `Host::recover(history, log)` validated the log and then paired the recovered kernel with whatever `history` the caller passed; `check_binding` ran only inside `accept`, so recovery returned `Ok` for a store whose two authorities disagreed and the contradiction surfaced later as a mutation fault | `Host::recover` calls `kernel.check_binding(&history)` and maps any `BindError` to `RecoverError::InvalidState(Fault::Bind(_))`, so an inconsistent pairing is a recovery error, not a deferred one | `recovery_rejects_a_history_that_contradicts_the_committed_binding`, `recovery_rejects_a_history_that_is_shorter_than_the_committed_binding` / M26 |
+
+Reachability of FR7 in the tests is by *simulated* crash damage: bootstrap plus one
+accept, then drop the last `Kind::Commit` record from the log, which is what a lost
+commit decision looks like from inside the process. Nothing here claims that a real
+device loses a record this way; what is claimed is that the host's own recovery
+premise ("log ends at the kernel's revision") is enforced atomically rather than
+half-enforced.
+
+What this round does **not** change: no compression policy, no wire adapter, no
+provider delivery, no filesystem durability. `accept` succeeding still proves
+nothing about bytes on a device, and per-record atomicity is still assumed.
