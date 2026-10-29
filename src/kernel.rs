@@ -389,24 +389,38 @@ impl Kernel {
             if !bound.contains(msg) {
                 return Err(ProjectionError::UnboundAccounting { msg: *msg });
             }
-            if accounted.retain && accounted.omit.is_some() {
-                return Err(ProjectionError::Contradictory(*msg));
-            }
-            if !accounted.retain && accounted.cover.is_none() && accounted.omit.is_none() {
-                return Err(ProjectionError::Unaccounted(*msg));
-            }
+            Self::check_disposition(*msg, accounted)?;
             if let Some(block) = accounted.cover {
-                match self.state.blocks.get(&block) {
-                    None => return Err(ProjectionError::DanglingCover { msg: *msg, block }),
-                    Some(b) if b.epoch != self.state.epoch => {
-                        return Err(ProjectionError::DanglingCover { msg: *msg, block })
-                    }
-                    Some(_) => {}
-                }
-                if !self.transitive_sources(block).contains(msg) {
-                    return Err(ProjectionError::CoverNotInBlock { msg: *msg, block });
-                }
+                self.check_cover(*msg, block)?;
             }
+        }
+        Ok(())
+    }
+
+    /// One entry on its own: the same contradiction and emptiness rules that apply
+    /// when a disposition arrives.
+    fn check_disposition(msg: MsgId, accounted: &Accounted) -> Result<(), ProjectionError> {
+        if accounted.retain && accounted.omit.is_some() {
+            return Err(ProjectionError::Contradictory(msg));
+        }
+        if !accounted.retain && accounted.cover.is_none() && accounted.omit.is_none() {
+            return Err(ProjectionError::Unaccounted(msg));
+        }
+        Ok(())
+    }
+
+    /// A cover must name a block of this epoch that transitively represents the
+    /// message; anything else is a claim the commit could not have produced.
+    fn check_cover(&self, msg: MsgId, block: BlockId) -> Result<(), ProjectionError> {
+        match self.state.blocks.get(&block) {
+            None => return Err(ProjectionError::DanglingCover { msg, block }),
+            Some(b) if b.epoch != self.state.epoch => {
+                return Err(ProjectionError::DanglingCover { msg, block })
+            }
+            Some(_) => {}
+        }
+        if !self.transitive_sources(block).contains(&msg) {
+            return Err(ProjectionError::CoverNotInBlock { msg, block });
         }
         Ok(())
     }

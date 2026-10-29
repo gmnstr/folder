@@ -80,7 +80,7 @@ run_mutant "M14-projection-hides-gaps" kernel.rs \
   'let accounted = *self.state.accounting.get(&m.id).ok_or(ProjectionError::Unaccounted(m.id))?;' \
   '            let accounted = self.state.accounting.get(&m.id).copied().unwrap_or(Accounted { retain: true, cover: None, omit: None });'
 run_mutant "M15-load-accepts-dangling-cover" kernel.rs \
-  'None => return Err(ProjectionError::DanglingCover { msg: *msg, block }),' '                    None => {}'
+  'None => return Err(ProjectionError::DanglingCover { msg, block }),' '            None => {}'
 run_mutant "M20-reconcile-forgets-accounting" kernel.rs \
   'if !next.retain && next.cover.is_none() && next.omit.is_none() {' '            if true {'
 run_mutant "M21-accept-drops-coverage-accounting" kernel.rs \
@@ -105,7 +105,7 @@ run_mutant "M23-reconcile-publishes-kernel-before-durability-gate" journal.rs \
   '        let outcome = staged.reconcile(&self.history);' \
   '        let outcome = staged.reconcile(&self.history); self.kernel = staged.clone();'
 run_mutant "M24-load-skips-coverage-predicate" kernel.rs \
-  '                if !self.transitive_sources(block).contains(msg) {' '                if false {'
+  '        if !self.transitive_sources(block).contains(&msg) {' '        if false {'
 run_mutant "M25-load-accepts-accounting-outside-binding" kernel.rs \
   '            if !bound.contains(msg) {' '            if false {'
 run_mutant "M26-recover-skips-binding-check" journal.rs \
