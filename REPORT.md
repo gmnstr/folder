@@ -323,15 +323,19 @@ the external floor contradicts them.
 
 Does: two stores with identical bytes no longer alias; a capability from before a
 restart no longer validates; a log from another store or from below the persisted
-floor is refused before it is adopted; a rollback makes abandoned capabilities
-inert instead of resurrecting them; a durable record naming a foreign store fails
-closed at load.
+floor is refused before it is adopted; a durable record naming a foreign store
+fails closed at load; a rollback that leaves the newer floor in place is refused
+with `IncarnationRegressed`.
 
 Does not: identify two hosts that claim the same `StoreId`; detect a rollback whose
-floor the host never persisted; make a view survive a crash (persist-before-publish
-stays an opt-in host policy); authenticate anything — ids are namespacing, and
-equality is still not proof of authorship. No change to per-record atomicity,
-`fsync` ordering or device semantics is implied.
+floor the host never persisted, **or one where the host restores the point together
+with the log** — the restored incarnation then repeats, so a capability minted after
+the snapshot validates once the restored view counter reaches the id it names
+(`a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback`); make a
+view survive a crash (persist-before-publish stays an opt-in host policy);
+authenticate anything — ids are namespacing, and equality is still not proof of
+authorship. No change to per-record atomicity, `fsync` ordering or device semantics
+is implied.
 
 One documentation divergence is left to the contract owner rather than edited
 here: `docs/contract.md` C1 scopes a reference to "one message or block within an

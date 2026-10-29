@@ -27,7 +27,9 @@ A third case is adjacent and shares the same root cause: **rollback**. Restoring
 older log restores that log's counters, so ids that were issued after the restored
 snapshot can be issued again. `Kernel::from_state` lifts `next_block`/`next_view`
 above whatever survives *in that state* — which is exactly the wrong direction for
-a rollback, because the abandoned future is not in the state at all.
+a rollback, because the abandoned future is not in the state at all. Fencing does
+not close this case either: restore the point with the log and the incarnation
+counter rolls back too, so the next recovery reopens the same incarnation.
 
 ## 2. Why `Epoch` does not already solve it
 
@@ -257,7 +259,10 @@ made visible rather than a property the library can prove.
   rejection; recovery rejection of another store's log; pre-crash refs rejected
   after restart (`StaleIncarnation`) while the reissued view's own ref validates;
   floor above the durable incarnation refused; rollback refused with the newer
-  floor and inert after recovery with the stale one; and a positive control in
+  floor, and with the stale one the incarnation repeats so a post-snapshot
+  capability revives — asserted, not glossed
+  (`a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback`);
+  and a positive control in
   which recovery succeeds, the incarnation increases, previously committed views
   still load, their refs fail, and fresh refs validate. The seventh,
   `recovery_rejects_a_durable_view_cut_in_another_store`, covers the load-time
@@ -303,9 +308,12 @@ made visible rather than a property the library can prove.
   the same `StoreId` are indistinguishable. `StoreId` closes accidental collision
   between independent stores; it does not detect a host that mislabels its own
   storage, and equality of ids is still not proof of authorship.
-- **Rollback is detected, not prevented.** Recovery refuses a log below the floor
-  and refuses a foreign store; it cannot tell a deliberate restore from a
-  mistake, and it cannot reach a floor the host never persisted.
+- **Rollback is detected only while the floor outranks the log.** Recovery refuses
+  a log below the floor and refuses a foreign store; it cannot tell a deliberate
+  restore from a mistake, it cannot reach a floor the host never persisted, and a
+  restore that brings the point back with the log restores the incarnation counter
+  too, leaving the fence nothing to compare — a capability minted after that
+  snapshot then validates once the restored view counter reaches its id.
 - **The floor check is one-directional.** A host that persists a floor *higher*
   than any real incarnation will refuse its own recovery; that is a host bug that
   surfaces as `IncarnationRegressed`, and the error carries both numbers so it is

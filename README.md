@@ -72,7 +72,7 @@ mutants killed**, no survivor:
 | M27 | `validate_ref` ignores the store | `cross_store_references_are_rejected_even_with_identical_bytes` |
 | M28 | `validate_ref` ignores the incarnation | `references_from_a_previous_incarnation_are_rejected_after_restart`, `recovery_with_a_matching_point_and_floor_…`, `retry_after_acknowledgement_loss_…` |
 | M29 | recovery accepts another store's log | `recovery_rejects_a_log_written_by_a_different_store` |
-| M30 | recovery ignores the incarnation floor | `recovery_refuses_to_lower_the_incarnation`, `rollback_to_a_backup_cannot_resurrect_abandoned_capabilities` |
+| M30 | recovery ignores the incarnation floor | `recovery_refuses_to_lower_the_incarnation`, `a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback` |
 | M31 | recovery keeps the recovered incarnation | five, including `recovery_with_a_matching_point_and_floor_…` |
 | M32 | `persist_fence` stages without recording | `restart_without_an_intervening_commit_…`, `capabilities_minted_before_the_fence_was_persisted_…` |
 | M33 | `persist_fence` returns the pre-bump point | `restart_without_an_intervening_commit_recovers_after_the_fence_is_persisted` |
@@ -321,8 +321,14 @@ prototype deliberately does not make.
   store. The point to persist is the one `Host::persist_fence()` returns, never a
   point read from a running kernel that has not recorded its incarnation: the
   floor would outrun the log and the next legitimate restart would be refused as
-  `IncarnationRegressed`. Fencing makes a rollback's consequences visible (the
-  abandoned capabilities stop validating); it does not prevent the rollback.
+  `IncarnationRegressed`. Fencing detects a rollback whose point the host did
+  **not** roll back with the log; it does not prevent the rollback. Restore the
+  point together with the log and the fence is void: the restored incarnation
+  repeats, and a capability minted after the snapshot validates once the restored
+  view counter catches up to the id it names
+  (`a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback`).
+  That is not a defect the kernel can fix — the restored world is byte-identical
+  to one where the abandon never happened.
 - **Persist-before-publish is host policy, not kernel behaviour.** A view that
   must survive a crash has to be made durable by the host before it is exposed;
   the kernel does not journal view issuance, and holds the view to be a

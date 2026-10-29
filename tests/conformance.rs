@@ -1168,7 +1168,7 @@ fn recovery_refuses_to_lower_the_incarnation() {
 }
 
 #[test]
-fn rollback_to_a_backup_cannot_resurrect_abandoned_capabilities() {
+fn a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback() {
     let h = hist(4);
     let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     accept_fold(&mut host, &h, 1, &[MsgId(1)]);
@@ -1191,16 +1191,32 @@ fn rollback_to_a_backup_cannot_resurrect_abandoned_capabilities() {
         RecoverError::IncarnationRegressed { durable: Incarnation(1), floor: newer.incarnation_floor }
     );
 
-    // With the stale point the restore is accepted — and the abandoned capability
-    // dies with the work it belonged to: the restart opens a new incarnation and
-    // the view it was minted from is not in the recovered state at all.
-    let rolled = Host::recover(checkpoint, h.clone(), backup).unwrap();
+    // With the stale point the restore is accepted — and that is the whole
+    // guarantee: the fence outranks the log, so the host who keeps the newer
+    // floor stops here. A host that restores the *whole* backup set rolls the
+    // incarnation back with it, and the fence has nothing left to compare.
+    let mut rolled = Host::recover(checkpoint, h.clone(), backup).unwrap();
     assert_eq!(rolled.kernel.state().commit_rev, CommitRev(1), "the rollback lost the later commit");
-    assert_eq!(rolled.kernel.state().incarnation, Incarnation(2));
+    assert_eq!(rolled.kernel.state().incarnation, Incarnation(2), "the restored logs agree: this looks like the same restart");
     assert_eq!(
         rolled.kernel.validate_ref(&h, &abandoned),
         Err(RefError::UnknownView(v)),
-        "a capability whose view did not survive the rollback cannot be used"
+        "the view itself did not survive the rollback"
+    );
+
+    // Re-publishing views over the same selection walks the restored counter
+    // back up to the id the abandoned capability names. The kernel cannot tell
+    // this world from the one it minted the capability in, and neither can the
+    // host: documenting it beats pretending otherwise.
+    let mut again = ViewId(0);
+    for _ in 0..v.0 {
+        again = rolled.kernel.issue_view(&h).unwrap();
+    }
+    assert_eq!(again, v, "the counter rolled back with the state and catches up again");
+    assert_eq!(
+        rolled.kernel.validate_ref(&h, &abandoned),
+        Ok(()),
+        "a self-consistent restore revives a capability minted after the snapshot"
     );
 }
 
