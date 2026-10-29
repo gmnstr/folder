@@ -1,2 +1,4 @@
 /target
 **/*.rs.bk
+/.slop-gate/
+slop-gate.sarif

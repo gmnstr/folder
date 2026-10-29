@@ -1,0 +1,29 @@
+version = 1
+
+# Policy: every rule is merge-blocking (`error`), and structural erosion is held
+# at 50% — no more than half of total function mass may sit in functions whose
+# cyclomatic complexity exceeds the cutoff.
+#
+# Thresholds other than `structural_erosion.erosion_limit` are slop-gate's own
+# defaults, kept deliberately: changing a number without measured evidence from
+# this repository would just be a different guess. Raising a limit needs a
+# calibration run, not a hunch.
+
+[rules.function_mass]
+severity = "error"
+
+[rules.near_clone]
+severity = "error"
+
+[rules.lint_suppression]
+severity = "error"
+
+[rules.unsafe_surface]
+severity = "error"
+
+[rules.dependency_surface]
+severity = "error"
+
+[rules.structural_erosion]
+severity = "error"
+erosion_limit = 0.50

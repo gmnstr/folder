@@ -253,6 +253,14 @@ prototype deliberately does not make.
   legal: a rewrite that invalidated coverage still recovers and still reports the
   gap (`recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap`).
 
+## Structural gate
+
+`slop-gate` (v0.7.2, pinned in the workflow) runs on every pull request against a
+baseline artifact built from `main`. Policy is strict: every rule blocks, and
+structural erosion is capped at 50% of total function mass
+(`.slop-gate.toml`). It is deterministic and model-free — it complements
+`cargo test` and the mutation check, and replaces neither.
+
 ## Layout
 
 ```
