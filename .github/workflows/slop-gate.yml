@@ -62,6 +62,7 @@ jobs:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
+      actions: read
       security-events: write
     runs-on: ubuntu-latest
     steps:
@@ -95,7 +96,18 @@ jobs:
           key: slop-gate-index-${{ github.event.pull_request.base.sha }}-${{ steps.slop-gate.outputs.version }}
       - if: steps.restore-index.outputs.cache-hit != 'true'
         run: mkdir -p .slop-gate && slop-gate index --ref ${{ github.event.pull_request.base.sha }} --output .slop-gate/index.json
-      - run: slop-gate check --base ${{ github.event.pull_request.base.sha }} --head HEAD --index .slop-gate/index.json --format sarif > slop-gate.sarif
+      - name: Check against the baseline
+        id: check
+        run: |
+          # Findings must still fail the job, but only after the SARIF report has
+          # been uploaded: a failing step would cancel the upload that makes the
+          # finding readable in the code-scanning view.
+          exit_code=0
+          slop-gate check --base ${{ github.event.pull_request.base.sha }} --head HEAD \
+            --index .slop-gate/index.json --format sarif > slop-gate.sarif || exit_code=$?
+          echo "exit=$exit_code" >> "$GITHUB_OUTPUT"
       - uses: github/codeql-action/upload-sarif@v3
+        if: always()
         with:
           sarif_file: slop-gate.sarif
+      - run: exit ${{ steps.check.outputs.exit }}

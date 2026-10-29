@@ -261,6 +261,13 @@ structural erosion is capped at 50% of total function mass
 (`.slop-gate.toml`). It is deterministic and model-free — it complements
 `cargo test` and the mutation check, and replaces neither.
 
+Erosion is a ratio, not an absolute count: it is the share of AST mass sitting in
+functions at cyclomatic complexity above 10. This tree sits at **41.65%**
+(144 functions, 1,705.5 total mass, 710.3 in high-complexity functions), so the
+50% cap holds with room for ordinary changes rather than only for no-op diffs.
+Adding a check without splitting the function that carries it will still trip
+`function-mass` (limit 80.0, delta 20.0) before erosion moves much.
+
 ## Layout
 
 ```

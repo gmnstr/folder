@@ -63,6 +63,18 @@ impl From<Fault> for HostError {
     }
 }
 
+/// One record pair as classified by recovery.
+enum Pair {
+    /// A payload with no commit decision: an uncommitted candidate.
+    Uncommitted,
+    Committed { state: State, rev: u64 },
+}
+
+/// A damaged pair: the payload does not pair with the commit decision beside it.
+fn mismatch(at: usize, expected: CommitRev, found: CommitRev) -> RecoverError {
+    RecoverError::PayloadMismatch { at, expected, found }
+}
+
 impl From<DurabilityError> for HostError {
     fn from(d: DurabilityError) -> HostError {
         HostError::NotDurable(d)
@@ -132,82 +144,95 @@ impl Log {
         let mut next_rev: Option<u64> = None;
         let mut i = 0usize;
         while i < self.records.len() {
-            // A torn record is only tolerable as part of the tail: either it is
-            // the very last record, or its commit decision is (so the pair is an
-            // uncommitted candidate). Anything else is damage inside a committed
-            // prefix and must fail closed.
-            if self.records[i].torn {
-                let rest = self.records.len() - i;
-                let tail = rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }));
-                if tail {
-                    break;
+            match self.record_pair(i, next_rev)? {
+                Pair::Uncommitted => break,
+                Pair::Committed { state, rev } => {
+                    last = Some(state);
+                    next_rev = Some(rev + 1);
+                    i += 2;
                 }
-                return Err(RecoverError::PayloadMismatch {
-                    at: i,
-                    expected: CommitRev(next_rev.unwrap_or(0)),
-                    found: CommitRev(next_rev.unwrap_or(0)),
-                });
-            }
-            let rec = &self.records[i];
-            let payload = match &rec.kind {
-                Kind::Payload { state } => state,
-                Kind::Commit { commit_rev } => {
-                    return Err(RecoverError::OrphanCommit { at: i, commit_rev: *commit_rev })
-                }
-            };
-            match self.records.get(i + 1) {
-                Some(next) if !next.torn => match next.kind {
-                    Kind::Commit { commit_rev } => {
-                        // The payload and the commit decision must describe the
-                        // same state, and commit revisions must be contiguous.
-                        if payload.commit_rev != commit_rev {
-                            return Err(RecoverError::PayloadMismatch {
-                                at: i,
-                                expected: commit_rev,
-                                found: payload.commit_rev,
-                            });
-                        }
-                        if let Some(next) = next_rev {
-                            if commit_rev.0 != next {
-                                return Err(RecoverError::PayloadMismatch {
-                                    at: i,
-                                    expected: CommitRev(next),
-                                    found: commit_rev,
-                                });
-                            }
-                        }
-                        last = Some(payload.clone());
-                        next_rev = Some(commit_rev.0 + 1);
-                        i += 2;
-                    }
-                    Kind::Payload { .. } => {
-                        return Err(RecoverError::PayloadMismatch {
-                            at: i,
-                            expected: CommitRev(next_rev.unwrap_or(payload.commit_rev.0)),
-                            found: payload.commit_rev,
-                        })
-                    }
-                },
-                Some(next) => {
-                    // A torn commit directly after this payload: uncommitted tail
-                    // only if nothing follows it.
-                    let rest = self.records.len() - i;
-                    if rest == 2 && matches!(next.kind, Kind::Commit { .. }) {
-                        break;
-                    }
-                    return Err(RecoverError::PayloadMismatch {
-                        at: i,
-                        expected: CommitRev(next_rev.unwrap_or(payload.commit_rev.0)),
-                        found: payload.commit_rev,
-                    });
-                }
-                // Payload alone at the end: the commit decision never landed.
-                None => break,
             }
         }
         let state = last.ok_or(RecoverError::Empty)?;
         Kernel::from_state(state.clone()).map_err(RecoverError::InvalidState)?;
         Ok(state)
+    }
+
+    /// Classify the records at `i` (and the one after) as a committed pair or an
+    /// uncommitted candidate. Damage inside the committed prefix is an error.
+    fn record_pair(&self, i: usize, next_rev: Option<u64>) -> Result<Pair, RecoverError> {
+        let rec = &self.records[i];
+        if rec.torn {
+            // A torn record is only tolerable as part of the tail: either it is
+            // the very last record, or its commit decision is (so the pair is an
+            // uncommitted candidate). Anything else is damage inside a committed
+            // prefix and must fail closed.
+            return if self.torn_is_candidate(i) {
+                Ok(Pair::Uncommitted)
+            } else {
+                Err(mismatch(i, CommitRev(next_rev.unwrap_or(0)), CommitRev(next_rev.unwrap_or(0))))
+            };
+        }
+        let payload = match &rec.kind {
+            Kind::Payload { state } => state,
+            Kind::Commit { commit_rev } => {
+                return Err(RecoverError::OrphanCommit { at: i, commit_rev: *commit_rev })
+            }
+        };
+        let next = match self.records.get(i + 1) {
+            // Payload alone at the end: the commit decision never landed.
+            None => return Ok(Pair::Uncommitted),
+            Some(next) => next,
+        };
+        self.classify_next(i, payload, next, next_rev)
+    }
+
+    /// Classify the record after a payload: either the commit decision that
+    /// completes the pair, or an uncommitted candidate, or damage.
+    fn classify_next(
+        &self,
+        i: usize,
+        payload: &State,
+        next: &Record,
+        next_rev: Option<u64>,
+    ) -> Result<Pair, RecoverError> {
+        let before = CommitRev(next_rev.unwrap_or(payload.commit_rev.0));
+        match (&next.kind, next.torn) {
+            (Kind::Commit { commit_rev }, false) => {
+                self.committed_pair(i, payload, *commit_rev, next_rev)
+            }
+            // A torn commit directly after this payload is an uncommitted tail
+            // only when nothing follows it.
+            (Kind::Commit { .. }, true) if self.records.len() - i == 2 => Ok(Pair::Uncommitted),
+            _ => Err(mismatch(i, before, payload.commit_rev)),
+        }
+    }
+
+    /// The payload and the commit decision must describe the same state, and
+    /// commit revisions must be contiguous.
+    fn committed_pair(
+        &self,
+        i: usize,
+        payload: &State,
+        commit_rev: CommitRev,
+        next_rev: Option<u64>,
+    ) -> Result<Pair, RecoverError> {
+        if payload.commit_rev != commit_rev {
+            return Err(mismatch(i, commit_rev, payload.commit_rev));
+        }
+        if let Some(n) = next_rev {
+            if commit_rev.0 != n {
+                return Err(mismatch(i, CommitRev(n), commit_rev));
+            }
+        }
+        Ok(Pair::Committed { state: payload.clone(), rev: commit_rev.0 })
+    }
+
+    /// True when the torn record at `i` is the uncommitted tail rather than
+    /// damage inside the committed prefix.
+    fn torn_is_candidate(&self, i: usize) -> bool {
+        let rest = self.records.len() - i;
+        rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }))
     }
 
     pub fn recovered_kernel(&self) -> Result<Kernel, RecoverError> {

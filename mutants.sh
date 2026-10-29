@@ -88,12 +88,12 @@ run_mutant "M21-accept-drops-coverage-accounting" kernel.rs \
 
 # --- journal.rs: durability, crash recovery ----------------------------------
 run_mutant "M10-payload-commit-mismatch-ok" journal.rs \
-  'if payload.commit_rev != commit_rev {' '                        if false {'
+  'if payload.commit_rev != commit_rev {' '        if false {'
 run_mutant "M11-any-torn-record-is-tail" journal.rs \
-  'let tail = rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }));' \
-  '                let tail = true;'
+  'if self.torn_is_candidate(i) {' '            if true {'
 run_mutant "M12-payload-without-commit-ok" journal.rs \
-  'None => break,' '                None => { last = Some(payload.clone()); break; }'
+  'None => return Ok(Pair::Uncommitted),' \
+  '            None => return Ok(Pair::Committed { state: payload.clone(), rev: payload.commit_rev.0 }),'
 run_mutant "M19-reconciliation-rejection-writes" journal.rs \
   'if matches!(outcome, Reconciliation::Rejected(_)) {' '        if false {'
 
