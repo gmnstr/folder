@@ -219,3 +219,24 @@ half-enforced.
 What this round does **not** change: no compression policy, no wire adapter, no
 provider delivery, no filesystem durability. `accept` succeeding still proves
 nothing about bytes on a device, and per-record atomicity is still assumed.
+
+## 8. Third round (gate policy integrity, evidence regeneration)
+
+A targeted review of the final revision raised one blocking finding against the
+quality gate rather than the kernel, plus two low items.
+
+| # | Claim | Independent verdict | Fix |
+|---|---|---|---|
+| FR10 | the pull-request job can pass under a policy it supplies itself | **real** — `slop-gate` reads `.slop-gate.toml` from the working tree, so a change that weakened the policy and added a dense function was evaluated under the weakened policy. The baseline artifact is fingerprint-bound to the policy, which blocks the *cache-hit* path (the check fails with "invalid artifact analyzer fingerprint"), but on a cache miss the job rebuilds the index and the fingerprint matches the change's own policy | the job refuses any pull request that touches `.slop-gate.toml` and restores the base revision's copy before indexing and checking, so the enforced rules always come from `main` |
+| FR11 | `MUTATION-EVIDENCE.log` did not correspond to the shipped revision | **real** — the log's restored baseline said 56 passed while the tree has 58 tests | regenerated at the current tree: 26 mutants killed, restored baseline `58 passed` |
+| FR12 | `Host::accept` decides "nothing to record" by comparing `commit_rev` | **real but latent** — safe because every mutating accept advances the revision exactly once, yet an implicit invariant; a future mutation that forgets to bump it would skip the gate silently | `debug_assert!` that the state is unchanged when the revision did not move |
+
+Reproduction of FR10, both ways: with the guard, a change that weakens the policy
+is refused before the gate runs, and the same dense function under `main`'s policy
+fails with `error[function-mass]: new function mass 84.00 exceeds limit 80.00`;
+without the guard, that change reports `no findings` and exits 0.
+
+Limits this round keeps: the workflow file itself is not defended by the gate — a
+change that edits `.github/workflows/slop-gate.yml` runs its own edited logic, so
+`main` needs branch protection requiring review on `.github/**`. That is a
+repository setting, not something the artifact can assert.

@@ -226,7 +226,10 @@ prototype deliberately does not make.
 - View ids are session-scoped capabilities, not durable authority: after
   recovery previously issued views are not resolvable, and an ephemeral view
   issuance does not by itself mutate accepted state. A view issued only in memory
-  can therefore have its id reused after a crash for a different selection.
+  can therefore have its id reused after a crash for a different selection. One
+  nuance: an in-memory view is part of the kernel state a later accepted change
+  carries into its payload, so a view can become as durable as the next accepted
+  commit even though view issuance alone commits nothing.
 - Equality is exact structural equality, not a hash. It detects drift and
   accidental corruption; it is not a defence against a malicious writer.
 - **Single history lineage per kernel.** Identity is `(epoch, view, message)` plus
@@ -267,6 +270,28 @@ functions at cyclomatic complexity above 10. This tree sits at **41.65%**
 50% cap holds with room for ordinary changes rather than only for no-op diffs.
 Adding a check without splitting the function that carries it will still trip
 `function-mass` (limit 80.0, delta 20.0) before erosion moves much.
+
+Those figures come from a baseline artifact built at the current `main`:
+
+```sh
+slop-gate index --ref HEAD --output /tmp/index.json
+slop-gate check --base <base-sha> --head HEAD --index /tmp/index.json
+```
+
+**The policy is not part of a pull request.** `slop-gate` reads
+`.slop-gate.toml` from the working tree, so a change that both weakened the rules
+and added a dense function would otherwise pass under its own weakened policy.
+The workflow therefore refuses any pull request that touches `.slop-gate.toml`
+and restores the base revision's copy before checking, so the enforced rules
+always come from `main`. Reproduced both ways: with the guard, a weakened policy
+is refused and a dense function fails with
+`error[function-mass]: new function mass 84.00 exceeds limit 80.00`; without it,
+the same change reports `no findings`.
+
+What the gate cannot defend is the workflow file itself — a pull request that
+edits `.github/workflows/slop-gate.yml` runs its own edited logic. That needs
+branch protection requiring review on `.github/**`, which is a repository
+setting and not something this file can assert.
 
 ## Layout
 

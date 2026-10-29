@@ -299,7 +299,16 @@ impl Host {
         let before = self.kernel.state().commit_rev;
         let mut staged = self.kernel.clone();
         let outcome = staged.accept(&self.history, prepared)?;
+        // Nothing to record when the change moved no revision: a duplicate
+        // receipt or a no-op. This rests on one invariant — every state-mutating
+        // accept advances `commit_rev` exactly once — so it is asserted here
+        // rather than assumed, because a mutation that forgot to bump it would
+        // silently skip the durability gate.
         if staged.state().commit_rev == before {
+            debug_assert!(
+                staged.state() == self.kernel.state(),
+                "accept changed the state without advancing the commit revision"
+            );
             return Ok((outcome, None));
         }
         let durable = self.durably_record(staged.state())?;

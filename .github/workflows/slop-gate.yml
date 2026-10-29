@@ -89,6 +89,28 @@ jobs:
           version="${resolved#slop-gate }"
           test "$version" != "$resolved"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Use the base policy
+        # The policy is an input the gate reads from the working tree, so a pull
+        # request could weaken the rules and pass its own weakened policy. Two
+        # steps guard that: this one refuses a pull request that touches the
+        # policy file, and the next one restores the base copy before checking,
+        # so the enforced rules never come from the change under review.
+        id: policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          base='${{ github.event.pull_request.base.sha }}'
+          if ! git cat-file -e "$base:.slop-gate.toml" 2>/dev/null; then
+            echo "::error::the base revision has no .slop-gate.toml, so there is no policy to enforce"
+            exit 1
+          fi
+          if ! git diff --quiet "$base" HEAD -- .slop-gate.toml; then
+            echo "::error::.slop-gate.toml is not part of a pull request; changing the gate needs its own reviewed change"
+            git diff "$base" HEAD -- .slop-gate.toml
+            exit 1
+          fi
+          git show "$base:.slop-gate.toml" | sha256sum
+          git show "$base:.slop-gate.toml" > .slop-gate.toml
       - uses: actions/cache/restore@v4
         id: restore-index
         with:
