@@ -52,6 +52,24 @@ fn snapshot(k: &Kernel) -> State {
     k.state().clone()
 }
 
+/// Issue a view and prepare a candidate that folds `ids` with the given
+/// dispositions. Every fold test opens with this shape; keeping it in one place
+/// is what stops the suite from re-deriving the same six lines.
+fn fold_candidate(host: &mut Host, h: &History, proposal: u64, ids: &[MsgId], dispositions: Vec<Disposition>) -> Prepared {
+    let v = host.kernel.issue_view(h).unwrap();
+    let ops = vec![fold(host.kernel.view(v).unwrap(), ids, vec![], "s")];
+    host.kernel.prepare(h, def(proposal, v, ops, dispositions)).unwrap()
+}
+
+/// Bootstrap `n` messages and accept one fold over `ids` that covers exactly them.
+fn accepted_fold(n: usize, ids: &[MsgId]) -> (History, Host) {
+    let h = hist(n);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let p = fold_candidate(&mut host, &h, 1, ids, cover_with(&h, ids));
+    host.accept(&p).unwrap();
+    (h, host)
+}
+
 // ---------------------------------------------------------------------------
 // history: append and rewrite semantics
 // ---------------------------------------------------------------------------
@@ -1017,12 +1035,7 @@ fn a_view_issued_after_the_last_commit_is_not_a_durable_capability() {
 
 #[test]
 fn rewrite_transitions_are_ordered_by_commit_revision() {
-    let mut h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
-    let v = host.kernel.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1)];
-    let p = host.kernel.prepare(&h, def(1, v, vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids))).unwrap();
-    host.accept(&p).unwrap();
+    let (mut h, mut host) = accepted_fold(3, &[MsgId(1)]);
 
     let authored = h.carry_all();
     h.rewrite(&authored).unwrap();
@@ -1309,15 +1322,7 @@ fn recovery_rejects_a_committed_projection_that_dangles() {
 /// A failed durability gate must not leave the in-memory kernel ahead of the log.
 #[test]
 fn host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel() {
-    let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
-    let v = host.kernel.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1)];
-    let p = host
-        .kernel
-        .prepare(&h, def(1, v, vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids)))
-        .unwrap();
-    host.accept(&p).unwrap();
+    let (h, mut host) = accepted_fold(3, &[MsgId(1)]);
     assert_eq!(host.kernel.state().commit_rev, CommitRev(1));
 
     // Crash damage: the commit decision for revision 1 never reached the medium,
@@ -1326,12 +1331,7 @@ fn host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_ke
 
     // A second proposal, prepared against a fresh view (view allocation itself is
     // ordinary in-memory progress, so the reference snapshot is taken after it).
-    let v2 = host.kernel.issue_view(&h).unwrap();
-    let ids2 = vec![MsgId(2)];
-    let p2 = host
-        .kernel
-        .prepare(&h, def(2, v2, vec![fold(host.kernel.view(v2).unwrap(), &ids2, vec![], "s")], cover_with(&h, &ids2)))
-        .unwrap();
+    let p2 = fold_candidate(&mut host, &h, 2, &[MsgId(2)], cover_with(&h, &[MsgId(2)]));
     let before = snapshot(&host.kernel);
     let log_before = host.log.clone();
     assert_eq!(
@@ -1353,15 +1353,7 @@ fn host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_ke
 /// The same all-or-nothing rule on the rewrite path.
 #[test]
 fn host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel() {
-    let mut h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
-    let v = host.kernel.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1)];
-    let p = host
-        .kernel
-        .prepare(&h, def(1, v, vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids)))
-        .unwrap();
-    host.accept(&p).unwrap();
+    let (mut h, mut host) = accepted_fold(3, &[MsgId(1)]);
     host.log.records.pop(); // the commit decision for revision 1 was lost
 
     let authored = h.carry_all();
@@ -1391,13 +1383,7 @@ fn host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory
 /// Recovery must reject a cover that names a block which does not represent the message.
 #[test]
 fn recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message() {
-    let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
-    let v = host.kernel.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1), MsgId(2)];
-    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
-    let p = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &ids))).unwrap();
-    host.accept(&p).unwrap();
+    let (h, host) = accepted_fold(3, &[MsgId(1), MsgId(2)]);
     let block = *host.kernel.state().blocks.keys().next().unwrap();
     assert!(host.kernel.projection().unwrap().is_some());
 
@@ -1421,13 +1407,7 @@ fn recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message() {
 /// Recovery must reject accounting for a message the committed binding does not hold.
 #[test]
 fn recovery_rejects_accounting_for_a_message_outside_the_binding() {
-    let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
-    let v = host.kernel.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1), MsgId(2)];
-    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
-    let p = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &ids))).unwrap();
-    host.accept(&p).unwrap();
+    let (h, host) = accepted_fold(3, &[MsgId(1), MsgId(2)]);
 
     // Forge a stale disposition for a message that no longer exists in the
     // committed binding: the projection is a disposition of *the* binding.
@@ -1450,12 +1430,12 @@ fn recovery_rejects_accounting_for_a_message_outside_the_binding() {
 fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
     let mut h = hist(3);
     let mut host = Host::bootstrap(h.clone()).unwrap();
-    let v = host.kernel.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1), MsgId(2)];
-    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
-    let dispositions =
-        vec![Disposition::pinned_cover(MsgId(1), 0), Disposition::cover(MsgId(2), 0), Disposition::retain(MsgId(3))];
-    let p = host.kernel.prepare(&h, def(1, v, ops, dispositions)).unwrap();
+    let pinned = vec![
+        Disposition::pinned_cover(MsgId(1), 0),
+        Disposition::cover(MsgId(2), 0),
+        Disposition::retain(MsgId(3)),
+    ];
+    let p = fold_candidate(&mut host, &h, 1, &[MsgId(1), MsgId(2)], pinned);
     host.accept(&p).unwrap();
     let block = *host.kernel.state().blocks.keys().next().unwrap();
     let projection = host.kernel.projection().unwrap().unwrap();
