@@ -112,6 +112,23 @@ run_mutant "M26-recover-skips-binding-check" journal.rs \
   'kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
   '        let _ = &history;'
 
+# --- store identity and recovery-incarnation fencing --------------------------
+run_mutant "M27-validate-ref-ignores-store" kernel.rs \
+  'if r.store != self.state.store {' '        if false {'
+run_mutant "M28-validate-ref-ignores-incarnation" kernel.rs \
+  'if r.incarnation != self.state.incarnation {' '        if false {'
+run_mutant "M29-recover-accepts-another-store" journal.rs \
+  'if state.store != point.store {' '        if false {'
+run_mutant "M30-recover-ignores-the-floor" journal.rs \
+  'if state.incarnation < point.incarnation_floor {' '        if false {'
+run_mutant "M31-recovery-keeps-the-old-incarnation" kernel.rs \
+  'self.state.incarnation = self.state.incarnation.max(point.incarnation_floor).next();' \
+  '        let _ = point.incarnation_floor;'
+run_mutant "M32-persist-fence-stages-without-recording" journal.rs \
+  'self.durably_record(&next)?;' '        let _ = next.commit_rev;'
+run_mutant "M33-persist-fence-returns-the-pre-bump-point" journal.rs \
+  'Ok(self.recovery_point())' '        Ok(RecoveryPoint::first(self.kernel.state().store))'
+
 restore
 echo "--- restored ---"
 cargo test --test conformance 2>&1 | grep -E "^test result:"

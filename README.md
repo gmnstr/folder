@@ -1,9 +1,10 @@
 # acp-rust — transactional ACP kernel prototype
 
 Smallest executable prototype of the *transactional* half of an ACP (agent
-context protocol) kernel correctness contract: identity epochs, model-view
-identities, commit revisions, append-safe reference validation, rewrite
-reconciliation/invalidation, and a crash-recoverable host/kernel binding.
+context protocol) kernel correctness contract: identity epochs, durable store
+identity, model-view identities fenced per recovery incarnation, commit
+revisions, append-safe reference validation, rewrite reconciliation/invalidation,
+and a crash-recoverable host/kernel binding.
 
 `std`-only Rust. No dependencies. No compression policy, no wire adapter, no
 provider delivery, no filesystem code.
@@ -22,8 +23,8 @@ provider delivery, no filesystem code.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `test result: ok. 58 passed; 0
-failed` (library 0 tests, one integration binary with 58).
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `test result: ok. 67 passed; 0
+failed` (library 0 tests, one integration binary with 67).
 
 All tests live in ONE integration binary, `tests/conformance.rs`, and need no
 files outside this directory, so the compiled binary is self-contained:
@@ -37,7 +38,7 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 ## Mutation check (do the tests discriminate?)
 
 `./mutants.sh` disables exactly one guard at a time, runs the suite, prints the
-catching tests, and restores `src/` from a pristine copy. Observed: **26/26
+catching tests, and restores `src/` from a pristine copy. Observed: **33/33
 mutants killed**, no survivor:
 
 | mutant | disabled guard | caught by |
@@ -68,6 +69,13 @@ mutants killed**, no survivor:
 | M24 | load skips the coverage predicate | `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message` |
 | M25 | load accepts accounting outside the binding | `recovery_rejects_accounting_for_a_message_outside_the_binding` |
 | M26 | recovery skips the history/binding check | `recovery_rejects_a_history_that_contradicts_the_committed_binding`, `recovery_rejects_a_history_that_is_shorter_than_the_committed_binding` |
+| M27 | `validate_ref` ignores the store | `cross_store_references_are_rejected_even_with_identical_bytes` |
+| M28 | `validate_ref` ignores the incarnation | `references_from_a_previous_incarnation_are_rejected_after_restart`, `recovery_with_a_matching_point_and_floor_…`, `retry_after_acknowledgement_loss_…` |
+| M29 | recovery accepts another store's log | `recovery_rejects_a_log_written_by_a_different_store` |
+| M30 | recovery ignores the incarnation floor | `recovery_refuses_to_lower_the_incarnation`, `rollback_to_a_backup_cannot_resurrect_abandoned_capabilities` |
+| M31 | recovery keeps the recovered incarnation | five, including `recovery_with_a_matching_point_and_floor_…` |
+| M32 | `persist_fence` stages without recording | `restart_without_an_intervening_commit_…`, `capabilities_minted_before_the_fence_was_persisted_…` |
+| M33 | `persist_fence` returns the pre-bump point | `restart_without_an_intervening_commit_recovers_after_the_fence_is_persisted` |
 
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
@@ -77,21 +85,44 @@ run it in a scratch copy of the crate.
 
 ## Model
 
-Four identities, deliberately independent (`src/lib.rs`, `src/kernel.rs`):
+Six identities, deliberately independent (`src/lib.rs`, `src/kernel.rs`):
 
+- `StoreId` — a host-owned namespace, allocated once at bootstrap and carried by
+  every capability. It is not derived from position or content, so two stores
+  bootstrapped from identical bytes are still distinguishable. The crate does not
+  generate it: `Host::bootstrap(store, history)` takes it, which keeps this
+  deterministic and dependency-free, and makes uniqueness a stated host
+  obligation rather than a hidden assumption.
+- `Incarnation` — one run of one store. `Kernel::new` starts at `Incarnation(1)`
+  and every recovery opens the next one, so a capability minted before the crash
+  never matches afterwards.
 - `Epoch` — one history generation. A rewrite opens a new epoch; an epoch is
   never reused, so a reference from an older generation can never bind.
 - `HistoryRev` — advances on append **and** on rewrite. Not a view identity.
 - `ViewId` + `View` — a view binds the ordered `ViewItem`s that were actually
-  presented (`id`, `seq`, content, group) together with the epoch and history
-  revision it was cut from. Display spelling (`m00001`) is compatibility only and
-  never resolves to anything (`display_spelling_is_compatibility_only`,
+  presented (`id`, `seq`, content, group) together with the store, incarnation,
+  epoch and history revision it was cut from. A view id alone is not identity:
+  ids restart after recovery, so identity is `(incarnation, view id)`. Display
+  spelling (`m00001`) is compatibility only and never resolves to anything
+  (`display_spelling_is_compatibility_only`,
   `unknown_view_is_not_resolvable_by_display_string`).
 - `CommitRev` — orders accepted host/kernel bindings, including rewrite
   transitions. Not a message or view count.
 
 `MsgId`/`Seq` are history-scoped; `Seq` (1-based position) is reassigned by a
-rewrite, so a moved message is observably reordered.
+rewrite, so a moved message is observably reordered. A reference carries the
+store, the incarnation, the epoch, the presenting view and the message identity:
+
+```rust
+MsgRef { store, incarnation, epoch, view, id, seq, content }
+```
+
+`Kernel::validate_ref` checks them in that order — store, incarnation, then the
+existing epoch/view/content/order checks — and reports the first two separately,
+as `RefError::ForeignStore { expected, found }` and
+`RefError::StaleIncarnation { view, issued, current }`. A host can therefore tell
+"another store", "minted before the last restart" and "different epoch" apart
+without inspecting the ref's payload.
 
 ## Protocol
 
@@ -204,6 +235,47 @@ gap; together they are what the invariant rests on. Here the medium is an
 infallible in-memory `Vec`, so the gate cannot fail *between* its two pushes —
 which is a property of this prototype, not of a real disk.
 
+**Recovery fences by identity, not by trust.** `Host::recover(point, history, log)`
+takes a `RecoveryPoint { store, incarnation_floor }` and refuses, before adopting
+anything:
+
+- `RecoverError::ForeignStore { expected, found }` — the recovered state names a
+  different store, which is a wiring error, not a stale capability;
+- `RecoverError::IncarnationRegressed { durable, floor }` — the recovered
+  incarnation is *below* the persisted floor, i.e. an older log was restored over
+  this one. Every counter inside such a log agrees with itself, so the floor is
+  the only evidence outside the restored bytes.
+
+`RecoveryPoint::first(store)` is floor `Incarnation(0)`; `Host::recovery_point()`
+returns the point describing the running kernel. A recovery that passes both
+checks adopts the recovered state, keeps the existing binding check, and enters
+`max(recovered, floor).next()` — a *new* incarnation, which is what fences
+capabilities minted before the crash even though their view ids are reissued. A
+durable view from an older incarnation stays loadable (it is history); a durable
+view naming another store is damage and fails closed as
+`Fault::Defect(Defect::ForeignViewStore { .. })`
+(`recovery_rejects_a_durable_view_cut_in_another_store`).
+
+**The new incarnation has to be recorded, or it is not an identity.** Recovery is
+read-only and the bump lives in memory, so two restarts from an unchanged log both
+open `Incarnation(2)`, both reissue `ViewId(1)`, and a capability abandoned at the
+first restart validates in the second — `(incarnation, view id)` repeats itself.
+The mirror-image failure is a host that persists a point the log never saw: the
+floor then outruns the durable incarnation and the *next* restart is refused as
+`IncarnationRegressed`. The host obligation is therefore ordered:
+
+```
+recover(point, history, log) -> persist_fence() -> persist the returned point -> issue capabilities
+```
+
+`Host::persist_fence()` records the state it just opened — incarnation included —
+through the same payload/commit pair as any accepted proposal, and returns the
+point that is *now* durable, so a persist-worthy point cannot be obtained from
+anywhere else. A host that accepts work before its next restart needs no fence: a
+commit records the whole state too, and `a_commit_after_recovery_also_persists_the_incarnation`
+pins that. `recovery_point()` stays an accessor, and its doc comment says which
+writes make its value safe to persist.
+
 **What this does not establish:** per-record atomicity is *assumed*, not
 achieved. There is no `fsync`, no `rename`, no O_DIRECT, no device cache
 behaviour, no torn-sector reasoning, no checksum, no authentication, no DB
@@ -224,23 +296,39 @@ prototype deliberately does not make.
 - Group extension by append is unsupported (immutable complete groups). Pending
   tool exchanges are not modelled.
 - View ids are session-scoped capabilities, not durable authority: after
-  recovery previously issued views are not resolvable, and an ephemeral view
-  issuance does not by itself mutate accepted state. A view issued only in memory
-  can therefore have its id reused after a crash for a different selection. One
-  nuance: an in-memory view is part of the kernel state a later accepted change
-  carries into its payload, so a view can become as durable as the next accepted
-  commit even though view issuance alone commits nothing.
+  recovery a pre-crash reference no longer validates (`StaleIncarnation`), and an
+  ephemeral view issuance does not by itself mutate accepted state. A view issued
+  only in memory is lost, and its id is reissued after a crash for a different
+  selection — harmless because identity is `(incarnation, view id)`, but it is
+  harmless *only while the incarnation is recorded*: the host must call
+  `persist_fence()` (or commit) before the next restart, or the second restart
+  reopens the same incarnation and the same view id and the abandoned reference
+  validates again. The id alone identifies nothing either way. One nuance: an
+  in-memory view is part of the kernel state a later accepted change carries into
+  its payload, so a view can become as durable as the next accepted commit — and
+  `persist_fence()` records the views issued before it, which makes them durable
+  but still fenced.
 - Equality is exact structural equality, not a hash. It detects drift and
   accidental corruption; it is not a defence against a malicious writer.
-- **Single history lineage per kernel.** Identity is `(epoch, view, message)` plus
-  content, with no store component, so two stores initialised from identical bytes
-  issue equal references and a foreign reference validates structurally
-  (`documented_boundary_cross_store_refs_collide_without_a_store_id`). Isolating
-  stores, imports, backups or rollbacks requires a durable `StoreId` folded into
-  every epoch and view id; that is not modelled here and must not be assumed.
-  Both open gaps (store identity, view fencing) are evaluated with options,
-  estimates and proposed contract wording in
-  [`docs/store-identity-and-view-fencing.md`](docs/store-identity-and-view-fencing.md).
+- **Store identity is host-supplied, not host-enforced.** `StoreId` is a namespace
+  the host allocates and persists; the kernel rejects a capability from another
+  store (`RefError::ForeignStore`) and a log from another store
+  (`RecoverError::ForeignStore`), but two hosts that both claim `StoreId(1)` are
+  indistinguishable. Ids are namespacing, not authentication.
+- **The incarnation floor lives outside the log, by necessity.** A value stored
+  inside the log is restored *with* the log and detects nothing, so a host that
+  never persists a point cannot detect a rollback — it can only detect a foreign
+  store. The point to persist is the one `Host::persist_fence()` returns, never a
+  point read from a running kernel that has not recorded its incarnation: the
+  floor would outrun the log and the next legitimate restart would be refused as
+  `IncarnationRegressed`. Fencing makes a rollback's consequences visible (the
+  abandoned capabilities stop validating); it does not prevent the rollback.
+- **Persist-before-publish is host policy, not kernel behaviour.** A view that
+  must survive a crash has to be made durable by the host before it is exposed;
+  the kernel does not journal view issuance, and holds the view to be a
+  session-scoped capability by default. See
+  [`docs/store-identity-and-view-fencing.md`](docs/store-identity-and-view-fencing.md)
+  for the option matrix and the implementation record.
 - `Host::reconcile` records a rewrite transition durably. A reconciliation attempt
   before a rewrite is a *verdict*, not a durability failure: it returns
   `Reconciliation::Rejected(NotARewrite)` with `None` and writes no journal record
@@ -265,8 +353,8 @@ structural erosion is capped at 50% of total function mass
 `cargo test` and the mutation check, and replaces neither.
 
 Erosion is a ratio, not an absolute count: it is the share of AST mass sitting in
-functions at cyclomatic complexity above 10. This tree sits at **41.65%**
-(144 functions, 1,705.5 total mass, 710.3 in high-complexity functions), so the
+functions at cyclomatic complexity above 10. This tree sits at **38.38%**
+(166 functions, 1,872.4 total mass, 718.6 in high-complexity functions), so the
 50% cap holds with room for ordinary changes rather than only for no-op diffs.
 Adding a check without splitting the function that carries it will still trip
 `function-mass` (limit 80.0, delta 20.0) before erosion moves much.
@@ -277,6 +365,10 @@ Those figures come from a baseline artifact built at the current `main`:
 slop-gate index --ref HEAD --output /tmp/index.json
 slop-gate check --base <base-sha> --head HEAD --index /tmp/index.json
 ```
+
+`check` reads *revisions*, not the working tree: to gate an uncommitted change,
+snapshot it first (`git stash create` yields a commit sha without moving any ref)
+and pass that sha as `--head`.
 
 **The policy is not part of a pull request.** `slop-gate` reads
 `.slop-gate.toml` from the working tree, so a change that both weakened the rules
@@ -296,13 +388,13 @@ setting and not something this file can assert.
 ## Layout
 
 ```
-src/lib.rs        opaque identity newtypes
+src/lib.rs        opaque identity newtypes (store, incarnation, epoch, view, …)
 src/history.rs    authoritative host history: append, grouped append, rewrite
 src/kernel.rs     views, references, binding, prepare/accept/reconcile, accounting
-src/journal.rs    typed log, recovery, Host (durable commit boundary)
+src/journal.rs    typed log, recovery point, Host (durable commit boundary)
 tests/conformance.rs
 mutants.sh
-docs/contract.md  docs/assessment.md
+docs/contract.md  docs/assessment.md  docs/store-identity-and-view-fencing.md
 ```
 
 ## Provenance

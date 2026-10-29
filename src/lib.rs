@@ -37,3 +37,8 @@ macro_rules! opaque_id {
 }
 
 opaque_id!(Epoch, HistoryRev, KernelRev, CommitRev, MsgId, Seq, ViewId, BlockId, ProposalId, GroupId);
+
+// Store identity is *not* positional: it is supplied by the host at bootstrap and
+// persisted with the durable records, so recovery can tell "another store" from
+// "stale" by comparison instead of by luck (`docs/store-identity-and-view-fencing.md`).
+opaque_id!(StoreId, Incarnation);

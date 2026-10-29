@@ -7,9 +7,10 @@ use acp_txn::history::{Authored, GroupError, History};
 use acp_txn::journal::{DurabilityError, Host, HostError, Kind, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, Kernel, OmitReason, Op, Prepared,
-    Accounted, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation, State, View, ViewError,
+    Accounted, ProjectionError, ProposalDef, RecoveryPoint, RefError, ReconcileReject, Reconciliation, State,
+    View, ViewError,
 };
-use acp_txn::{BlockId, CommitRev, Epoch, GroupId, KernelRev, MsgId, ProposalId, Seq, ViewId};
+use acp_txn::{BlockId, CommitRev, Epoch, GroupId, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -21,6 +22,24 @@ fn hist(n: usize) -> History {
         h.append(format!("message {}", i + 1));
     }
     h
+}
+
+/// The store every test runs in unless it is deliberately crossing a boundary.
+fn store() -> StoreId {
+    StoreId(1)
+}
+
+/// A second store, distinct from `store()` and equal to it in every other way.
+fn other_store() -> StoreId {
+    StoreId(2)
+}
+
+/// The recovery point a host bootstrapped at `store()` must have persisted: the
+/// store it owns and no incarnation used yet. Recovery always opens a *new*
+/// incarnation, so the same point is valid for any number of restarts of the
+/// same durable log.
+fn point() -> RecoveryPoint {
+    RecoveryPoint::first(store())
 }
 
 fn retain_all(h: &History) -> Vec<Disposition> {
@@ -64,10 +83,28 @@ fn fold_candidate(host: &mut Host, h: &History, proposal: u64, ids: &[MsgId], di
 /// Bootstrap `n` messages and accept one fold over `ids` that covers exactly them.
 fn accepted_fold(n: usize, ids: &[MsgId]) -> (History, Host) {
     let h = hist(n);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let p = fold_candidate(&mut host, &h, 1, ids, cover_with(&h, ids));
     host.accept(&p).unwrap();
     (h, host)
+}
+
+/// Bootstrap a kernel at `store()` over `n` messages and prepare (without
+/// accepting) the single fold that covers exactly `ids`. Most single-commit
+/// tests open with this shape, so it has one spelling here.
+fn folded(n: usize, ids: &[MsgId]) -> (History, Kernel, ViewId, Prepared) {
+    let h = hist(n);
+    let mut k = Kernel::new(store(), &h);
+    let v = k.issue_view(&h).unwrap();
+    let ops = vec![fold(k.view(v).unwrap(), ids, vec![], "s")];
+    let p = k.prepare(&h, def(1, v, ops, cover_with(&h, ids))).unwrap();
+    (h, k, v, p)
+}
+
+/// Accept one fold over `ids`, covering exactly them, on the host that is already running.
+fn accept_fold(host: &mut Host, h: &History, proposal: u64, ids: &[MsgId]) {
+    let p = fold_candidate(host, h, proposal, ids, cover_with(h, ids));
+    host.accept(&p).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +152,7 @@ fn rewrite_opens_new_epoch_and_reassigns_order_tokens() {
 #[test]
 fn prepare_mutates_nothing() {
     let mut h = hist(4);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let before = snapshot(&k);
     let ids = vec![MsgId(1), MsgId(2)];
@@ -129,7 +166,7 @@ fn prepare_mutates_nothing() {
 #[test]
 fn fold_is_accepted_and_records_exact_provenance() {
     let h = hist(5);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ids = vec![MsgId(2), MsgId(3), MsgId(4)];
     let ops = vec![fold(k.view(v).unwrap(), &ids, vec![], "folded")];
@@ -155,7 +192,7 @@ fn fold_is_accepted_and_records_exact_provenance() {
 #[test]
 fn unaccounted_message_is_rejected() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ops = vec![fold(k.view(v).unwrap(), &[MsgId(1), MsgId(2)], vec![], "s")];
     let mut dispositions = cover_with(&h, &[MsgId(1), MsgId(2)]);
@@ -169,7 +206,7 @@ fn unaccounted_message_is_rejected() {
 #[test]
 fn omission_requires_an_explicit_reason_and_retained_pinning_is_allowed() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ops = vec![fold(k.view(v).unwrap(), &[MsgId(2), MsgId(3)], vec![], "s")];
 
@@ -197,7 +234,7 @@ fn omission_requires_an_explicit_reason_and_retained_pinning_is_allowed() {
 #[test]
 fn cover_must_be_reachable_from_the_declared_block() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ops = vec![fold(k.view(v).unwrap(), &[MsgId(1)], vec![], "s")];
     let mut dispositions = cover_with(&h, &[MsgId(1)]);
@@ -215,7 +252,7 @@ fn duplicate_and_group_splitting_dispositions_are_rejected() {
     let g = GroupId(7);
     h.append_grouped(vec![("tool call".to_string(), Some(g)), ("tool result".to_string(), Some(g))]).unwrap();
     h.append("unrelated");
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
 
     let ops = vec![fold(k.view(v).unwrap(), &[MsgId(1), MsgId(2), MsgId(3)], vec![], "s")];
@@ -238,7 +275,7 @@ fn duplicate_and_group_splitting_dispositions_are_rejected() {
 #[test]
 fn missing_dependency_and_empty_sources_are_rejected() {
     let h = hist(2);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ids = vec![MsgId(1)];
     let ops = vec![fold(k.view(v).unwrap(), &ids, vec![BlockId(99)], "s")];
@@ -257,7 +294,7 @@ fn missing_dependency_and_empty_sources_are_rejected() {
 #[test]
 fn batch_is_all_or_nothing() {
     let h = hist(4);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let prior = k.state().commit_rev;
 
@@ -291,7 +328,7 @@ fn batch_is_all_or_nothing() {
 #[test]
 fn an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference() {
     let mut h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ids = vec![MsgId(1), MsgId(2)];
     let d = def(1, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids));
@@ -323,7 +360,7 @@ fn an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference(
 #[test]
 fn rewritten_epoch_rejects_old_references() {
     let mut h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let r = k.view(v).unwrap().msg_ref(MsgId(1)).unwrap();
 
@@ -338,11 +375,7 @@ fn rewritten_epoch_rejects_old_references() {
 
 #[test]
 fn truncated_history_cannot_certify_deletion() {
-    let h = hist(5);
-    let mut k = Kernel::new(&h);
-    let v = k.issue_view(&h).unwrap();
-    let ids = vec![MsgId(4), MsgId(5)];
-    let p = k.prepare(&h, def(1, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids))).unwrap();
+    let (h, mut k, v, p) = folded(5, &[MsgId(4), MsgId(5)]);
     k.accept(&h, &p).unwrap();
     let before = snapshot(&k);
 
@@ -386,7 +419,7 @@ fn truncated_history_cannot_certify_deletion() {
 #[test]
 fn two_views_over_one_history_do_not_alias_even_with_colliding_display_slots() {
     let h = hist(4);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let a = k.issue_filtered_view(&h, &[MsgId(1), MsgId(3)]).unwrap();
     let b = k.issue_filtered_view(&h, &[MsgId(2)]).unwrap();
     assert_ne!(a, b);
@@ -428,7 +461,7 @@ fn two_views_over_one_history_do_not_alias_even_with_colliding_display_slots() {
 #[test]
 fn unknown_view_is_not_resolvable_by_display_string() {
     let h = hist(2);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let mut r = k.view(v).unwrap().msg_ref_at(0).unwrap();
     r.view = ViewId(99);
@@ -443,7 +476,7 @@ fn unknown_view_is_not_resolvable_by_display_string() {
 #[test]
 fn identity_alone_does_not_authorise_changed_content() {
     let mut h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let ids = vec![MsgId(1)];
     let prepared = k.prepare(&h, def(1, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids))).unwrap();
@@ -466,11 +499,7 @@ fn identity_alone_does_not_authorise_changed_content() {
 
 #[test]
 fn duplicate_acceptance_returns_the_receipt_without_reapplying() {
-    let h = hist(3);
-    let mut k = Kernel::new(&h);
-    let v = k.issue_view(&h).unwrap();
-    let ids = vec![MsgId(1), MsgId(2)];
-    let p = k.prepare(&h, def(1, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids))).unwrap();
+    let (h, mut k, _v, p) = folded(3, &[MsgId(1), MsgId(2)]);
 
     let first = k.accept(&h, &p).unwrap();
     let AcceptOutcome::Committed { commit_rev, kernel_rev, blocks, .. } = first else { panic!() };
@@ -486,7 +515,7 @@ fn duplicate_acceptance_returns_the_receipt_without_reapplying() {
 #[test]
 fn competing_proposals_from_one_base_commit_cannot_both_apply() {
     let h = hist(4);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let vw = k.view(v).unwrap();
 
@@ -514,7 +543,7 @@ fn competing_proposals_from_one_base_commit_cannot_both_apply() {
 #[test]
 fn a_reused_proposal_token_for_a_different_candidate_is_rejected() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let vw = k.view(v).unwrap().clone();
     let ids = vec![MsgId(1)];
@@ -528,7 +557,7 @@ fn a_reused_proposal_token_for_a_different_candidate_is_rejected() {
 #[test]
 fn no_op_acceptance_does_not_advance_any_revision() {
     let h = hist(2);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let p = k.prepare(&h, def(1, v, vec![], retain_all(&h))).unwrap();
     let before = snapshot(&k);
@@ -541,7 +570,7 @@ fn no_op_acceptance_does_not_advance_any_revision() {
 // ---------------------------------------------------------------------------
 
 fn kernel_with_block(h: &mut History, ids: &[MsgId]) -> (Kernel, ViewId, BlockId) {
-    let mut k = Kernel::new(h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(h).unwrap();
     let ops = vec![fold(k.view(v).unwrap(), ids, vec![], "folded")];
     let p = k.prepare(h, def(1, v, ops, cover_with(h, ids))).unwrap();
@@ -707,7 +736,7 @@ fn appending_unrelated_history_leaves_a_complete_group_binding_valid() {
 #[test]
 fn aba_rewrite_back_to_identical_bytes_resurrects_nothing() {
     let mut h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v1 = k.issue_view(&h).unwrap();
     let old_ref = k.view(v1).unwrap().msg_ref(MsgId(1)).unwrap();
     let ids = vec![MsgId(1), MsgId(2)];
@@ -748,7 +777,7 @@ fn aba_rewrite_back_to_identical_bytes_resurrects_nothing() {
 #[test]
 fn transitive_coverage_crosses_child_blocks() {
     let h = hist(4);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let vw = k.view(v).unwrap().clone();
 
@@ -789,7 +818,7 @@ fn transitive_coverage_crosses_child_blocks() {
 
 fn committed_host(commits: usize) -> Host {
     let mut h = hist(5);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     for i in 0..commits {
         h = host.history.clone();
         let v = host.kernel.issue_view(&h).unwrap();
@@ -804,7 +833,7 @@ fn committed_host(commits: usize) -> Host {
 #[test]
 fn accept_commits_durably_and_advances_the_log_once() {
     let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     assert_eq!(host.log.records.len(), 2, "bootstrap writes one payload/commit pair");
 
     let v = host.kernel.issue_view(&h).unwrap();
@@ -828,7 +857,7 @@ fn accept_commits_durably_and_advances_the_log_once() {
 
 #[test]
 fn crash_at_every_record_boundary_recovers_exactly_one_complete_state() {
-    let mut host = Host::bootstrap(hist(4)).unwrap();
+    let mut host = Host::bootstrap(store(), hist(4)).unwrap();
     for n in 0..3u64 {
         let h = host.history.clone();
         let v = host.kernel.issue_view(&h).unwrap();
@@ -845,7 +874,7 @@ fn crash_at_every_record_boundary_recovers_exactly_one_complete_state() {
     for boundary in 0..=total {
         let mut log = full.clone();
         log.truncate_to(boundary);
-        let recovered = Host::recover(h.clone(), log.clone());
+        let recovered = Host::recover(point(), h.clone(), log.clone());
 
         // Records are payload/commit pairs; the bootstrap pair is commit 0, so a
         // prefix of `boundary` records has commit revision boundary/2 - 1.
@@ -869,7 +898,7 @@ fn crash_at_every_record_boundary_recovers_exactly_one_complete_state() {
                 assert_eq!(st.binding, Binding::of(&h));
                 assert!(st.validate_provenance().is_ok());
                 // Idempotent: recovering the same log twice yields the same state.
-                let again = Host::recover(h.clone(), log.clone()).unwrap();
+                let again = Host::recover(point(), h.clone(), log.clone()).unwrap();
                 assert_eq!(again.kernel.state(), st);
                 // And the recovered kernel continues to work.
                 let mut again_kernel = again.kernel;
@@ -895,18 +924,18 @@ fn torn_tail_is_an_uncommitted_candidate_and_is_discarded() {
     assert_eq!(log.records.len(), 4);
 
     log.tear_last(); // the commit record itself is half written
-    let restarted = Host::recover(host.history.clone(), log).unwrap();
+    let restarted = Host::recover(point(), host.history.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0));
     assert!(restarted.kernel.state().blocks.is_empty());
 
     let mut log = host.log.clone();
     log.truncate_to(3); // payload written, commit decision never reached
-    let restarted = Host::recover(host.history.clone(), log).unwrap();
+    let restarted = Host::recover(point(), host.history.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0), "materialisation without commit is not a commit");
 
     let mut log = host.log.clone();
     log.tear_at(2); // the payload itself is only partly written
-    let restarted = Host::recover(host.history.clone(), log).unwrap();
+    let restarted = Host::recover(point(), host.history.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0));
 }
 
@@ -918,13 +947,13 @@ fn torn_or_damaged_interior_record_fails_closed() {
     let mut log = host.log.clone();
     log.tear_at(2); // first payload, but later commits exist
     assert!(
-        matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })),
+        matches!(Host::recover(point(), host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })),
         "damage inside a committed prefix must not fall back to an earlier state"
     );
 
     let mut log = host.log.clone();
     log.tear_at(3);
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
+    assert!(matches!(Host::recover(point(), host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
 }
 
 #[test]
@@ -933,21 +962,21 @@ fn missing_payload_or_swapped_payloads_are_rejected() {
 
     let mut log = host.log.clone();
     log.remove(2); // payload for commit 1 gone, commit record remains
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::OrphanCommit { .. })));
+    assert!(matches!(Host::recover(point(), host.history.clone(), log), Err(RecoverError::OrphanCommit { .. })));
 
     let mut log = host.log.clone();
     log.swap_kind(2, 4); // payloads of two valid records exchanged
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
+    assert!(matches!(Host::recover(point(), host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
 
     let mut log = host.log.clone();
     log.remove(3); // commit 1 present, payload of commit 2 remains alone
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
+    assert!(matches!(Host::recover(point(), host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
 }
 
 #[test]
 fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
     let h = hist(4);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
 
     let v = host.kernel.issue_view(&h).unwrap();
     let vw = host.kernel.view(v).unwrap().clone();
@@ -964,7 +993,7 @@ fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
 
     // (a) The commit decision is durable but its acknowledgement was lost: the
     // retry returns the receipt and must not apply the proposal a second time.
-    let mut restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let mut restarted = Host::recover(point(), h.clone(), host.log.clone()).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(2));
     assert_eq!(
         restarted.kernel.accept(&h, &p2).unwrap(),
@@ -974,26 +1003,41 @@ fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
     assert_eq!(restarted.kernel.state().blocks.len(), 2, "no block was duplicated");
 
     // (b) The commit decision never reached the log: the retry is not already
-    // applied, so it is applied exactly once, at the next commit revision.
+    // applied. Its refs were fenced by the restart, so replaying the same bytes is
+    // refused outright — the host must re-present and re-plan in the incarnation
+    // it is running in, rather than reapply a pre-crash capability.
     let mut log = host.log.clone();
     log.truncate_to(4);
-    let mut restarted = Host::recover(h.clone(), log).unwrap();
+    let mut restarted = Host::recover(point(), h.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(1));
+    assert_eq!(
+        restarted.kernel.accept(&h, &p2).unwrap_err(),
+        Fault::Ref {
+            op: 0,
+            index: 0,
+            err: RefError::StaleIncarnation { view: v, issued: Incarnation(1), current: Incarnation(2) }
+        },
+        "the pre-crash capability does not survive the restart"
+    );
 
-    let retry = restarted.kernel.prepare(&h, def(2, v, vec![fold(&vw, &[MsgId(2)], vec![], "two")], cover_with(&h, &[MsgId(2)]))).unwrap();
+    let v3 = restarted.kernel.issue_view(&h).unwrap();
+    let retry = restarted.kernel
+        .prepare(&h, def(2, v3, vec![fold(restarted.kernel.view(v3).unwrap(), &[MsgId(2)], vec![], "two")], cover_with(&h, &[MsgId(2)])))
+        .unwrap();
     let (outcome, durable) = restarted.accept(&retry).unwrap();
     assert!(matches!(outcome, AcceptOutcome::Committed { commit_rev: CommitRev(2), .. }));
     assert_eq!(durable, Some(CommitRev(2)));
 
     // (c) After a *later* commit the same retry still cannot reapply or move a
-    // revision: the receipt is returned and the committed state is untouched.
+    // revision: the re-planned proposal holds id 2, so the pre-crash body is a
+    // reuse of that token, and the committed state is untouched.
     let v2 = restarted.kernel.issue_view(&h).unwrap();
     let p3 = restarted.kernel.prepare(&h, def(3, v2, vec![fold(restarted.kernel.view(v2).unwrap(), &[MsgId(3)], vec![], "three")], cover_with(&h, &[MsgId(3)]))).unwrap();
     restarted.accept(&p3).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(3));
     assert_eq!(
-        restarted.kernel.accept(&h, &p2).unwrap(),
-        AcceptOutcome::Duplicate { commit_rev: CommitRev(2) }
+        restarted.kernel.accept(&h, &p2).unwrap_err(),
+        Fault::TokenReused(ProposalId(2))
     );
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(3));
     assert_eq!(restarted.kernel.state().blocks.len(), 3);
@@ -1018,13 +1062,13 @@ fn recovery_lifts_allocation_counters_above_the_recovered_state() {
 #[test]
 fn a_view_issued_after_the_last_commit_is_not_a_durable_capability() {
     let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let durable_log = host.log.clone();
 
     let v = host.kernel.issue_view(&h).unwrap(); // publication mutates in-memory state only
     assert_eq!(host.log, durable_log, "issuing a view writes no durable record");
 
-    let restarted = Host::recover(h.clone(), durable_log).unwrap();
+    let restarted = Host::recover(point(), h.clone(), durable_log).unwrap();
     assert_eq!(restarted.kernel.view(v), None, "an unpublished view does not survive a restart");
     let k = restarted.kernel;
     assert_eq!(
@@ -1032,6 +1076,230 @@ fn a_view_issued_after_the_last_commit_is_not_a_durable_capability() {
         Fault::Defect(Defect::UnknownBaseView(v))
     );
 }
+
+#[test]
+fn recovery_rejects_a_log_written_by_a_different_store() {
+    let h = hist(3);
+    let mut host = Host::bootstrap(other_store(), h.clone()).unwrap();
+    accept_fold(&mut host, &h, 1, &[MsgId(1)]);
+
+    // The caller's point names the store it owns; the records name another one.
+    assert_eq!(
+        Host::recover(point(), h.clone(), host.log.clone()).unwrap_err(),
+        RecoverError::ForeignStore { expected: store(), found: other_store() },
+        "recovery must not adopt records from another store"
+    );
+    // The point that matches the records recovers: the rejection is identity, not luck.
+    assert!(Host::recover(RecoveryPoint::first(other_store()), h.clone(), host.log.clone()).is_ok());
+}
+
+#[test]
+fn recovery_rejects_a_durable_view_cut_in_another_store() {
+    let host = committed_host(1);
+    let mut log = host.log.clone();
+    for r in log.records.iter_mut() {
+        if let Kind::Payload { state } = &mut r.kind {
+            for v in state.views.values_mut() {
+                v.store = other_store();
+            }
+        }
+    }
+    assert_eq!(
+        Host::recover(point(), host.history.clone(), log).unwrap_err(),
+        RecoverError::InvalidState(Fault::Defect(Defect::ForeignViewStore {
+            view: ViewId(0),
+            expected: store(),
+            found: other_store()
+        })),
+        "a durable view naming another store is damage, not a record"
+    );
+}
+
+#[test]
+fn references_from_a_previous_incarnation_are_rejected_after_restart() {
+    // Identity is `(incarnation, view id)`, not the bare view counter: restarting
+    // reissues view ids from the last durable state, so the counter alone cannot
+    // tell a capability minted before the crash from one minted after it.
+    let h = hist(3);
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
+    accept_fold(&mut host, &h, 1, &[MsgId(1)]);
+    let durable_log = host.log.clone();
+
+    // A view that only ever existed in RAM: no record of it is durable, so the
+    // restart has no reason not to issue the same id again.
+    let v = host.kernel.issue_view(&h).unwrap();
+    let precrash = host.kernel.view(v).unwrap().msg_ref(MsgId(2)).unwrap();
+    assert_eq!(host.log, durable_log, "issuing a view writes no durable record");
+
+    let mut restarted = Host::recover(point(), h.clone(), durable_log).unwrap();
+    let reissued = restarted.kernel.issue_view(&h).unwrap();
+    assert_eq!(reissued, v, "the view id is reissued after restart");
+    let fresh = restarted.kernel.view(reissued).unwrap().msg_ref(MsgId(2)).unwrap();
+    assert_ne!(precrash, fresh, "same store, same view id, same content: only the incarnation differs");
+
+    assert_eq!(
+        restarted.kernel.validate_ref(&h, &precrash),
+        Err(RefError::StaleIncarnation { view: v, issued: Incarnation(1), current: Incarnation(2) }),
+        "the pre-crash capability is fenced even though its view id is live again"
+    );
+    assert_eq!(restarted.kernel.validate_ref(&h, &fresh), Ok(()), "the freshly issued ref validates");
+}
+
+#[test]
+fn recovery_refuses_to_lower_the_incarnation() {
+    let host = committed_host(1);
+
+    assert_eq!(
+        Host::recover(RecoveryPoint { store: store(), incarnation_floor: Incarnation(7) }, host.history.clone(), host.log.clone())
+            .unwrap_err(),
+        RecoverError::IncarnationRegressed { durable: Incarnation(1), floor: Incarnation(7) },
+        "a floor above the durable incarnation is a rollback, not a restart"
+    );
+
+    // A floor exactly at the durable incarnation is the normal case and still
+    // opens a new incarnation: the floor is a lower bound, not a ceiling.
+    let ok = Host::recover(
+        RecoveryPoint { store: store(), incarnation_floor: Incarnation(1) },
+        host.history.clone(),
+        host.log.clone(),
+    )
+    .unwrap();
+    assert_eq!(ok.kernel.state().incarnation, Incarnation(2));
+}
+
+#[test]
+fn rollback_to_a_backup_cannot_resurrect_abandoned_capabilities() {
+    let h = hist(4);
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
+    accept_fold(&mut host, &h, 1, &[MsgId(1)]);
+    let backup = host.log.clone(); // an older durable image
+    let checkpoint = host.recovery_point(); // the only evidence outside the log
+
+    // The store keeps running after a restart: more work, and a capability that
+    // will be abandoned by the rollback.
+    let mut host = Host::recover(checkpoint, h.clone(), backup.clone()).unwrap();
+    accept_fold(&mut host, &h, 2, &[MsgId(2)]);
+    let v = host.kernel.issue_view(&h).unwrap();
+    let abandoned = host.kernel.view(v).unwrap().msg_ref(MsgId(3)).unwrap();
+    let newer = host.recovery_point();
+    assert!(newer.incarnation_floor > checkpoint.incarnation_floor, "recovery advanced the floor");
+
+    // Installing the backup over the live store is refused. Every counter inside
+    // the backup agrees with itself, so the floor is the only thing that can tell.
+    assert_eq!(
+        Host::recover(newer, h.clone(), backup.clone()).unwrap_err(),
+        RecoverError::IncarnationRegressed { durable: Incarnation(1), floor: newer.incarnation_floor }
+    );
+
+    // With the stale point the restore is accepted — and the abandoned capability
+    // dies with the work it belonged to: the restart opens a new incarnation and
+    // the view it was minted from is not in the recovered state at all.
+    let rolled = Host::recover(checkpoint, h.clone(), backup).unwrap();
+    assert_eq!(rolled.kernel.state().commit_rev, CommitRev(1), "the rollback lost the later commit");
+    assert_eq!(rolled.kernel.state().incarnation, Incarnation(2));
+    assert_eq!(
+        rolled.kernel.validate_ref(&h, &abandoned),
+        Err(RefError::UnknownView(v)),
+        "a capability whose view did not survive the rollback cannot be used"
+    );
+}
+
+#[test]
+fn recovery_with_a_matching_point_and_floor_succeeds_and_bumps_the_incarnation() {
+    let (h, host) = accepted_fold(3, &[MsgId(1)]);
+    let committed_view = *host.kernel.state().views.keys().next().unwrap();
+    let precrash = host.kernel.view(committed_view).unwrap().msg_ref(MsgId(1)).unwrap();
+
+    let mut restarted = Host::recover(host.recovery_point(), h.clone(), host.log.clone()).unwrap();
+    assert_eq!(
+        restarted.kernel.state().incarnation,
+        Incarnation(2),
+        "a matching point recovers, and every recovery opens a new incarnation"
+    );
+    assert!(restarted.kernel.state().views.contains_key(&committed_view), "committed views still load");
+    assert_eq!(
+        restarted.kernel.validate_ref(&h, &precrash),
+        Err(RefError::StaleIncarnation {
+            view: committed_view,
+            issued: Incarnation(1),
+            current: Incarnation(2)
+        }),
+        "a view that loads is not a live capability"
+    );
+
+    let p = fold_candidate(&mut restarted, &h, 2, &[MsgId(2)], cover_with(&h, &[MsgId(2)]));
+    restarted.accept(&p).unwrap();
+    let v = restarted.kernel.issue_view(&h).unwrap();
+    let fresh = restarted.kernel.view(v).unwrap().msg_ref(MsgId(3)).unwrap();
+    assert_eq!(restarted.kernel.validate_ref(&h, &fresh), Ok(()), "freshly issued refs validate");
+    assert_eq!(restarted.recovery_point().incarnation_floor, Incarnation(2), "the point follows the kernel");
+}
+
+#[test]
+fn restart_without_an_intervening_commit_recovers_after_the_fence_is_persisted() {
+    // The incarnation bump lives only in memory until something durable records
+    // it. A second restart then holds the log's older incarnation and the floor
+    // the host legitimately persisted, and reports a normal restart as a
+    // rollback: the store cannot start at all. `persist_fence` is the only way to
+    // obtain a point that is already durable, and therefore safe to persist.
+    let (h, host) = accepted_fold(3, &[MsgId(1)]);
+    let mut first = Host::recover(host.recovery_point(), h.clone(), host.log.clone()).unwrap();
+    assert_eq!(first.kernel.state().incarnation, Incarnation(2));
+    assert_eq!(first.log, host.log, "recovery writes nothing");
+
+    let records = first.log.records.len();
+    let safe = first.persist_fence().unwrap();
+    assert_eq!(first.log.records.len(), records + 2, "the fence records one payload/commit pair");
+    assert_eq!(safe.incarnation_floor, Incarnation(2), "the returned point is the durable one");
+
+    let second = Host::recover(safe, h.clone(), first.log.clone()).unwrap();
+    assert_eq!(
+        second.kernel.state().incarnation,
+        Incarnation(3),
+        "a restart after a durable fence recovers instead of reporting a rollback"
+    );
+}
+
+#[test]
+fn capabilities_minted_before_the_fence_was_persisted_are_fenced_after_the_next_restart() {
+    // `(incarnation, view id)` separates capabilities only while the incarnation
+    // is not reissued. Two restarts from an unchanged log both open
+    // `Incarnation(2)`, both reissue `ViewId(1)`, and the abandoned capability
+    // validates again — the identity repeats itself. Recording the bump makes the
+    // second restart open `Incarnation(3)` and the old ref dies with its run.
+    let (h, host) = accepted_fold(3, &[MsgId(1)]);
+
+    let mut first = Host::recover(host.recovery_point(), h.clone(), host.log.clone()).unwrap();
+    let safe = first.persist_fence().unwrap();
+    // Issued after the fence, exactly as the host obligation prescribes; it is
+    // still RAM-only, so the next restart has no reason not to reuse the id.
+    let v = first.kernel.issue_view(&h).unwrap();
+    let abandoned = first.kernel.view(v).unwrap().msg_ref(MsgId(2)).unwrap();
+
+    let mut second = Host::recover(safe, h.clone(), first.log.clone()).unwrap();
+    let reissued = second.kernel.issue_view(&h).unwrap();
+    assert_eq!(reissued, v, "the view id is reissued from the durable state");
+    assert_eq!(
+        second.kernel.validate_ref(&h, &abandoned),
+        Err(RefError::StaleIncarnation { view: v, issued: Incarnation(2), current: Incarnation(3) }),
+        "the incarnation the capability was minted in never comes back"
+    );
+    let fresh = second.kernel.view(reissued).unwrap().msg_ref(MsgId(2)).unwrap();
+    assert_eq!(second.kernel.validate_ref(&h, &fresh), Ok(()), "the freshly issued ref validates");
+}
+
+#[test]
+fn a_commit_after_recovery_also_persists_the_incarnation() {
+    // A commit records the whole state, incarnation included, so a host that does
+    // work immediately after recovery does not need to call `persist_fence` first.
+    let (h, host) = accepted_fold(3, &[MsgId(1)]);
+    let mut restarted = Host::recover(host.recovery_point(), h.clone(), host.log.clone()).unwrap();
+    accept_fold(&mut restarted, &h, 2, &[MsgId(2)]);
+
+    let again = Host::recover(restarted.recovery_point(), h.clone(), restarted.log.clone()).unwrap();
+    assert_eq!(again.kernel.state().incarnation, Incarnation(3), "the commit made the bump durable");
+}
+
 
 #[test]
 fn rewrite_transitions_are_ordered_by_commit_revision() {
@@ -1044,7 +1312,7 @@ fn rewrite_transitions_are_ordered_by_commit_revision() {
     assert!(matches!(outcome, Reconciliation::Reconciled { .. }));
     assert_eq!(commit_rev, Some(CommitRev(2)), "a rewrite transition occupies a commit revision");
 
-    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let restarted = Host::recover(point(), h.clone(), host.log.clone()).unwrap();
     assert_eq!(restarted.kernel.state().epoch, h.epoch());
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(2));
     assert_eq!(restarted.kernel.state().binding, Binding::of(&h));
@@ -1074,7 +1342,7 @@ fn display_spelling_is_compatibility_only() {
 #[test]
 fn a_candidate_altered_after_validation_is_not_committed() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let vw = k.view(v).unwrap().clone();
     let ids = vec![MsgId(1)];
@@ -1104,7 +1372,7 @@ fn a_candidate_altered_after_validation_is_not_committed() {
 #[test]
 fn sources_must_be_declared_in_history_order() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let vw = k.view(v).unwrap().clone();
     let before = snapshot(&k);
@@ -1124,7 +1392,7 @@ fn sources_must_be_declared_in_history_order() {
 #[test]
 fn a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted() {
     let mut h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let v = host.kernel.issue_view(&h).unwrap();
     let ids = vec![MsgId(1)];
     let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
@@ -1151,7 +1419,7 @@ fn a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted() {
 #[test]
 fn accepted_projection_is_explicit_and_survives_recovery() {
     let h = hist(4);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let v = host.kernel.issue_view(&h).unwrap();
     let ids = vec![MsgId(1), MsgId(2), MsgId(3)];
     let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded 1..3")];
@@ -1176,14 +1444,14 @@ fn accepted_projection_is_explicit_and_survives_recovery() {
     );
     assert_eq!(projection[3].accounted, Accounted { retain: false, cover: None, omit: Some(OmitReason::PolicyBudget) });
 
-    let restarted = Host::recover(host.history.clone(), host.log.clone()).unwrap();
+    let restarted = Host::recover(point(), host.history.clone(), host.log.clone()).unwrap();
     assert_eq!(restarted.kernel.projection().unwrap(), Some(projection), "the projection is committed state");
 }
 
 #[test]
 fn a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap() {
     let mut h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let v = host.kernel.issue_view(&h).unwrap();
     let ids = vec![MsgId(1), MsgId(2)];
     let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "folded")];
@@ -1217,7 +1485,7 @@ fn a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap() {
 #[test]
 fn a_view_selection_with_an_unknown_identity_is_rejected_atomically() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let before = snapshot(&k);
     assert_eq!(k.issue_filtered_view(&h, &[MsgId(1), MsgId(99)]), Err(ViewError::UnknownMessage(MsgId(99))));
     assert_eq!(snapshot(&k), before, "no view is allocated and no partial selection is presented");
@@ -1226,7 +1494,7 @@ fn a_view_selection_with_an_unknown_identity_is_rejected_atomically() {
 #[test]
 fn a_view_selection_out_of_history_order_is_rejected_atomically() {
     let h = hist(3);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let before = snapshot(&k);
     assert_eq!(
         k.issue_filtered_view(&h, &[MsgId(3), MsgId(1)]),
@@ -1238,7 +1506,7 @@ fn a_view_selection_out_of_history_order_is_rejected_atomically() {
 #[test]
 fn a_retained_message_cannot_also_be_omitted() {
     let h = hist(2);
-    let mut k = Kernel::new(&h);
+    let mut k = Kernel::new(store(), &h);
     let v = k.issue_view(&h).unwrap();
     let before = snapshot(&k);
     let dispositions = vec![
@@ -1255,7 +1523,7 @@ fn a_retained_message_cannot_also_be_omitted() {
 #[test]
 fn a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing() {
     let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let log = host.log.clone();
     let before = snapshot(&host.kernel);
     let (outcome, durable) = host.reconcile().expect("a non-rewrite reconciliation is a verdict, not a durability failure");
@@ -1269,28 +1537,38 @@ fn a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing() {
 }
 
 #[test]
-fn documented_boundary_cross_store_refs_collide_without_a_store_id() {
-    // Two stores initialised from identical bytes. Identity is (epoch, view,
-    // message) plus content and carries no store component, so the same reference
-    // is structurally valid in both. Isolating stores, imports, or rollbacks needs
-    // a durable StoreId folded into every epoch/view id, which this prototype
-    // deliberately does not model (see REPORT.md, limits).
+fn cross_store_references_are_rejected_even_with_identical_bytes() {
+    // Two stores started from byte-identical history. Every counter in both begins
+    // at zero, so the view ids collide and the refs are equal in every component
+    // except the store: only the store can tell them apart. This is the case the
+    // prototype previously reported as a documented boundary.
     let h_a = hist(3);
     let h_b = hist(3);
-    let mut k_a = Kernel::new(&h_a);
-    let mut k_b = Kernel::new(&h_b);
+    let mut k_a = Kernel::new(store(), &h_a);
+    let mut k_b = Kernel::new(other_store(), &h_b);
     let va = k_a.issue_view(&h_a).unwrap();
     let vb = k_b.issue_view(&h_b).unwrap();
     let foreign = k_b.view(vb).unwrap().msg_ref(MsgId(1)).unwrap();
+    let own = k_a.view(va).unwrap().msg_ref(MsgId(1)).unwrap();
 
     assert_eq!(va, vb, "view ids are per-store counters");
-    assert_eq!(k_a.validate_ref(&h_a, &foreign), Ok(()), "a foreign ref is structurally indistinguishable");
+    assert_eq!(
+        k_a.validate_ref(&h_a, &foreign),
+        Err(RefError::ForeignStore { expected: store(), found: other_store() }),
+        "a ref minted by another store is foreign, not structurally indistinguishable"
+    );
+    assert_eq!(k_a.validate_ref(&h_a, &own), Ok(()), "the store's own refs still validate");
+    assert_eq!(
+        k_b.validate_ref(&h_b, &own),
+        Err(RefError::ForeignStore { expected: other_store(), found: store() }),
+        "the rejection is symmetric"
+    );
 }
 
 #[test]
 fn recovery_rejects_a_committed_projection_that_dangles() {
     let h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     assert_eq!(host.kernel.projection().unwrap(), None, "nothing is accepted before the first commit");
     let v = host.kernel.issue_view(&h).unwrap();
     let ids = vec![MsgId(1), MsgId(2)];
@@ -1310,7 +1588,7 @@ fn recovery_rejects_a_committed_projection_that_dangles() {
         }
     }
     assert_eq!(
-        Host::recover(h.clone(), log).unwrap_err(),
+        Host::recover(point(), h.clone(), log).unwrap_err(),
         RecoverError::InvalidState(Fault::Projection(ProjectionError::DanglingCover { msg: MsgId(1), block }))
     );
 }
@@ -1399,7 +1677,7 @@ fn recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message() {
         }
     }
     assert_eq!(
-        Host::recover(h.clone(), log).unwrap_err(),
+        Host::recover(point(), h.clone(), log).unwrap_err(),
         RecoverError::InvalidState(Fault::Projection(ProjectionError::CoverNotInBlock { msg: MsgId(3), block }))
     );
 }
@@ -1420,7 +1698,7 @@ fn recovery_rejects_accounting_for_a_message_outside_the_binding() {
         }
     }
     assert_eq!(
-        Host::recover(h.clone(), log).unwrap_err(),
+        Host::recover(point(), h.clone(), log).unwrap_err(),
         RecoverError::InvalidState(Fault::Projection(ProjectionError::UnboundAccounting { msg: MsgId(99) }))
     );
 }
@@ -1429,7 +1707,7 @@ fn recovery_rejects_accounting_for_a_message_outside_the_binding() {
 #[test]
 fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
     let mut h = hist(3);
-    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut host = Host::bootstrap(store(), h.clone()).unwrap();
     let pinned = vec![
         Disposition::pinned_cover(MsgId(1), 0),
         Disposition::cover(MsgId(2), 0),
@@ -1447,7 +1725,7 @@ fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
 
     // A retained-and-covered entry, and coverage of a message the block really
     // represents, are exactly what recovery must accept.
-    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let restarted = Host::recover(point(), h.clone(), host.log.clone()).unwrap();
     assert_eq!(restarted.kernel.projection().unwrap(), Some(projection), "pinned coverage survives recovery");
 
     // Same raw identity, changed content: the block's source binding is broken,
@@ -1463,7 +1741,7 @@ fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
     assert!(matches!(outcome, Reconciliation::Reconciled { .. }));
     assert_eq!(durable, Some(CommitRev(2)));
 
-    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let restarted = Host::recover(point(), h.clone(), host.log.clone()).unwrap();
     assert_eq!(
         restarted.kernel.projection(),
         Err(ProjectionError::Unaccounted(MsgId(2))),
@@ -1477,7 +1755,7 @@ fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
 
 #[test]
 fn recovery_rejects_a_history_that_contradicts_the_committed_binding() {
-    let host = Host::bootstrap(hist(3)).unwrap();
+    let host = Host::bootstrap(store(), hist(3)).unwrap();
     let log = host.log.clone();
 
     // Same identities and order, different contents: a substituted or drifted
@@ -1487,22 +1765,22 @@ fn recovery_rejects_a_history_that_contradicts_the_committed_binding() {
     for i in 0..3 {
         drifted.append(format!("DIFFERENT {}", i + 1));
     }
-    let err = Host::recover(drifted, log.clone()).unwrap_err();
+    let err = Host::recover(point(), drifted, log.clone()).unwrap_err();
     assert!(
         matches!(err, RecoverError::InvalidState(Fault::Bind(BindError::PrefixDiverged { at: 0 }))),
         "recovery must reject a history that diverges from the committed binding, got {err:?}"
     );
 
     // The same log with the history it was bound to still recovers.
-    let replay = Host::bootstrap(hist(3)).unwrap();
+    let replay = Host::bootstrap(store(), hist(3)).unwrap();
     assert_eq!(replay.log, log, "bootstrap is deterministic for the same history");
-    assert!(Host::recover(hist(3), log).is_ok(), "the bound history must still recover");
+    assert!(Host::recover(point(), hist(3), log).is_ok(), "the bound history must still recover");
 }
 
 #[test]
 fn recovery_rejects_a_history_that_is_shorter_than_the_committed_binding() {
-    let host = Host::bootstrap(hist(3)).unwrap();
-    let err = Host::recover(hist(2), host.log.clone()).unwrap_err();
+    let host = Host::bootstrap(store(), hist(3)).unwrap();
+    let err = Host::recover(point(), hist(2), host.log.clone()).unwrap_err();
     assert!(
         matches!(err, RecoverError::InvalidState(Fault::Bind(BindError::Truncated { .. }))),
         "a history shorter than the committed binding cannot certify the store, got {err:?}"

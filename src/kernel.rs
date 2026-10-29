@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::history::{History, Message};
-use crate::{BlockId, CommitRev, Epoch, GroupId, HistoryRev, KernelRev, MsgId, ProposalId, Seq, ViewId};
+use crate::{
+    BlockId, CommitRev, Epoch, GroupId, HistoryRev, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId,
+    ViewId,
+};
 
 // ---------------------------------------------------------------------------
 // Presented views and references
@@ -30,6 +33,11 @@ impl ViewItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub id: ViewId,
+    /// The store that cut this view, and the incarnation it was cut in. A ref
+    /// carries both, so a view id reissued after a restart cannot resurrect a
+    /// capability minted before it: identity is `(incarnation, view id)`.
+    pub store: StoreId,
+    pub incarnation: Incarnation,
     pub epoch: Epoch,
     pub history_rev: HistoryRev,
     pub items: Vec<ViewItem>,
@@ -53,7 +61,15 @@ impl View {
     }
 
     fn ref_for(&self, item: &ViewItem) -> MsgRef {
-        MsgRef { epoch: self.epoch, view: self.id, id: item.id, seq: item.seq, content: item.content.clone() }
+        MsgRef {
+            store: self.store,
+            incarnation: self.incarnation,
+            epoch: self.epoch,
+            view: self.id,
+            id: item.id,
+            seq: item.seq,
+            content: item.content.clone(),
+        }
     }
 }
 
@@ -61,6 +77,8 @@ impl View {
 /// token and content that view showed. Bare display strings are never refs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MsgRef {
+    pub store: StoreId,
+    pub incarnation: Incarnation,
     pub epoch: Epoch,
     pub view: ViewId,
     pub id: MsgId,
@@ -70,6 +88,12 @@ pub struct MsgRef {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefError {
+    /// The ref was minted in another store. Checked first: a host that mixes
+    /// stores must be able to name that without inspecting the rest of the ref.
+    ForeignStore { expected: StoreId, found: StoreId },
+    /// The ref was minted before the incarnation that is running now — a view id
+    /// reused after restart, or a capability that outlived its crash.
+    StaleIncarnation { view: ViewId, issued: Incarnation, current: Incarnation },
     WrongEpoch { expected: Epoch, found: Epoch },
     UnknownView(ViewId),
     ViewEpochMismatch { view: ViewId, view_epoch: Epoch, ref_epoch: Epoch },
@@ -233,6 +257,12 @@ pub enum ProjectionError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
+    /// The store this state belongs to. Fixed at bootstrap and copied into every
+    /// view and ref, so records from two stores never line up by accident.
+    pub store: StoreId,
+    /// Bumped on every recovery. Everything minted in an earlier incarnation is
+    /// fenced, even where a view id is reissued.
+    pub incarnation: Incarnation,
     pub epoch: Epoch,
     pub history_rev: HistoryRev,
     pub kernel_rev: KernelRev,
@@ -280,6 +310,9 @@ pub enum Defect {
     CoverNotInSources { msg: MsgId, index: usize },
     Cycle(BlockId),
     PlanDrift,
+    /// A durable view naming another store than the state that carries it. No
+    /// op sequence can produce it, so it is damage rather than a usable record.
+    ForeignViewStore { view: ViewId, expected: StoreId, found: StoreId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,15 +374,37 @@ pub enum Reconciliation {
 // Kernel
 // ---------------------------------------------------------------------------
 
+/// What a host must persist outside the journal to detect a rollback.
+///
+/// The journal alone cannot: restoring an older log restores its old
+/// incarnation too, and every counter in it agrees with itself. The floor is the
+/// only evidence that survives outside the restored bytes, so it lives here
+/// rather than inside `State`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryPoint {
+    pub store: StoreId,
+    pub incarnation_floor: Incarnation,
+}
+
+impl RecoveryPoint {
+    /// The point a store persists before its first start: no incarnation has been
+    /// used yet, so any recovered incarnation is acceptable.
+    pub fn first(store: StoreId) -> RecoveryPoint {
+        RecoveryPoint { store, incarnation_floor: Incarnation(0) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kernel {
     state: State,
 }
 
 impl Kernel {
-    pub fn new(history: &History) -> Kernel {
+    pub fn new(store: StoreId, history: &History) -> Kernel {
         Kernel {
             state: State {
+                store,
+                incarnation: Incarnation(1),
                 epoch: history.epoch(),
                 history_rev: history.rev(),
                 kernel_rev: KernelRev(0),
@@ -368,6 +423,10 @@ impl Kernel {
     /// Load accepted state (after journal recovery). Provenance is re-proved and
     /// allocation counters are lifted above anything the recovered state holds,
     /// so a rollback cannot re-hand out an id that survives in that state.
+    ///
+    /// Views committed in an *older* incarnation than the state are legal here:
+    /// recovery bumps the incarnation above everything committed before the crash,
+    /// and those views are read-only history.
     pub fn from_state(mut state: State) -> Result<Kernel, Fault> {
         state.validate_provenance().map_err(Fault::Defect)?;
         state.next_block = state.next_block.max(state.blocks.keys().map(|b| b.0 + 1).max().unwrap_or(1));
@@ -375,6 +434,18 @@ impl Kernel {
         let kernel = Kernel { state };
         kernel.check_accounting_state().map_err(Fault::Projection)?;
         Ok(kernel)
+    }
+
+    /// Open a new incarnation at the recovered point: nothing minted before the
+    /// restart validates afterwards. Allocation counters are untouched — they were
+    /// already lifted in `from_state`.
+    ///
+    /// Store identity is checked by `Host::recover` before this is reached, so the
+    /// fence is crate-private: a caller that could reach it directly could cross a
+    /// store boundary in a release build, where the assertion is compiled out.
+    pub(crate) fn fence(&mut self, point: RecoveryPoint) {
+        debug_assert_eq!(self.state.store, point.store, "fence applied across a store boundary");
+        self.state.incarnation = self.state.incarnation.max(point.incarnation_floor).next();
     }
 
     /// Load-time check of the accepted projection: internal consistency *and* the
@@ -530,13 +601,46 @@ impl Kernel {
         }
         let id = ViewId(self.state.next_view);
         self.state.next_view += 1;
-        self.state.views.insert(id, View { id, epoch: history.epoch(), history_rev: history.rev(), items });
+        self.state.views.insert(
+            id,
+            View {
+                id,
+                store: self.state.store,
+                incarnation: self.state.incarnation,
+                epoch: history.epoch(),
+                history_rev: history.rev(),
+                items,
+            },
+        );
         Ok(id)
     }
 
-    /// Exact validation of a reference: epoch, presenting view, and the
-    /// identity/content/order triple against the current authoritative history.
+    /// The identity fence a reference must clear: it was minted by this store,
+    /// in the incarnation this kernel is currently in.
+    ///
+    /// Both checks run before anything about the ref's contents, so a host can
+    /// tell "another store" from "minted before the last restart" from "different
+    /// epoch" without reasoning about the rest of the payload. A view id alone is
+    /// not identity: view ids restart at zero after recovery and are reused.
+    fn check_scope(&self, r: &MsgRef) -> Result<(), RefError> {
+        if r.store != self.state.store {
+            return Err(RefError::ForeignStore { expected: self.state.store, found: r.store });
+        }
+        if r.incarnation != self.state.incarnation {
+            return Err(RefError::StaleIncarnation {
+                view: r.view,
+                issued: r.incarnation,
+                current: self.state.incarnation,
+            });
+        }
+        Ok(())
+    }
+
+    /// Exact validation of a reference: store, incarnation, epoch, presenting
+    /// view, and the identity/content/order triple against the current
+    /// authoritative history.
     pub fn validate_ref(&self, history: &History, r: &MsgRef) -> Result<(), RefError> {
+        self.check_scope(r)?;
         if r.epoch != history.epoch() {
             return Err(RefError::WrongEpoch { expected: history.epoch(), found: r.epoch });
         }
@@ -914,8 +1018,26 @@ impl Kernel {
 }
 
 impl State {
-    /// Prove that all dependencies resolve and the block graph is acyclic.
+    /// Every durable view must name the store this state belongs to. A view
+    /// naming another store could not have been produced by any op sequence, so
+    /// it is damage rather than a usable record.
+    fn check_view_stores(&self) -> Result<(), Defect> {
+        for (id, v) in &self.views {
+            if v.store != self.store {
+                return Err(Defect::ForeignViewStore { view: *id, expected: self.store, found: v.store });
+            }
+        }
+        Ok(())
+    }
+
+    /// Prove that every durable view was cut in this store and that all
+    /// dependencies resolve and the block graph is acyclic.
+    ///
+    /// A view from an *older incarnation* is legal: recovery bumps the
+    /// incarnation above views committed before the crash, and those stay
+    /// readable as history.
     pub fn validate_provenance(&self) -> Result<(), Defect> {
+        self.check_view_stores()?;
         for (id, b) in &self.blocks {
             if b.sources.is_empty() {
                 return Err(Defect::EmptySources { op: 0 });

@@ -6,8 +6,8 @@
 //! rename ordering, block boundaries, real power loss or cross-process fencing.
 
 use crate::history::History;
-use crate::kernel::{AcceptOutcome, Fault, Kernel, Prepared, Reconciliation, State};
-use crate::CommitRev;
+use crate::kernel::{AcceptOutcome, Fault, Kernel, Prepared, Reconciliation, RecoveryPoint, State};
+use crate::{CommitRev, Incarnation, StoreId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -38,6 +38,11 @@ pub enum RecoverError {
     PayloadMismatch { at: usize, expected: CommitRev, found: CommitRev },
     /// Recovered state, or the candidate it was built from, is not self-consistent.
     InvalidState(Fault),
+    /// The durable records belong to a different store than the caller's point.
+    ForeignStore { expected: StoreId, found: StoreId },
+    /// The recovered incarnation is below the floor the host persisted outside the
+    /// log: an older log was restored over a newer one (rollback, backup restore).
+    IncarnationRegressed { durable: Incarnation, floor: Incarnation },
     /// Nothing at all survived.
     Empty,
 }
@@ -241,6 +246,25 @@ impl Log {
     }
 }
 
+/// Refuse recovered bytes that do not belong to this host, before any of them is
+/// adopted.
+///
+/// The recovered records cannot testify about their own identity: a log restored
+/// from another store, or an *older* log restored over this one, agrees with
+/// itself in every counter it carries. Only the persisted point can tell.
+fn check_recovery_identity(point: RecoveryPoint, state: &State) -> Result<(), RecoverError> {
+    if state.store != point.store {
+        return Err(RecoverError::ForeignStore { expected: point.store, found: state.store });
+    }
+    if state.incarnation < point.incarnation_floor {
+        return Err(RecoverError::IncarnationRegressed {
+            durable: state.incarnation,
+            floor: point.incarnation_floor,
+        });
+    }
+    Ok(())
+}
+
 /// Durable host + kernel binding. Exactly one committed state exists at a time,
 /// and the log's commit order is the only authority on which state that is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,8 +275,8 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn bootstrap(history: History) -> Result<Host, RecoverError> {
-        let kernel = Kernel::new(&history);
+    pub fn bootstrap(store: StoreId, history: History) -> Result<Host, RecoverError> {
+        let kernel = Kernel::new(store, &history);
         let mut log = Log::new();
         log.push(Kind::Payload { state: kernel.state().clone() });
         log.push(Kind::Commit { commit_rev: kernel.state().commit_rev });
@@ -262,15 +286,70 @@ impl Host {
     /// Restart: the kernel is a function of recovered durable records only. The
     /// in-memory kernel that may have been ahead is discarded, not trusted.
     ///
+    /// Identity is checked against the caller's `RecoveryPoint` before anything is
+    /// adopted, because the recovered bytes cannot testify about themselves:
+    ///
+    /// - records from another store are a wiring error, not a stale capability;
+    /// - records whose incarnation sits below the persisted floor are an *older*
+    ///   log restored over this one. Every counter inside them agrees with itself,
+    ///   so only the floor can detect it.
+    ///
+    /// The recovered kernel then always opens a *new* incarnation, so capabilities
+    /// minted before the crash are fenced even where their view ids are reused.
+    ///
     /// The supplied history is checked against the committed binding before the
     /// pair is returned: a host that recovers with a different history than the
     /// one the last commit was bound to would otherwise hold two disagreeing
     /// authorities until its first mutation failed. Recovery reports that as an
     /// invalid state instead.
-    pub fn recover(history: History, log: Log) -> Result<Host, RecoverError> {
-        let kernel = Log::recovered_kernel(&log)?;
+    pub fn recover(point: RecoveryPoint, history: History, log: Log) -> Result<Host, RecoverError> {
+        let state = log.recover()?;
+        check_recovery_identity(point, &state)?;
+        Self::adopt(state, history, log, point)
+    }
+
+    /// Load recovered bytes that already agree with `point`, check them against
+    /// the running history, and open the next incarnation.
+    fn adopt(state: State, history: History, log: Log, point: RecoveryPoint) -> Result<Host, RecoverError> {
+        let mut kernel = Kernel::from_state(state).map_err(RecoverError::InvalidState)?;
         kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
+        kernel.fence(point);
         Ok(Host { kernel, history, log })
+    }
+
+    /// The point this host would report *now*: the store and the incarnation the
+    /// running kernel is in.
+    ///
+    /// It is only safe for the host to persist what a later recovery accepts:
+    /// this value is backed by the log only after a commit has recorded the
+    /// incarnation — either [`Host::persist_fence`] or any accepted proposal.
+    /// Persisting it earlier makes the floor outrun the log, and the next
+    /// recovery cannot tell that restart from a rollback.
+    pub fn recovery_point(&self) -> RecoveryPoint {
+        RecoveryPoint { store: self.kernel.state().store, incarnation_floor: self.kernel.state().incarnation }
+    }
+
+    /// Make the incarnation this host opened at recovery durable, and return the
+    /// point that is now recorded in the log.
+    ///
+    /// Recovery bumps the incarnation in memory only. Until something writes it,
+    /// a second restart from the same log opens the *same* incarnation again and
+    /// reissues the same view ids, so a capability abandoned at the first restart
+    /// validates again — the identity repeats itself. Recording the bump here is
+    /// what makes `(incarnation, view id)` unique across restarts.
+    ///
+    /// The returned point is the one the host must persist outside the log; it is
+    /// derived from the state that just became durable, not from the caller, so a
+    /// host cannot obtain a persist-worthy point that is not already in the log.
+    /// A host that accepts work immediately after recovery needs no fence: a
+    /// commit records the whole state, incarnation included.
+    pub fn persist_fence(&mut self) -> Result<RecoveryPoint, HostError> {
+        let mut next = self.kernel.state().clone();
+        next.kernel_rev = next.kernel_rev.next();
+        next.commit_rev = next.commit_rev.next();
+        self.durably_record(&next)?;
+        self.kernel = Kernel::from_state(next)?;
+        Ok(self.recovery_point())
     }
 
     /// The durability gate. The caller mutates a staged kernel copy and publishes

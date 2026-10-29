@@ -2,8 +2,8 @@
 
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
-1492 lines of library code, 1530 lines of tests, std-only)
-Evidence depth: 58 executable conformance tests + 26/26 killed mutants.
+1745 lines of library code, 1788 lines of tests, std-only)
+Evidence depth: 67 executable conformance tests + 33/33 killed mutants.
 
 Short verdict: **the transactional core of the contract is implementable as
 specified and the contract's claims C1–C6 survive unmodified in spirit.** Seven
@@ -240,3 +240,187 @@ Limits this round keeps: the workflow file itself is not defended by the gate �
 change that edits `.github/workflows/slop-gate.yml` runs its own edited logic, so
 `main` needs branch protection requiring review on `.github/**`. That is a
 repository setting, not something the artifact can assert.
+
+## 9. Fourth round (store identity and incarnation fencing, 2026-10-29)
+
+The two capability-scope gaps evaluated in
+`docs/store-identity-and-view-fencing.md` are now implemented, with recommendation
+A+C: a host-supplied `StoreId`, an explicit `Incarnation`, and incarnation
+fencing as the contract default. This section is a record of what changed and
+what it guarantees; it reports no findings against the previous round, whose
+evidence stands as recorded in §8.
+
+### 9.1 What changed
+
+| Area | Change |
+|---|---|
+| `src/lib.rs` | `StoreId(u64)` and `Incarnation(u64)` added to the `opaque_id!` list. No entropy port, no dependency, no `unsafe`; the crate stays deterministic. |
+| `src/kernel.rs` | `State` and `View` carry `store` and `incarnation`; `MsgRef` is `{ store, incarnation, epoch, view, id, seq, content }`; `RefError::{ForeignStore, StaleIncarnation}`; `Defect::ForeignViewStore`; `RecoveryPoint` with `RecoveryPoint::first`; `Kernel::new(store, history)` starting at `Incarnation(1)`; `Kernel::fence(point)` (crate-private: only `Host::recover` may cross into a new incarnation). |
+| `src/journal.rs` | `Host::bootstrap(store, history)`; `Host::recover(point, history, log)`; `Host::recovery_point()`; `RecoverError::{ForeignStore, IncarnationRegressed}`. The existing `check_binding` pairing check is unchanged in behaviour and still runs on every recovery. |
+| `tests/conformance.rs` | 58 → 64 tests; six new discriminating cases plus `recovery_rejects_a_durable_view_cut_in_another_store`; new `store()`/`other_store()`/`point()`/`folded(...)` helpers. |
+| `mutants.sh` | M27–M31: store check in `validate_ref`, incarnation check in `validate_ref`, store comparison in recovery, floor comparison, incarnation bump. |
+| Size | +103 non-comment library lines (188 added, 13 removed including doc comments) against a design estimate of ~120–180. |
+
+### 9.2 The rule, stated once
+
+A capability is valid only in `(store, incarnation)` — the store that minted it
+and the incarnation that was current when it was minted. `validate_ref` checks
+store first, then incarnation, then epoch/view/content/order, and reports the
+first two as their own errors, so a rejected capability names its own failure
+without the operator having to read the payload.
+
+Identity is therefore `(incarnation, view id)`, **not** the bare view id. View
+ids are not persisted and are reissued after a restart; that reuse is harmless
+because the incarnation half of the name never repeats. A view committed before
+the crash keeps its old incarnation and remains loadable as history; a view naming
+another store could not have been produced by any op sequence and fails closed as
+damage.
+
+Recovery opens a new incarnation every time: `max(recovered, floor).next()`. The
+`RecoveryPoint` — store plus floor — is the one value the host must persist
+outside the log, because a floor stored inside the log is restored *with* the log
+and can detect nothing. A log below the floor is refused as
+`IncarnationRegressed`; a log from another store as `ForeignStore`. That is the
+rollback/backup-restore case: the restored bytes agree with themselves, and only
+the external floor contradicts them.
+
+### 9.3 Evidence
+
+- Red first: with the types and signatures landed and the five guards withheld,
+  `cargo test` reported `58 passed; 6 failed` — cross-store acceptance
+  (`ForeignStore` vs `Ok(())`), both rejections (each `unwrap_err()` on an `Ok`
+  value), the positive control (`Incarnation(1)` vs `Incarnation(2)`), the
+  previous-incarnation case (the two refs compared equal: "only the incarnation
+  differs") and rollback ("recovery advanced the floor"). With the guards in,
+  `64 passed; 0 failed`.
+- `./mutants.sh > MUTATION-EVIDENCE.log 2>&1`: **31 mutants, 31 killed, 0
+  survivors, 0 compile failures, 0 marker mismatches**, restored baseline `64
+  passed`. Each of M27–M31 is caught by the test written for it.
+- `slop-gate check` against a baseline artifact built at `a16b046`: **no
+  findings**. Reaching that required three splits the gate demanded rather than
+  the design: `Host::recover`'s identity checks and adoption step moved into
+  `check_recovery_identity`/`Host::adopt`, `validate_ref`'s fence into
+  `Kernel::check_scope`, and `validate_provenance`'s view-store loop into
+  `State::check_view_stores`; one duplicated test opening became the `folded`
+  helper.
+
+### 9.4 Existing evidence that changed, and why
+
+- `documented_boundary_cross_store_refs_collide_without_a_store_id` is **replaced**
+  by `cross_store_references_are_rejected_even_with_identical_bytes`, not
+  updated. The old test asserted the collision as a documented limit
+  (`validate_ref` returned `Ok(())` for a foreign ref); its inverse cannot coexist
+  with it.
+- `retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal` now expects
+  the pre-crash bytes to be refused (`Fault::Ref { err: StaleIncarnation }`),
+  re-plans over a freshly issued view, commits exactly once, and then reports
+  `TokenReused` rather than `Duplicate` for the stale body — the token now belongs
+  to a different candidate. Case (a) still asserts `Duplicate`. This is the
+  consequence of the fence, not a weaker assertion: retrying after a restart
+  requires re-presenting the selection, which is what a host must do anyway.
+
+### 9.5 What this does and does not guarantee
+
+Does: two stores with identical bytes no longer alias; a capability from before a
+restart no longer validates; a log from another store or from below the persisted
+floor is refused before it is adopted; a rollback makes abandoned capabilities
+inert instead of resurrecting them; a durable record naming a foreign store fails
+closed at load.
+
+Does not: identify two hosts that claim the same `StoreId`; detect a rollback whose
+floor the host never persisted; make a view survive a crash (persist-before-publish
+stays an opt-in host policy); authenticate anything — ids are namespacing, and
+equality is still not proof of authorship. No change to per-record atomicity,
+`fsync` ordering or device semantics is implied.
+
+One documentation divergence is left to the contract owner rather than edited
+here: `docs/contract.md` C1 scopes a reference to "one message or block within an
+epoch", which is now narrower than the implementation (store and incarnation are
+part of the name), and its unresolved decision 6 (persistence boundary) now has a
+concrete answer in `Host::recovery_point()` that the contract does not yet state.
+
+## 10. Fifth round (durable fence, 2026-10-29)
+
+This round amends §9. It adds no new capability axis: it makes the one §9 shipped
+survive a restart that commits nothing.
+
+### 10.1 What the fourth round got wrong
+
+Recovery bumped the incarnation in memory and nothing wrote it down. Two probes
+against the shipped tree, both reproduced before any change:
+
+- **A restart could be refused as a rollback.** Recover to `Incarnation(2)`,
+  persist `recovery_point()` (floor 2), recover again from the *unchanged* log:
+  `Err(IncarnationRegressed { durable: Incarnation(1), floor: Incarnation(2) })`.
+  A legitimate restart is indistinguishable from a restored backup, and the store
+  cannot start.
+- **Two runs could open the same incarnation (ABA).** Recover twice from the same
+  log with the point they started from; both enter `Incarnation(2)` and reissue
+  `ViewId(1)`, and a reference minted by the first run validated on the second:
+  `left: Ok(())`. Persisting the pre-bump value instead of the bumped one
+  reintroduces this.
+
+The root cause is one missing write: the incarnation bump had no durable record,
+and `recovery_point()` reported a value the log had never seen.
+
+### 10.2 What changed
+
+| artifact | change |
+|---|---|
+| `src/journal.rs` | `Host::persist_fence(&mut self) -> Result<RecoveryPoint, HostError>` stages the running state, records it through the existing payload/commit pair, adopts it, and returns the point that is now durable. `recovery_point()` keeps its shape and gains a doc comment naming the writes that make it safe to persist. `recover` stays read-only. |
+| `tests/conformance.rs` | 64 → 67 tests: `restart_without_an_intervening_commit_recovers_after_the_fence_is_persisted` (the refusal above), `capabilities_minted_before_the_fence_was_persisted_are_fenced_after_the_next_restart` (the ABA above), `a_commit_after_recovery_also_persists_the_incarnation` (the no-fence-needed path). |
+| `mutants.sh` | `M32` (`persist_fence` stages without recording) and `M33` (`persist_fence` returns the pre-bump point). |
+| docs | this section, README's fencing paragraph and limits, and §6.3.1 of the design record. |
+
+### 10.3 The obligation, stated once
+
+```
+recover(point, history, log)          // read-only, opens max(recovered, floor).next()
+  -> persist_fence()                  // records that incarnation, returns the durable point
+  -> persist the returned point       // the host's own storage; the crate cannot see it
+  -> issue capabilities
+```
+
+A host that accepts work before its next restart may skip `persist_fence`: a commit
+records the whole state, incarnation included, and
+`a_commit_after_recovery_also_persists_the_incarnation` pins that. A host that does
+neither gets the ABA above — the crate offers no other source of a persist-worthy
+point, and cannot require that the host use the one it offers.
+
+### 10.4 Evidence
+
+- `cargo test`: **67 passed, 0 failed**.
+- `./mutants.sh > MUTATION-EVIDENCE.log 2>&1`: **33 mutants, 33 killed, 0
+  survivors, 0 compile failures, 0 marker mismatches**, restored baseline `67
+  passed`.
+- Red first, staged so the failures are assertions and not compile errors: with
+  `persist_fence` returning the pre-bump point, the refusal test failed on
+  `left: Incarnation(0) right: Incarnation(2)`; with `persist_fence` recording
+  nothing, both fence tests failed (`Called Result::unwrap() on an Err value:
+  IncarnationRegressed { durable: Incarnation(1), floor: Incarnation(2) }`); with
+  no `persist_fence` at all, the ABA probe printed `left: Ok(())`.
+- `slop-gate check --base a16b046`: **no findings**; erosion 38.38% (166
+  functions, 1,872.4 total mass, 718.6 high-complexity).
+
+One expectation worth recording, because it was wrong in the dispatch that ordered
+this round: a `persist_fence` that *returns* the pre-bump point does not resurrect
+capabilities, provided it still records the state. Once the fence is recorded, the
+log's own incarnation forces the next run above it, so the guarantee rests on the
+*recorded* incarnation, not on the floor the host persists. The stale return value
+is caught by the refusal test's `safe.incarnation_floor == Incarnation(2)`
+assertion (`M33`), and the ABA is caught by the no-record mutant (`M32`).
+
+### 10.5 What this does and does not guarantee
+
+Does: a restart that commits nothing can recover as often as it likes, each time
+into a fresh incarnation; capabilities from a run that was fenced and recorded stop
+validating in every later run; a host can tell, from the return value, which point
+is safe to persist.
+
+Does not: make the host persist anything (the floor is still outside the log, and
+the crate has no view of host storage); prevent rollback, only expose it; prevent a
+host from persisting a point the log never held, which it will then experience as
+`IncarnationRegressed`; authenticate ids. The fence is a normal state write: it
+occupies one commit revision, and it records any views issued before it — durable
+from then on, but fenced in every later incarnation.
+
