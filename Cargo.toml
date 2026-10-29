@@ -1,0 +1,19 @@
+[package]
+name = "acp-transaction-prototype"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Minimal executable ACP transactional state-machine prototype (metadata only)"
+
+[lib]
+name = "acp_txn"
+path = "src/lib.rs"
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
+
+[dependencies]
+
+[profile.test]
+debug-assertions = true

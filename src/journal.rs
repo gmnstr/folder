@@ -1,0 +1,282 @@
+//! Durable host/kernel binding: an append-only record log with a commit gate,
+//! deterministic crash injection, and recovery that never yields a hybrid.
+//!
+//! This is an in-memory stand-in for a host journal. It models *ordered
+//! append-only records with an atomic commit gate*; it does not model fsync,
+//! rename ordering, block boundaries, real power loss or cross-process fencing.
+
+use crate::history::History;
+use crate::kernel::{AcceptOutcome, Fault, Kernel, Prepared, Reconciliation, State};
+use crate::CommitRev;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Candidate accepted state, written before the commit decision.
+    Payload { state: State },
+    /// Commit decision for the immediately preceding payload record.
+    Commit { commit_rev: CommitRev },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub seq: u32,
+    /// A record whose bytes were only partly appended before power loss.
+    pub torn: bool,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Log {
+    pub records: Vec<Record>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoverError {
+    /// A commit decision without a preceding payload.
+    OrphanCommit { at: usize, commit_rev: CommitRev },
+    /// Payload/commit revision mismatch (e.g. payloads swapped between records).
+    PayloadMismatch { at: usize, expected: CommitRev, found: CommitRev },
+    /// Recovered state, or the candidate it was built from, is not self-consistent.
+    InvalidState(Fault),
+    /// Nothing at all survived.
+    Empty,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DurabilityError {
+    /// No durable state exists to bind to.
+    NoCommittedState,
+    /// The candidate's commit revision does not follow the durable one, so two
+    /// different states would claim the same revision.
+    NotNextCommit { last: u64, candidate: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    Rejected(Fault),
+    NotDurable(DurabilityError),
+}
+
+impl From<Fault> for HostError {
+    fn from(f: Fault) -> HostError {
+        HostError::Rejected(f)
+    }
+}
+
+impl From<DurabilityError> for HostError {
+    fn from(d: DurabilityError) -> HostError {
+        HostError::NotDurable(d)
+    }
+}
+
+impl Log {
+    pub fn new() -> Log {
+        Log { records: Vec::new() }
+    }
+
+    pub fn last_commit_rev(&self) -> Option<CommitRev> {
+        self.records.iter().rev().find_map(|r| match r.kind {
+            Kind::Commit { commit_rev } => Some(commit_rev),
+            Kind::Payload { .. } => None,
+        })
+    }
+
+    pub fn push(&mut self, kind: Kind) -> usize {
+        let seq = self.records.len() as u32;
+        self.records.push(Record { seq, torn: false, kind });
+        self.records.len() - 1
+    }
+
+    /// Simulate power loss after `n` records reached the medium.
+    pub fn truncate_to(&mut self, n: usize) {
+        let n = n.min(self.records.len());
+        self.records.truncate(n);
+    }
+
+    /// Simulate a partly-written record at the *end* of the log.
+    pub fn tear_last(&mut self) {
+        if let Some(r) = self.records.last_mut() {
+            r.torn = true;
+        }
+    }
+
+    pub fn tear_at(&mut self, index: usize) {
+        if let Some(r) = self.records.get_mut(index) {
+            r.torn = true;
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) -> Option<Record> {
+        if index < self.records.len() {
+            Some(self.records.remove(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn swap_kind(&mut self, i: usize, j: usize) {
+        assert_ne!(i, j);
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        let (a, b) = self.records.split_at_mut(hi);
+        std::mem::swap(&mut a[lo].kind, &mut b[0].kind);
+    }
+
+    /// Recover the last completely committed state.
+    ///
+    /// A torn record or a commit-less payload at the *tail* is an uncommitted
+    /// candidate and is discarded. A torn record anywhere else, a payload that
+    /// does not pair with its commit, or a commit with no payload is a damaged
+    /// committed prefix: recovery fails closed instead of falling back.
+    pub fn recover(&self) -> Result<State, RecoverError> {
+        let mut last: Option<State> = None;
+        let mut next_rev: Option<u64> = None;
+        let mut i = 0usize;
+        while i < self.records.len() {
+            // A torn record is only tolerable as part of the tail: either it is
+            // the very last record, or its commit decision is (so the pair is an
+            // uncommitted candidate). Anything else is damage inside a committed
+            // prefix and must fail closed.
+            if self.records[i].torn {
+                let rest = self.records.len() - i;
+                let tail = rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }));
+                if tail {
+                    break;
+                }
+                return Err(RecoverError::PayloadMismatch {
+                    at: i,
+                    expected: CommitRev(next_rev.unwrap_or(0)),
+                    found: CommitRev(next_rev.unwrap_or(0)),
+                });
+            }
+            let rec = &self.records[i];
+            let payload = match &rec.kind {
+                Kind::Payload { state } => state,
+                Kind::Commit { commit_rev } => {
+                    return Err(RecoverError::OrphanCommit { at: i, commit_rev: *commit_rev })
+                }
+            };
+            match self.records.get(i + 1) {
+                Some(next) if !next.torn => match next.kind {
+                    Kind::Commit { commit_rev } => {
+                        // The payload and the commit decision must describe the
+                        // same state, and commit revisions must be contiguous.
+                        if payload.commit_rev != commit_rev {
+                            return Err(RecoverError::PayloadMismatch {
+                                at: i,
+                                expected: commit_rev,
+                                found: payload.commit_rev,
+                            });
+                        }
+                        if let Some(next) = next_rev {
+                            if commit_rev.0 != next {
+                                return Err(RecoverError::PayloadMismatch {
+                                    at: i,
+                                    expected: CommitRev(next),
+                                    found: commit_rev,
+                                });
+                            }
+                        }
+                        last = Some(payload.clone());
+                        next_rev = Some(commit_rev.0 + 1);
+                        i += 2;
+                    }
+                    Kind::Payload { .. } => {
+                        return Err(RecoverError::PayloadMismatch {
+                            at: i,
+                            expected: CommitRev(next_rev.unwrap_or(payload.commit_rev.0)),
+                            found: payload.commit_rev,
+                        })
+                    }
+                },
+                Some(next) => {
+                    // A torn commit directly after this payload: uncommitted tail
+                    // only if nothing follows it.
+                    let rest = self.records.len() - i;
+                    if rest == 2 && matches!(next.kind, Kind::Commit { .. }) {
+                        break;
+                    }
+                    return Err(RecoverError::PayloadMismatch {
+                        at: i,
+                        expected: CommitRev(next_rev.unwrap_or(payload.commit_rev.0)),
+                        found: payload.commit_rev,
+                    });
+                }
+                // Payload alone at the end: the commit decision never landed.
+                None => break,
+            }
+        }
+        let state = last.ok_or(RecoverError::Empty)?;
+        Kernel::from_state(state.clone()).map_err(RecoverError::InvalidState)?;
+        Ok(state)
+    }
+
+    pub fn recovered_kernel(&self) -> Result<Kernel, RecoverError> {
+        let state = self.recover()?;
+        Kernel::from_state(state).map_err(RecoverError::InvalidState)
+    }
+}
+
+/// Durable host + kernel binding. Exactly one committed state exists at a time,
+/// and the log's commit order is the only authority on which state that is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Host {
+    pub kernel: Kernel,
+    pub history: History,
+    pub log: Log,
+}
+
+impl Host {
+    pub fn bootstrap(history: History) -> Result<Host, RecoverError> {
+        let kernel = Kernel::new(&history);
+        let mut log = Log::new();
+        log.push(Kind::Payload { state: kernel.state().clone() });
+        log.push(Kind::Commit { commit_rev: kernel.state().commit_rev });
+        Ok(Host { kernel, history, log })
+    }
+
+    /// Restart: the kernel is a function of recovered durable records only. The
+    /// in-memory kernel that may have been ahead is discarded, not trusted.
+    pub fn recover(history: History, log: Log) -> Result<Host, RecoverError> {
+        let kernel = Log::recovered_kernel(&log)?;
+        Ok(Host { kernel, history, log })
+    }
+
+    /// The durability gate. The in-memory kernel already mutated; only after
+    /// both records are appended does the binding become durable. A failed gate
+    /// leaves the durable binding untouched, and restart yields exactly one
+    /// complete state.
+    fn durably_record(&mut self, candidate: &State) -> Result<CommitRev, DurabilityError> {
+        let last = self.log.last_commit_rev().ok_or(DurabilityError::NoCommittedState)?;
+        let next = last.0 + 1;
+        if candidate.commit_rev.0 != next {
+            return Err(DurabilityError::NotNextCommit { last: last.0, candidate: candidate.commit_rev.0 });
+        }
+        self.log.push(Kind::Payload { state: candidate.clone() });
+        self.log.push(Kind::Commit { commit_rev: CommitRev(next) });
+        Ok(CommitRev(next))
+    }
+
+    /// Accept, then persist. `None` means nothing new became durable.
+    pub fn accept(&mut self, prepared: &Prepared) -> Result<(AcceptOutcome, Option<CommitRev>), HostError> {
+        let before = self.kernel.state().commit_rev;
+        let outcome = self.kernel.accept(&self.history, prepared)?;
+        if self.kernel.state().commit_rev == before {
+            return Ok((outcome, None));
+        }
+        let durable = self.durably_record(&self.kernel.state().clone())?;
+        Ok((outcome, Some(durable)))
+    }
+
+    /// Reconcile an explicit rewrite and persist the resulting binding.
+    /// A rejection (the history has not
+    /// opened a new epoch) is reported as such and writes nothing to the journal:
+    /// it is not a durability failure.
+    pub fn reconcile(&mut self) -> Result<(Reconciliation, Option<CommitRev>), HostError> {
+        let outcome = self.kernel.reconcile(&self.history);
+        if matches!(outcome, Reconciliation::Rejected(_)) {
+            return Ok((outcome, None));
+        }
+        let durable = self.durably_record(&self.kernel.state().clone())?;
+        Ok((outcome, Some(durable)))
+    }
+}

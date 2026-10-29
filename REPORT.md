@@ -1,0 +1,183 @@
+# Contract survival report — transactional ACP prototype
+
+Subject: `docs/contract.md`
+Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
+1459 lines of library code, 1303 lines of tests, std-only)
+Evidence depth: 51 executable conformance tests + 21/21 killed mutants.
+
+Short verdict: **the transactional core of the contract is implementable as
+specified and the contract's claims C1–C6 survive unmodified in spirit.** Seven
+places needed a decision the contract leaves open, one claim (`C2`'s accounting
+in full) was reduced to the part that is testable without a compression policy,
+and two failure classes the contract does not name turned out to be
+*load-bearing* — without them a correct-looking kernel commits wrong state.
+
+## 1. What survived unchanged
+
+| Contract claim | Status | Evidence |
+|---|---|---|
+| C1 stable scoped identity: a reference binds one message in one epoch and is never reassigned; mutating work must carry the captured epoch and revision | survived | `rewritten_epoch_rejects_old_references`, `identity_alone_does_not_authorise_changed_content`, `two_views_over_one_history_do_not_alias_even_with_colliding_display_slots` |
+| C2 accounted-for projection (retained / represented / explicitly omitted with reason) | survived for the metadata half | `unaccounted_message_is_rejected`, `omission_requires_an_explicit_reason_and_retained_pinning_is_allowed`, `cover_must_be_reachable_from_the_declared_block` |
+| C3 provenance integrity: exact sources, resolvable acyclic dependencies, transitive coverage | survived | `fold_is_accepted_and_records_exact_provenance`, `transitive_coverage_crosses_child_blocks`, `missing_dependency_and_empty_sources_are_rejected` |
+| C4 structural validity: source order preserved, no silent group splitting | survived | `sources_must_be_declared_in_history_order`, `duplicate_and_group_splitting_dispositions_are_rejected` |
+| C5 deterministic planning (no wall clock, no counters) | survived | the whole candidate planning path takes only explicit revisions; recovery lifts allocation counters instead of reusing them (`recovery_lifts_allocation_counters_above_the_recovered_state`) |
+| C6 transactional acceptance: a rejected or abandoned proposal leaves accepted state unchanged | survived, strengthened | `prepare_mutates_nothing`, `batch_is_all_or_nothing`, `a_candidate_altered_after_validation_is_not_committed` (compare full `State` before/after) |
+| §4 acceptance requires captured revisions to still match | survived | `an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference`, `no_op_acceptance_does_not_advance_any_revision`, `accept_commits_durably_and_advances_the_log_once` |
+| §4 "acceptance does not imply durable persistence" | survived, made explicit in types | `Host::accept` returns `Option<CommitRev>`: `None` when nothing new became durable |
+| §5 rewrite opens a new epoch; old references and pending proposals rejected; preserved state must be explicitly reconciled | survived | `rewrite_opens_new_epoch_and_reassigns_order_tokens`, `identity_preserving_rewrite_keeps_blocks_under_explicit_reconciliation`, `changed_content_under_an_unchanged_identity_invalidates_the_block`, `changed_group_membership_invalidates_the_block`, `reordering_preserved_identities_invalidates_the_block` |
+| §5 truncated window is not evidence of deletion | survived | `truncated_history_cannot_certify_deletion` |
+
+## 2. Contract changes and decisions the contract leaves open
+
+1. **C6's reference-allocation clause.** The contract forbids a rejected proposal
+   from consuming reference ids. Rather than implement allocate-and-roll-back, the
+   proposal identity is a **caller-supplied idempotency token** (`ProposalId`), so
+   `prepare` allocates nothing and C6 holds by construction. Block/view ids are
+   allocated only inside `accept`, after every check. Trade-off: the caller must
+   choose unique tokens; a token reused for a different candidate is a typed
+   rejection (`a_reused_proposal_token_for_a_different_candidate_is_rejected`).
+2. **C2 scope.** Full accounting implies a projection policy. This prototype
+   implements the observable half — every history item must be retained,
+   covered by a declared block, or omitted with a non-`Unspecified` reason — and
+   refuses to invent a policy. Summary budgets, limits and quality are out of
+   scope, as instructed.
+3. **View identity.** A view is a *source-binding snapshot* (`id`, order token,
+   content, group, plus the epoch and history revision it was cut from), not the
+   exact bytes the model saw. If a host reformats material, that reformatting must
+   live inside the approved binding or force revalidation. The prototype proves
+   only the binding half; the byte-level half remains an open contract question.
+4. **Two different lifetimes for "append".** The contract treats "append makes
+   prepared work stale". It is worth splitting explicitly: an append that leaves
+   bound messages identical (id, order token, content, group) keeps **references**
+   resolvable, but always makes a **candidate** stale, because the candidate was
+   validated against a history revision that no longer exists. Both are tested
+   together in `an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference`;
+   a kernel that conflates them either breaks valid references or accepts a stale
+   plan.
+5. **Durability is a separate layer, not part of acceptance.** The kernel performs
+   an in-memory state transition; the host appends `Payload` then `Commit` records
+   and only then reports a receipt. This keeps §4's "acceptance ≠ persistence"
+   honest and makes crash recovery a property of the host, not of the kernel.
+6. **Group immutability is a hard boundary.** A published group is complete:
+   `append_grouped` refuses to extend it (`GroupError::GroupExtended`), and
+   `check_binding` detects growth structurally if a host bypasses the API
+   (`BindError::GroupExtended`). A late tool result must therefore be modelled as
+   a rewrite. This is a declared limit; pending tool exchanges are not
+   implemented.
+7. **Reconciliation is structural, not interval-based.** A block records an exact
+   *ordered* list of source identities and order tokens. Migration keeps a block
+   only when identity, order token, content and group membership all still match
+   and its children survived; otherwise the block is invalidated and its coverage
+   must be re-planned. Interval or relaxed-set inference would silently keep
+   stale state — `inserting_unrelated_content_between_retained_sources_invalidates_the_block`
+   is the counterexample.
+
+## 3. Requirements discovered that the contract does not state
+
+- **Re-derivation at accept (`Defect::PlanDrift`).** "Accept only if revisions
+  match" is not sufficient: the candidate travels through the host, and a host
+  that edits or replays a candidate must not be able to commit bytes the kernel
+  never produced. Acceptance therefore re-resolves the plan and rejects drift.
+  Without this check every test still passes — it took a dedicated test
+  (`a_candidate_altered_after_validation_is_not_committed`) and mutant M8 to
+  expose it.
+- **Crash tails versus corruption of a committed prefix.** The contract asks for
+  "fail closed where proof is missing" but gives no rule for telling the two
+  apart. The rule adopted: a record is a tolerable tail only if it is the last
+  record, or its commit decision is; anything else inside the log is
+  `PayloadMismatch`, even when an earlier valid state exists
+  (`torn_or_damaged_interior_record_fails_closed`). Falling back to the last
+  committed prefix on *interior* damage would silently resurrect a truncated
+  history.
+- **Payload/commit revision equality, not just ordering.** A payload paired with a
+  commit record for a different revision must be rejected
+  (`missing_payload_or_swapped_payloads_are_rejected`), otherwise a swapped
+  payload commits state that was never decided.
+
+## 4. Discriminating evidence
+
+Commands (exact):
+
+```
+cargo test
+# test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+./mutants.sh   # disables one guard at a time by source marker, restores src/
+# 21 mutants, 21 killed, 0 survivors, 0 compile failures
+```
+
+The integration test binary is self-contained (no filesystem access), so it can
+also be run directly without cargo:
+
+```
+cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
+```
+
+Covered adversarial scenarios from the challenge matrix: append staleness with
+surviving references; colliding display ordinals across views; two proposals from
+one base commit with only one accepting; rewrite with changed content, reordering,
+changed grouping; ABA (rewrite back to identical bytes resurrects nothing); nine
+crash boundaries with exactly one complete binding each; retry after lost
+acknowledgement, after a later commit, and duplicate acceptance; swapped payloads,
+missing payload, missing commit, torn interior, torn tail; partial window cannot
+certify deletion.
+
+Not implemented (declared, not silently absent): reference formatting rules
+(`m00001`, zero, `>9_999_999`) — display spelling is compatibility only and never
+resolves; summary limits and refold quality; wire adapters; provider delivery.
+
+## 5. Residual risk
+
+Local (reducible, not done here because they are out of the assigned scope):
+the lib has no doc tests and no property/fuzz driver; the mutation harness is a
+shell script rather than an in-crate `xtask`; the log is in-memory so the codec
+that would exist on disk (framing, checksums) is untested by construction.
+
+External / approval-bound: real durability needs an fsync and rename-ordering
+argument, an on-disk record format, and a device/torn-write model. None of that
+is claimed here, and nothing in this artifact should be read as a power-loss
+guarantee.
+
+Out of authority: cross-process fencing, DB isolation levels, authentication of
+the journal (equality is not authenticity), and any statement about actual ACP
+provider behaviour or compression quality.
+
+## 6. Post-review repair (blind first review)
+
+Six reported defects were re-verified independently against the source before any
+change; all six were real, one was partially right, and one was a review-harness
+staging fault rather than a crate defect. Each real fix carries a regression test,
+and each fix is covered by a mutant that reintroduces the defect and is killed by
+that test.
+
+| # | Claim | Independent verdict | Fix | Regression test / mutant |
+|---|---|---|---|---|
+| FR1 | `Kernel::accept` consults the idempotency record before epoch fencing, so replaying an old committed proposal after a rewrite returns `Duplicate` | **real** — the `applied` lookup preceded the `p.epoch != history.epoch()` check | epoch fence moved first; `Kernel::receipt(id)` keeps the historical receipt readable as an observational read only | `a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted` / M13, M6 |
+| FR2 | committed accounting is lost | **partly real** — `State::applied` does retain every accepted proposal, so the audit trail was not lost, but the *current* accepted projection was not recoverable: which record is current is ambiguous once two proposals exist, nothing survives a reconcile (which creates no `Applied`), and a reconciled state can claim coverage of blocks that no longer exist | added explicit `State::accounting: BTreeMap<MsgId, Accounted>` — the disposition of every bound message as of the current commit, written by `accept`; `reconcile` drops coverage that points at an invalidated block (and any entry left with nothing to say) while preserving plain retention and omission reasons, and load re-validates every entry; `Kernel::projection()` returns the current projection (`Ok(None)` before the first commit) and `Err(Unaccounted)` when a rewrite left an explicit gap | `accepted_projection_is_explicit_and_survives_recovery`, `a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap`, `recovery_rejects_a_committed_projection_that_dangles` / M14, M15, M20, M21 |
+| FR3 | `issue_filtered_view` silently skips unknown ids and out-of-order entries | **real** — both cases were `continue` | typed `ViewError::{UnknownMessage, NotAscending}`, returned before any id is allocated, so a rejected selection presents nothing | `a_view_selection_with_an_unknown_identity_is_rejected_atomically`, `a_view_selection_out_of_history_order_is_rejected_atomically` / M17, M18 |
+| FR4 | retain + omit contradiction is not rejected | **real** — only `cover + omit` was checked; `retain + cover` is legitimate (pinned material) but `retain + omit` is not | `Defect::ContradictoryDisposition` for `retain && omit` | `a_retained_message_cannot_also_be_omitted` / M16 |
+| FR5 | `Host::reconcile` reports a durability error instead of the rejection | **real** — it journalled unconditionally, so a `NotARewrite` verdict surfaced as `NotNextCommit` | returns `(Reconciliation, Option<CommitRev>)`; a rejection yields `None`, writes no record, leaves `State` identical | `a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing` / M19 |
+| FR6 | `mutants.sh` absent from the reviewed copy | review-bundle staging fault, not a crate defect | harness kept in the crate root and rewritten to target **source markers** instead of line numbers, so drift cannot silently mutate the wrong line; `&`/`\` in a replacement are escaped for sed | n/a |
+| — | cross-store capability collision (reviewer's own observation) | **real, and out of the approved scope to fix** | no `StoreId` added; the collision is now a named, executable boundary | `documented_boundary_cross_store_refs_collide_without_a_store_id` |
+
+Semantics chosen for FR1 (stated so it cannot drift): a mutating acceptance of a
+proposal from a dead epoch is a rejection even when the same token once committed;
+an identical retry inside the *same* epoch still returns its receipt, which is what
+lost-acknowledgement and competing-commit scenarios require; historical receipts
+remain readable through a separate non-authorising accessor.
+
+The FR2 addition is deliberately not a second copy of the proposal list: it stores
+the *current* disposition per message (retain, committed `BlockId`, omit reason),
+which is exactly the information `applied` cannot answer, and it is pruned by
+`reconcile` wherever the source binding changed.
+
+### Limits this repair keeps
+
+- Still metadata only: no compression policy, no wire adapter, no provider
+  delivery, no general ACP surface.
+- Single history lineage per kernel. Stores, imports and rollbacks are
+  indistinguishable without a durable `StoreId`; this is documented and tested as
+  a boundary, not papered over.
+- Durability remains a simulation: per-record atomicity is assumed, and there is
+  no `fsync`, `rename`, torn-sector, checksum or authentication argument. `accept`
+  succeeding still does not prove any byte reached a device.

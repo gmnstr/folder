@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Discrimination harness: disable exactly one kernel/journal check at a time and
+# record which conformance tests catch the mutant. Nothing here is part of the
+# deliverable; the crate is restored from a pristine copy before and after, and
+# mtimes are refreshed so cargo actually rebuilds (cp -a preserves mtimes).
+#
+# Targets are matched by a source *marker* (exact line content), not a line
+# number: a marker that is missing or not unique aborts that mutant loudly instead
+# of silently mutating the wrong line.
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
+export CARGO_HOME=/tmp/work/.cargo RUSTUP_HOME=/tmp/work/.rustup
+export PATH=/tmp/work/.cargo/bin:$PATH
+
+PRISTINE=/tmp/work/src.orig
+rm -rf "$PRISTINE" && cp -a src "$PRISTINE"
+
+restore() {
+  rm -rf src && cp -a "$PRISTINE" src
+  find src -name '*.rs' -exec touch {} +
+}
+
+run_mutant() { # name file marker replacement
+  local name="$1" file="$2" marker="$3" repl="$4"
+  restore
+  local hits line
+  hits=$(grep -cF -- "$marker" "src/${file}" || true)
+  if [ "$hits" != "1" ]; then
+    echo "MUTANT $name: marker matched $hits lines (want 1): $marker"
+    return
+  fi
+  line=$(grep -nF -- "$marker" "src/${file}" | cut -d: -f1)
+  # `&` and `\` are special in a sed replacement: escape them so a mutant that
+  # contains a reference does not silently become a different mutation.
+  local esc=${repl//\\/\\\\}
+  esc=${esc//&/\\&}
+  sed -i "${line}s|.*|${esc}|" "src/${file}"
+  local out
+  out=$(cargo test --test conformance 2>&1)
+  if echo "$out" | grep -q "could not compile\|^error\[E"; then
+    echo "MUTANT $name: did not compile"
+    echo "$out" | grep -E "^error" | head -3
+    return
+  fi
+  local summary failed
+  summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
+  failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z_]+$' | sed 's/^    //' | sort -u | paste -sd, -)
+  echo "MUTANT $name -> ${summary}"
+  echo "  caught by: ${failed:-<none>}"
+}
+
+# --- kernel.rs: binding, identity, acceptance ---------------------------------
+run_mutant "M1-ignore-committed-prefix-drift" kernel.rs \
+  'if items[..b.items.len()] != b.items[..] {' '        if false {'
+run_mutant "M2-ignore-binding-epoch" kernel.rs \
+  'if b.epoch != history.epoch() {' '        if false {'
+run_mutant "M3-allow-group-extension-on-append" kernel.rs \
+  'if found > bound {' '            if false {'
+run_mutant "M4-ignore-presented-view-content" kernel.rs \
+  'if presented.content != r.content {' '        if false {'
+run_mutant "M5-accept-unaccounted-message" kernel.rs \
+  'None => return Err(Defect::Unaccounted(m.id)),' '                None => continue,'
+run_mutant "M6-no-duplicate-receipt" kernel.rs \
+  'if applied.proposal == *p {' '            if false {'
+run_mutant "M7-accept-stale-history" kernel.rs \
+  'if p.history_rev != history.rev() {' '        if false {'
+run_mutant "M8-no-revalidation-drift-check" kernel.rs \
+  'if blocks != prepared.blocks {' '        if false {'
+run_mutant "M9-allow-non-monotone-sources" kernel.rs \
+  'if items.last().map(|p: &ViewItem| p.seq >= m.seq).unwrap_or(false) {' '                if false {'
+run_mutant "M13-no-epoch-fence-on-accept" kernel.rs \
+  'if p.epoch != history.epoch() {' '        if false {'
+run_mutant "M16-allow-retain-and-omit" kernel.rs \
+  'if d.retain && has_omit {' '            if false {'
+run_mutant "M17-view-skips-unknown-identity" kernel.rs \
+  'None => return Err(ViewError::UnknownMessage(*id)),' '                None => continue,'
+run_mutant "M18-view-keeps-out-of-order-entry" kernel.rs \
+  'if m.seq.0 <= seq {' '                if false {'
+run_mutant "M14-projection-hides-gaps" kernel.rs \
+  'let accounted = *self.state.accounting.get(&m.id).ok_or(ProjectionError::Unaccounted(m.id))?;' \
+  '            let accounted = self.state.accounting.get(&m.id).copied().unwrap_or(Accounted { retain: true, cover: None, omit: None });'
+run_mutant "M15-load-accepts-dangling-cover" kernel.rs \
+  'None => return Err(ProjectionError::DanglingCover { msg: *msg, block }),' '                    None => {}'
+run_mutant "M20-reconcile-forgets-accounting" kernel.rs \
+  'if !next.retain && next.cover.is_none() && next.omit.is_none() {' '            if true {'
+run_mutant "M21-accept-drops-coverage-accounting" kernel.rs \
+  'cover: d.cover.and_then(|index| ids.get(index).copied()),' '                    cover: None,'
+
+# --- journal.rs: durability, crash recovery ----------------------------------
+run_mutant "M10-payload-commit-mismatch-ok" journal.rs \
+  'if payload.commit_rev != commit_rev {' '                        if false {'
+run_mutant "M11-any-torn-record-is-tail" journal.rs \
+  'let tail = rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }));' \
+  '                let tail = true;'
+run_mutant "M12-payload-without-commit-ok" journal.rs \
+  'None => break,' '                None => { last = Some(payload.clone()); break; }'
+run_mutant "M19-reconciliation-rejection-writes" journal.rs \
+  'if matches!(outcome, Reconciliation::Rejected(_)) {' '        if false {'
+
+restore
+echo "--- restored ---"
+cargo test --test conformance 2>&1 | grep -E "^test result:"

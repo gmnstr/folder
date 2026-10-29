@@ -1,0 +1,247 @@
+# acp-rust — transactional ACP kernel prototype
+
+Smallest executable prototype of the *transactional* half of an ACP (agent
+context protocol) kernel correctness contract: identity epochs, model-view
+identities, commit revisions, append-safe reference validation, rewrite
+reconciliation/invalidation, and a crash-recoverable host/kernel binding.
+
+`std`-only Rust. No dependencies. No compression policy, no wire adapter, no
+provider delivery, no filesystem code.
+
+- `docs/contract.md` — the language-independent contract this prototype
+  implements (claims C1–C6, the prepare→validate→accept protocol, epochs and
+  rewrites, and the discriminating test matrix).
+- `REPORT.md` — what survived, what had to change, and what the contract does not
+  state but needs.
+- `docs/assessment.md` — the shorter engineering assessment: verdict by scenario,
+  remaining gaps, and limits.
+
+## Build and test
+
+```
+cargo test
+```
+
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `test result: ok. 51 passed; 0
+failed` (library 0 tests, one integration binary with 51).
+
+All tests live in ONE integration binary, `tests/conformance.rs`, and need no
+files outside this directory, so the compiled binary is self-contained:
+
+```
+cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
+<that path> --list
+<that path> --test-threads=1
+```
+
+## Mutation check (do the tests discriminate?)
+
+`./mutants.sh` disables exactly one guard at a time, runs the suite, prints the
+catching tests, and restores `src/` from a pristine copy. Observed: **21/21
+mutants killed**, no survivor:
+
+| mutant | disabled guard | caught by |
+|---|---|---|
+| M1 | committed prefix not compared | `identity_alone_does_not_authorise_changed_content` |
+| M2 | epoch not fenced in binding check | `rewritten_epoch_rejects_old_references` |
+| M3 | group growth on append allowed | `a_published_group_cannot_be_extended_by_appending` |
+| M4 | presented view content not compared | `two_views_over_one_history_do_not_alias_even_with_colliding_display_slots` |
+| M5 | unaccounted message accepted | `unaccounted_message_is_rejected` |
+| M6 | duplicate acceptance not detected | `duplicate_acceptance_…`, `competing_proposals_…`, `retry_after_acknowledgement_loss_…` |
+| M7 | stale history accepted | `an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference` |
+| M8 | candidate not re-derived at accept | `a_candidate_altered_after_validation_is_not_committed` |
+| M9 | non-monotone source order allowed | `sources_must_be_declared_in_history_order` |
+| M10 | payload/commit revision mismatch accepted | `missing_payload_or_swapped_payloads_are_rejected` |
+| M11 | any torn record treated as tail | `torn_or_damaged_interior_record_fails_closed` |
+| M12 | materialisation treated as commit | `crash_at_every_record_boundary_…`, `torn_tail_…` |
+| M13 | epoch not fenced on accept (receipt wins) | `a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted` |
+| M14 | current projection hides gaps | `a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap` |
+| M15 | load accepts a dangling coverage entry | `recovery_rejects_a_committed_projection_that_dangles` |
+| M16 | retained + omitted accepted | `a_retained_message_cannot_also_be_omitted` |
+| M17 | view skips an unknown identity | `a_view_selection_with_an_unknown_identity_is_rejected_atomically` |
+| M18 | view keeps an out-of-order entry | `a_view_selection_out_of_history_order_is_rejected_atomically` |
+| M19 | rejected reconciliation still journals | `a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing` |
+| M20 | reconcile forgets accepted accounting | `a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap` |
+| M21 | accept drops coverage accounting | many (it breaks the accepted-projection invariant) |
+
+Mutants are targeted by exact **source markers**, not line numbers: the harness
+aborts loudly if a marker is missing or matches more than one line, and escapes
+`&`/`\` in replacements, so a source shift or a sed metacharacter cannot turn a
+mutant into a different mutation. The harness edits and restores `src/` in place —
+run it in a scratch copy of the crate.
+
+## Model
+
+Four identities, deliberately independent (`src/lib.rs`, `src/kernel.rs`):
+
+- `Epoch` — one history generation. A rewrite opens a new epoch; an epoch is
+  never reused, so a reference from an older generation can never bind.
+- `HistoryRev` — advances on append **and** on rewrite. Not a view identity.
+- `ViewId` + `View` — a view binds the ordered `ViewItem`s that were actually
+  presented (`id`, `seq`, content, group) together with the epoch and history
+  revision it was cut from. Display spelling (`m00001`) is compatibility only and
+  never resolves to anything (`display_spelling_is_compatibility_only`,
+  `unknown_view_is_not_resolvable_by_display_string`).
+- `CommitRev` — orders accepted host/kernel bindings, including rewrite
+  transitions. Not a message or view count.
+
+`MsgId`/`Seq` are history-scoped; `Seq` (1-based position) is reassigned by a
+rewrite, so a moved message is observably reordered.
+
+## Protocol
+
+```
+prepare(history, proposal)  -> Prepared   (mutates nothing)
+accept(history, prepared)   -> Committed { commit_rev } | Duplicate { commit_rev } | NoOp
+host.accept(prepared)       -> additionally appends payload + commit records
+reconcile()                 -> explicit rewrite reconciliation or rejection
+```
+
+- `prepare` validates the committed-prefix binding, resolves every reference
+  exactly, checks provenance/ordering/group integrity and disposition
+  accounting, and returns a candidate. It writes nothing: no block ids, no view
+  ids, no revisions (`prepare_mutates_nothing`).
+- `accept` requires the captured epoch, history revision and kernel revision to
+  still match, then **re-derives** the candidate from the history and refuses
+  drift — the host never gets to commit bytes the kernel did not produce
+  (`a_candidate_altered_after_validation_is_not_committed`).
+- Epoch fencing is checked *before* the idempotency record: a proposal whose token
+  was committed in an older epoch is rejected (`EpochMismatch`), never answered
+  with its old receipt. The historical receipt remains readable through
+  `Kernel::receipt`, which is observational and authorises nothing
+  (`a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted`).
+- Repeating an acceptance of an identical proposal in the *same* epoch returns its
+  receipt (`Duplicate`) and moves no revision; reusing the token for a different
+  candidate is a typed rejection (`TokenReused`).
+- A no-op proposal returns `NoOp` without advancing anything.
+- Acceptance advances `kernel_rev` and `commit_rev` exactly once and records the
+  **accepted projection** (`State::accounting`) — the disposition of every bound
+  message as of the current commit. `Kernel::projection()` rebuilds the current
+  projection from committed state (`Ok(None)` before the first commit), so no
+  reader has to guess which past proposal still describes today's view
+  (`accepted_projection_is_explicit_and_survives_recovery`). A rewrite that
+  invalidates coverage leaves an explicit gap and `projection()` returns
+  `Err(Unaccounted)` instead of presenting a stale claim
+  (`a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap`).
+
+### View issuance
+
+A view is published only over a selection that resolves completely and is
+strictly ascending; an unknown identity or an out-of-order entry rejects the
+whole request with a typed error, allocates no view id and presents nothing
+(`a_view_selection_with_an_unknown_identity_is_rejected_atomically`,
+`a_view_selection_out_of_history_order_is_rejected_atomically`).
+
+### Append safety
+
+The binding is the exact committed history prefix (`Vec<Message>`), so an append
+that leaves every bound message identical (id, seq, content, group) keeps the
+binding valid *and* keeps issued references resolvable. A prepared candidate
+nevertheless becomes stale: it was validated against a history revision that no
+longer exists, and must be re-prepared and re-validated
+(`an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference`).
+
+Group binding is immutable: a published group is complete, so appending a late
+member is refused at the API (`append_grouped` → `GroupError::GroupExtended`)
+and detected structurally if a host bypasses it
+(`a_published_group_cannot_be_extended_by_appending`). A late tool result is
+therefore a rewrite, not an append.
+
+### Rewrite
+
+`rewrite` reassigns order tokens, opens a new epoch, and invalidates old
+references and pending proposals. `reconcile` keeps a block only when its exact
+ordered source list still matches in identity, order token, content **and** group
+membership, and when its child blocks survived; otherwise it is invalidated and
+the caller must re-project. Inserting unrelated content between two retained
+sources, reordering, changing content under an unchanged id, or changing
+grouping each invalidate the block. Rewriting back to earlier bytes resurrects
+nothing (`aba_rewrite_back_to_identical_bytes_resurrects_nothing`). A truncated
+input window is not evidence of deletion
+(`truncated_history_cannot_certify_deletion`).
+
+## Durability model (this is a simulation — read it before trusting anything)
+
+The durable substrate is a typed in-memory log (`src/journal.rs`), not a file:
+
+```
+Record { seq, torn, kind: Payload { state } | Commit { commit_rev } }
+```
+
+Recovery replays payload/commit pairs and requires, for every pair, that the
+payload's own `commit_rev` equals the commit record's revision and that commit
+revisions are contiguous. A record is tolerated as a torn *tail* only when it is
+the last record or its commit decision is; damage anywhere inside a committed
+prefix fails closed (`PayloadMismatch`), never silently regressing to an older
+state. A payload whose commit decision never landed is an uncommitted candidate
+and is discarded.
+
+Crash injection is by truncation (before payload, payload only, payload+commit,
+between records), tearing a record interior, removing a payload or a commit,
+swapping payload kinds, and rewriting the tail. Recovery yields exactly one
+complete state per boundary — never a hybrid
+(`crash_at_every_record_boundary_recovers_exactly_one_complete_state` covers all
+eight record boundaries of a log with three accepted commits).
+
+**What this does not establish:** per-record atomicity is *assumed*, not
+achieved. There is no `fsync`, no `rename`, no O_DIRECT, no device cache
+behaviour, no torn-sector reasoning, no checksum, no authentication, no DB
+isolation and no cross-process fencing. Real durability requires an additional
+argument about record framing, `fsync` ordering and device semantics that this
+prototype deliberately does not make.
+
+## Explicit limits
+
+- Selection/projection *metadata* only. No summaries are generated and no
+  token accounting exists, so "compression quality" is out of scope by design.
+- Views are source-binding snapshots, not the exact model-visible bytes. If a
+  host reformats what it presents, the reformatting must be inside the approved
+  binding or trigger revalidation.
+- The binding stores the history itself, not a locator: recovery can prove the
+  prefix because the prefix is present. A locator design would need separately
+  guaranteed immutable backing.
+- Group extension by append is unsupported (immutable complete groups). Pending
+  tool exchanges are not modelled.
+- View ids are session-scoped capabilities, not durable authority: after
+  recovery previously issued views are not resolvable, and an ephemeral view
+  issuance does not by itself mutate accepted state. A view issued only in memory
+  can therefore have its id reused after a crash for a different selection.
+- Equality is exact structural equality, not a hash. It detects drift and
+  accidental corruption; it is not a defence against a malicious writer.
+- **Single history lineage per kernel.** Identity is `(epoch, view, message)` plus
+  content, with no store component, so two stores initialised from identical bytes
+  issue equal references and a foreign reference validates structurally
+  (`documented_boundary_cross_store_refs_collide_without_a_store_id`). Isolating
+  stores, imports, backups or rollbacks requires a durable `StoreId` folded into
+  every epoch and view id; that is not modelled here and must not be assumed.
+- `Host::reconcile` records a rewrite transition durably. A reconciliation attempt
+  before a rewrite is a *verdict*, not a durability failure: it returns
+  `Reconciliation::Rejected(NotARewrite)` with `None` and writes no journal record
+  (`a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing`).
+- Recovery validates the committed projection: a record whose accounting points at
+  a block the payload no longer contains fails closed at load
+  (`recovery_rejects_a_committed_projection_that_dangles`).
+
+## Layout
+
+```
+src/lib.rs        opaque identity newtypes
+src/history.rs    authoritative host history: append, grouped append, rewrite
+src/kernel.rs     views, references, binding, prepare/accept/reconcile, accounting
+src/journal.rs    typed log, recovery, Host (durable commit boundary)
+tests/conformance.rs
+mutants.sh
+docs/contract.md  docs/assessment.md
+```
+
+## Provenance
+
+The contract in `docs/contract.md` was derived behaviorally from `acp-kernel`
+0.0.170 (`ranxianglei/billion-context`, commit `09a5b5b777feb78081b2a5d429d9826b333aa79c`)
+— from its API, design documents, implementation and test suite — and is not a
+translation of its TypeScript source. This crate implements the transactional
+subset of that contract; no reference source code is copied here.
+
+`acp-kernel` is MIT-licensed with an additional attribution term. Nothing in this
+repository is derived at the source level from it; if you build a product on both,
+check that license separately.

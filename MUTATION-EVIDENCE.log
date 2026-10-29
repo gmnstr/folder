@@ -1,0 +1,44 @@
+MUTANT M1-ignore-committed-prefix-drift -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: identity_alone_does_not_authorise_changed_content
+MUTANT M2-ignore-binding-epoch -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: rewritten_epoch_rejects_old_references
+MUTANT M3-allow-group-extension-on-append -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_published_group_cannot_be_extended_by_appending
+MUTANT M4-ignore-presented-view-content -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: two_views_over_one_history_do_not_alias_even_with_colliding_display_slots
+MUTANT M5-accept-unaccounted-message -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: unaccounted_message_is_rejected
+MUTANT M6-no-duplicate-receipt -> FAILED. 47 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted,competing_proposals_from_one_base_commit_cannot_both_apply,duplicate_acceptance_returns_the_receipt_without_reapplying,retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal
+MUTANT M7-accept-stale-history -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference
+MUTANT M8-no-revalidation-drift-check -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_candidate_altered_after_validation_is_not_committed
+MUTANT M9-allow-non-monotone-sources -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: sources_must_be_declared_in_history_order
+MUTANT M13-no-epoch-fence-on-accept -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted
+MUTANT M16-allow-retain-and-omit -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_retained_message_cannot_also_be_omitted
+MUTANT M17-view-skips-unknown-identity -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_view_selection_with_an_unknown_identity_is_rejected_atomically
+MUTANT M18-view-keeps-out-of-order-entry -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_view_selection_out_of_history_order_is_rejected_atomically
+MUTANT M14-projection-hides-gaps -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap
+MUTANT M15-load-accepts-dangling-cover -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: recovery_rejects_a_committed_projection_that_dangles
+MUTANT M20-reconcile-forgets-accounting -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap
+MUTANT M21-accept-drops-coverage-accounting -> FAILED. 27 passed; 24 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted,a_published_group_cannot_be_extended_by_appending,a_reused_proposal_token_for_a_different_candidate_is_rejected,a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap,aba_rewrite_back_to_identical_bytes_resurrects_nothing,accept_commits_durably_and_advances_the_log_once,accepted_projection_is_explicit_and_survives_recovery,an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference,appending_unrelated_history_leaves_a_complete_group_binding_valid,changed_content_under_an_unchanged_identity_invalidates_the_block,changed_group_membership_invalidates_the_block,competing_proposals_from_one_base_commit_cannot_both_apply,crash_at_every_record_boundary_recovers_exactly_one_complete_state,duplicate_acceptance_returns_the_receipt_without_reapplying,fold_is_accepted_and_records_exact_provenance,identity_preserving_rewrite_keeps_blocks_under_explicit_reconciliation,inserting_unrelated_content_between_retained_sources_invalidates_the_block,reconcile_without_a_new_epoch_is_rejected,recovery_rejects_a_committed_projection_that_dangles,reordering_preserved_identities_invalidates_the_block,retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal,rewrite_transitions_are_ordered_by_commit_revision,transitive_coverage_crosses_child_blocks,truncated_history_cannot_certify_deletion
+MUTANT M10-payload-commit-mismatch-ok -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: missing_payload_or_swapped_payloads_are_rejected
+MUTANT M11-any-torn-record-is-tail -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: torn_or_damaged_interior_record_fails_closed
+MUTANT M12-payload-without-commit-ok -> FAILED. 49 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: crash_at_every_record_boundary_recovers_exactly_one_complete_state,torn_tail_is_an_uncommitted_candidate_and_is_discarded
+MUTANT M19-reconciliation-rejection-writes -> FAILED. 50 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+  caught by: a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing
+--- restored ---
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
