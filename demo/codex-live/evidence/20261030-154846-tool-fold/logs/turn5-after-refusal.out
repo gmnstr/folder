@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"01a18d7f-d2aa-7c63-9091-682e6cd8da5f"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `mock-1` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"ack six"}}
+{"type":"turn.completed","usage":{"input_tokens":42,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":18,"reasoning_output_tokens":0}}

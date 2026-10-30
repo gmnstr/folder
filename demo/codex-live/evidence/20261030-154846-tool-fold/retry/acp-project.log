@@ -1,0 +1,5 @@
+turn 1: input=2 items/26 chars appended=2 history=2 items/26 chars projection=2 items/26 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0
+turn 2: BLOCK CREATED blocks=[1] sources=3 (seqs 1..=3) proposal=1 commit_rev=Some(1) summary="folded opening exchange"
+turn 2: input=4 items/48 chars appended=2 history=4 items/48 chars projection=2 items/70 chars (summaries=1) blocks=[1] refs=4/4 valid epoch=1 hist_rev=4 kernel_rev=1 commit_rev=1
+turn 3: REPLAY identical body -> cached projection, history untouched
+turn 4: input=6 items/69 chars appended=2 history=6 items/69 chars projection=4 items/91 chars (summaries=1) blocks=[1] refs=4/4 valid epoch=1 hist_rev=4 kernel_rev=1 commit_rev=1

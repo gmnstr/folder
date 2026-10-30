@@ -17,6 +17,10 @@
 // caller-supplied fold (or to nothing). When the kernel refuses a fold the proxy
 // records the exact fault, reports which path it took, and forwards the
 // unprojected body rather than sending a mutilated one.
+//
+// One request is handled as a sequence of named steps, each in its own function:
+// forward (non-Responses traffic) → parse → split → project → check alignment →
+// rebuild → splice → record → forward. `handleResponses` only sequences them.
 
 import { mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -177,7 +181,251 @@ function decode(body: Buffer, encoding: string): string {
   return body.toString("utf8");
 }
 
+// ---------------------------------------------------------------- forwarding
+// Everything the per-request helpers need from the inbound request: the method
+// and URL to mirror, and the hop headers already stripped.
+interface Ctx {
+  req: Request;
+  url: URL;
+  headers: Headers;
+}
+
+function forwardHeaders(inbound: Headers): Headers {
+  const headers = new Headers(inbound);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  headers.delete("host");
+  return headers;
+}
+
+function forward(ctx: Ctx, body: Buffer | string, extra?: Record<string, string>): Promise<Response> {
+  return fetch(UPSTREAM + ctx.url.pathname + ctx.url.search, {
+    method: ctx.req.method,
+    headers: ctx.headers,
+    body: ctx.req.method === "GET" ? undefined : body,
+  }).then((up) => {
+    const h = new Headers(up.headers);
+    h.delete("content-length");
+    if (extra) for (const [k, v] of Object.entries(extra)) h.set(k, v);
+    return new Response(up.body, { status: up.status, headers: h });
+  });
+}
+
+function writeRecord(tag: string, suffix: string, value: unknown) {
+  writeFileSync(join(RECORDS, `${tag}-${suffix}.json`), JSON.stringify(value, null, 2));
+}
+
+// ---------------------------------------------------------------- one request
 let ordinal = 0;
+
+type ParsedBody =
+  | { ok: true; body: any }
+  | { ok: false; record: Buffer | string; forwardBody: Buffer | string };
+
+// A body that is not JSON, or has no `input[]`, is not ours to rewrite: it is
+// recorded for the audit trail and forwarded unchanged.
+function parseRequestBody(rawBody: Buffer, encoding: string, n: number): ParsedBody {
+  let body: any;
+  try {
+    body = JSON.parse(decode(rawBody, encoding));
+  } catch (e) {
+    console.error(`proxy: request ${n} not JSON (${(e as Error).message}); forwarding unchanged`);
+    return { ok: false, record: rawBody, forwardBody: rawBody };
+  }
+  if (!Array.isArray(body?.input)) {
+    console.error(`proxy: request ${n} has no input[]; forwarding unchanged`);
+    return { ok: false, record: JSON.stringify(body, null, 2), forwardBody: JSON.stringify(body) };
+  }
+  return { ok: true, body };
+}
+
+// An unknown item type is refused loudly (PROXY_ON_UNKNOWN=fail) rather than
+// carried into a projection whose shape we cannot vouch for.
+function refuseUnknownItem(n: number, tag: string, split: { unknown: string[] }, body: any): Response | null {
+  if (split.unknown.length === 0 || ON_UNKNOWN !== "fail") return null;
+  const meta = { ordinal: n, kind: "unknown_item_type", unknown: split.unknown, input_len: body.input.length };
+  writeRecord(tag, "meta", meta);
+  console.error(`proxy: request ${n} REFUSED: unknown input item type(s) ${JSON.stringify(split.unknown)}`);
+  return new Response(JSON.stringify({ error: { type: "acp_unknown_item_type", unknown: split.unknown } }), {
+    status: 502,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+// Match the caller's rule against the conversation length; express it either
+// absolutely (`first_n`) or relative to the tail (`tail`).
+function matchFold(messages: any[]): any {
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    // Exact equality, not a threshold: the fold decision must be a pure
+    // function of the request body, because Codex re-POSTs an identical body
+    // on any 5xx (up to 5 stream / 4 request retries) and a stateful "first
+    // unused rule" would answer the retry differently.
+    if (typeof r.at_conv_len === "number" && messages.length !== r.at_conv_len) continue;
+    const first_n = typeof r.first_n === "number" ? r.first_n : messages.length - Number(r.tail ?? 0);
+    const fold: any = { first_n, summary: String(r.summary ?? "") };
+    if (typeof r.at_conv_len === "number") fold.at_conv_len = r.at_conv_len;
+    return fold;
+  }
+  return null;
+}
+
+// One serialized exchange with the kernel. A dead service is an error result,
+// not a thrown turn.
+async function projectTurn(messages: any[], fold: any): Promise<any> {
+  try {
+    return await serial(() => exchange(fold ? { type: "turn", messages, fold } : { type: "turn", messages }));
+  } catch (e) {
+    return { type: "error", kind: "service_call_failed", detail: String((e as Error).message ?? e) };
+  }
+}
+
+// The kernel refused the turn (or the service died). Record the exact fault and
+// either forward the unprojected body or fail the request, per PROXY_ON_ERROR.
+function refuseProjection(ctx: Ctx, n: number, tag: string, body: any, fold: any, projection: any): Promise<Response> | Response {
+  const meta = { ordinal: n, fold, error: projection, input_len: body.input.length, path: ON_ERROR };
+  writeRecord(tag, "meta", meta);
+  console.error(`proxy: request ${n} REFUSED by kernel: ${projection.kind}: ${projection.detail}`);
+  if (ON_ERROR === "passthrough") {
+    console.error(`proxy: request ${n} -> forwarding the UNPROJECTED body (kernel state unchanged)`);
+    return forward(ctx, JSON.stringify(body), { "x-acp-projection": `refused:${projection.kind}` });
+  }
+  return new Response(
+    JSON.stringify({ error: { type: "acp_projection_refused", kind: projection.kind, message: projection.detail } }),
+    { status: 502, headers: { "content-type": "application/json", "x-acp-projection": `refused:${projection.kind}` } },
+  );
+}
+
+// Positional alignment is load-bearing: msg_ids[i] must name conversation[i].
+// Length equality alone would let a reordered or duplicated id list substitute
+// the wrong original text, so the ids must also be strictly increasing — the
+// kernel allocates them monotonically and never repeats one. If they ever
+// disagree, refuse the rewrite instead of corrupting silently.
+function alignIds(projection: any, conversation: any[], n: number, tag: string, fold: any): { ok: true; ids: number[] } | { ok: false } {
+  const ids: number[] = Array.isArray(projection.msg_ids) ? projection.msg_ids : [];
+  const monotonic = ids.every((id, i) => Number.isInteger(id) && (i === 0 || id > ids[i - 1]));
+  if (ids.length === conversation.length && monotonic) return { ok: true, ids };
+  const meta = {
+    ordinal: n,
+    fold,
+    kind: "alignment_mismatch",
+    msg_ids: ids.length,
+    conversation: conversation.length,
+    monotonic,
+    stats: projection.stats,
+    path: "passthrough",
+  };
+  writeRecord(tag, "meta", meta);
+  console.error(
+    `proxy: request ${n} REFUSED: alignment mismatch, msg_ids=${ids.length} conversation=${conversation.length} monotonic=${monotonic}; forwarding the UNPROJECTED body`,
+  );
+  return { ok: false };
+}
+
+// Re-express the projection as the original items wherever it still names one.
+// `ids[i]` names `conversation[i]`, so the map is built from that pairing only.
+function rebuildItems(projection: any, ids: number[], conversation: any[]): { rebuilt: any[]; reused: number; synthesised: number } {
+  const byMsg = new Map<number, any>();
+  ids.forEach((id, i) => byMsg.set(id, conversation[i]));
+  let reused = 0;
+  let synthesised = 0;
+  const rebuilt = projection.messages.map((m: any) => {
+    if (typeof m.msg === "number" && byMsg.has(m.msg)) {
+      reused++;
+      return byMsg.get(m.msg);
+    }
+    synthesised++;
+    // Only the summary is synthesised. It is marked as a compressed section the
+    // way ACP marks its own folds, so the model does not read it as a fresh
+    // user turn to answer.
+    const role = m.role === "assistant" ? "assistant" : "user";
+    const text = m.summary ? `[compressed conversation section] ${m.text}` : m.text;
+    return { type: "message", role, content: [{ type: role === "assistant" ? "output_text" : "input_text", text }] };
+  });
+  return { rebuilt, reused, synthesised };
+}
+
+// Substitute the conversation subsequence in place; policy items keep their
+// positions relative to it (a policy item that appeared between conversation
+// items can only follow the projected block, which is logged by splitInput).
+// Nothing is hoisted: input[0] is Codex's developer preamble and structural.
+function spliceProjection(input: any[], firstConvIndex: number, rebuilt: any[]): any[] {
+  const outInput: any[] = [];
+  for (let i = 0; i < input.length; i++) {
+    if (i === firstConvIndex) outInput.push(...rebuilt);
+    if (isPolicy(input[i])) outInput.push(input[i]);
+  }
+  if (firstConvIndex < 0) outInput.push(...rebuilt);
+  return outInput;
+}
+
+// Record the rewritten body and the per-request meta, log the one-line audit
+// report, surface a refused fold, and forward with the projection header.
+function finishProjection(
+  ctx: Ctx,
+  n: number,
+  tag: string,
+  body: any,
+  split: { policy: any[]; conversation: any[]; nonText: number; firstConvIndex: number; unknown: string[] },
+  fold: any,
+  projection: any,
+  rebuilt: { rebuilt: any[]; reused: number; synthesised: number },
+): Promise<Response> {
+  const rewritten = { ...body, input: spliceProjection(body.input, split.firstConvIndex, rebuilt.rebuilt) };
+  writeRecord(tag, "after", rewritten);
+  writeRecord(tag, "meta", {
+    ordinal: n,
+    fold,
+    stats: projection.stats,
+    policy_items: split.policy.length,
+    non_text_messages: split.nonText,
+    conversation_items: split.conversation.length,
+    rebuilt_reused: rebuilt.reused,
+    rebuilt_synthesised: rebuilt.synthesised,
+    unknown_types: split.unknown,
+    warning: projection.warning ?? null,
+    messages: projection.messages.map((m: any) => ({ role: m.role, msg: m.msg ?? null, summary: !!m.summary, text: m.text })),
+  });
+  const s = projection.stats;
+  console.error(
+    `proxy: request ${n} fold=${fold ? JSON.stringify(fold) : "none"} policy=${split.policy.length} conversation=${s.input_len}->${s.projection_len} items, ${s.input_chars}->${s.projection_chars} chars, blocks=${JSON.stringify(s.blocks)}, summaries=${s.summary_items}, refs=${s.refs_validated}/${s.refs_validated + s.refs_failed}, reused=${rebuilt.reused} synthesised=${rebuilt.synthesised}`,
+  );
+  // A refused fold is not a refused turn: the kernel returns the projection it
+  // still stands behind, with a warning naming the fault. Surface it loudly, and
+  // keep the body projected — do not fall back to the unprojected conversation.
+  if (projection.warning) {
+    console.error(
+      `proxy: request ${n} FOLD REFUSED by kernel (${projection.warning.kind}): ${projection.warning.detail} — forwarding the CURRENT committed projection unchanged`,
+    );
+  }
+  const verdict = projection.warning ? `warned:${projection.warning.kind}` : "ok";
+  return forward(ctx, JSON.stringify(rewritten), { "x-acp-projection": `${verdict}:${s.blocks.join(",")}:${s.projection_len}` });
+}
+
+// Sequence the steps of one /v1/responses request. Each step either produces a
+// finished response or hands the next step its output.
+async function handleResponses(ctx: Ctx, rawBody: Buffer, encoding: string): Promise<Response> {
+  const n = ++ordinal;
+  const tag = String(n).padStart(3, "0");
+  const parsed = parseRequestBody(rawBody, encoding, n);
+  if (!parsed.ok) {
+    writeFileSync(join(RECORDS, `${tag}-before.json`), parsed.record);
+    return forward(ctx, parsed.forwardBody);
+  }
+  const body = parsed.body;
+  writeRecord(tag, "before", body);
+  const split = splitInput(body.input);
+  const unknownRefusal = refuseUnknownItem(n, tag, split, body);
+  if (unknownRefusal) return unknownRefusal;
+  const messages = toMessages(split.conversation);
+  const fold = matchFold(messages);
+  const projection = await projectTurn(messages, fold);
+  if (projection.type !== "projection") return refuseProjection(ctx, n, tag, body, fold, projection);
+  const aligned = alignIds(projection, split.conversation, n, tag, fold);
+  if (!aligned.ok) return forward(ctx, JSON.stringify(body), { "x-acp-projection": "refused:alignment" });
+  const rebuilt = rebuildItems(projection, aligned.ids, split.conversation);
+  return finishProjection(ctx, n, tag, body, split, fold, projection, rebuilt);
+}
 
 Bun.serve({
   hostname: "127.0.0.1",
@@ -187,173 +435,11 @@ Bun.serve({
     const url = new URL(req.url);
     if (url.pathname === "/healthz") return new Response("ok");
 
+    const ctx: Ctx = { req, url, headers: forwardHeaders(req.headers) };
     const rawBody = Buffer.from(await req.arrayBuffer());
     const encoding = (req.headers.get("content-encoding") ?? "").toLowerCase();
-    const headers = new Headers(req.headers);
-    headers.delete("content-encoding");
-    headers.delete("content-length");
-    headers.delete("host");
-
-    const forward = (body: Buffer | string, extra?: Record<string, string>) =>
-      fetch(UPSTREAM + url.pathname + url.search, { method: req.method, headers, body: req.method === "GET" ? undefined : body })
-        .then((up) => {
-          const h = new Headers(up.headers);
-          h.delete("content-length");
-          if (extra) for (const [k, v] of Object.entries(extra)) h.set(k, v);
-          return new Response(up.body, { status: up.status, headers: h });
-        });
-
-    if (req.method !== "POST" || url.pathname !== "/v1/responses") return forward(rawBody);
-
-    const n = ++ordinal;
-    const tag = String(n).padStart(3, "0");
-    let body: any;
-    try {
-      body = JSON.parse(decode(rawBody, encoding));
-    } catch (e) {
-      console.error(`proxy: request ${n} not JSON (${(e as Error).message}); forwarding unchanged`);
-      writeFileSync(join(RECORDS, `${tag}-before.json`), rawBody);
-      return forward(rawBody);
-    }
-    if (!Array.isArray(body?.input)) {
-      console.error(`proxy: request ${n} has no input[]; forwarding unchanged`);
-      writeFileSync(join(RECORDS, `${tag}-before.json`), JSON.stringify(body, null, 2));
-      return forward(JSON.stringify(body));
-    }
-
-    writeFileSync(join(RECORDS, `${tag}-before.json`), JSON.stringify(body, null, 2));
-
-    const { policy, conversation, unknown, firstConvIndex, nonText } = splitInput(body.input);
-    if (unknown.length > 0 && ON_UNKNOWN === "fail") {
-      const meta = { ordinal: n, kind: "unknown_item_type", unknown, input_len: body.input.length };
-      writeFileSync(join(RECORDS, `${tag}-meta.json`), JSON.stringify(meta, null, 2));
-      console.error(`proxy: request ${n} REFUSED: unknown input item type(s) ${JSON.stringify(unknown)}`);
-      return new Response(JSON.stringify({ error: { type: "acp_unknown_item_type", unknown } }), {
-        status: 502,
-        headers: { "content-type": "application/json" },
-      });
-    }
-
-    const messages = toMessages(conversation);
-    // Match the caller's rule against the conversation length; express it either
-    // absolutely (`first_n`) or relative to the tail (`tail`).
-    let fold: any = null;
-    for (let i = 0; i < rules.length; i++) {
-      const r = rules[i];
-      // Exact equality, not a threshold: the fold decision must be a pure
-      // function of the request body, because Codex re-POSTs an identical body
-      // on any 5xx (up to 5 stream / 4 request retries) and a stateful "first
-      // unused rule" would answer the retry differently.
-      if (typeof r.at_conv_len === "number" && messages.length !== r.at_conv_len) continue;
-      const first_n = typeof r.first_n === "number" ? r.first_n : messages.length - Number(r.tail ?? 0);
-      fold = { first_n, summary: String(r.summary ?? "") };
-      if (typeof r.at_conv_len === "number") fold.at_conv_len = r.at_conv_len;
-      break;
-    }
-    let projection: any;
-    try {
-      projection = await serial(() => exchange(fold ? { type: "turn", messages, fold } : { type: "turn", messages }));
-    } catch (e) {
-      projection = { type: "error", kind: "service_call_failed", detail: String((e as Error).message ?? e) };
-    }
-
-    if (projection.type !== "projection") {
-      const meta = { ordinal: n, fold, error: projection, input_len: body.input.length, path: ON_ERROR, };
-      writeFileSync(join(RECORDS, `${tag}-meta.json`), JSON.stringify(meta, null, 2));
-      console.error(`proxy: request ${n} REFUSED by kernel: ${projection.kind}: ${projection.detail}`);
-      if (ON_ERROR === "passthrough") {
-        console.error(`proxy: request ${n} -> forwarding the UNPROJECTED body (kernel state unchanged)`);
-        return forward(JSON.stringify(body), { "x-acp-projection": `refused:${projection.kind}` });
-      }
-      return new Response(
-        JSON.stringify({ error: { type: "acp_projection_refused", kind: projection.kind, message: projection.detail } }),
-        { status: 502, headers: { "content-type": "application/json", "x-acp-projection": `refused:${projection.kind}` } },
-      );
-    }
-    // Positional alignment is load-bearing: msg_ids[i] must name conversation[i].
-    // If they ever disagree, reusing items by index would substitute the wrong
-    // original text — refuse the rewrite instead of corrupting silently.
-    const ids: number[] = Array.isArray(projection.msg_ids) ? projection.msg_ids : [];
-    if (ids.length !== conversation.length) {
-      const meta = {
-        ordinal: n,
-        fold,
-        kind: "alignment_mismatch",
-        msg_ids: ids.length,
-        conversation: conversation.length,
-        stats: projection.stats,
-        path: "passthrough",
-      };
-      writeFileSync(join(RECORDS, `${tag}-meta.json`), JSON.stringify(meta, null, 2));
-      console.error(`proxy: request ${n} REFUSED: alignment mismatch, msg_ids=${ids.length} conversation=${conversation.length}; forwarding the UNPROJECTED body`);
-      return forward(JSON.stringify(body), { "x-acp-projection": "refused:alignment" });
-    }
-
-    // Re-express the projection as the original items wherever it still names one.
-    const byMsg = new Map<number, any>();
-    ids.forEach((id, i) => byMsg.set(id, conversation[i]));
-    let reused = 0;
-    let synthesised = 0;
-    const rebuilt = projection.messages.map((m: any) => {
-      if (typeof m.msg === "number" && byMsg.has(m.msg)) {
-        reused++;
-        return byMsg.get(m.msg);
-      }
-      synthesised++;
-      // Only the summary is synthesised. It is marked as a compressed section the
-      // way ACP marks its own folds, so the model does not read it as a fresh
-      // user turn to answer.
-      const role = m.role === "assistant" ? "assistant" : "user";
-      const text = m.summary ? `[compressed conversation section] ${m.text}` : m.text;
-      return { type: "message", role, content: [{ type: role === "assistant" ? "output_text" : "input_text", text }] };
-    });
-
-    // Substitute the conversation subsequence in place; policy items keep their
-    // positions relative to it (a policy item that appeared between conversation
-    // items can only follow the projected block, which is logged above).
-    const outInput: any[] = [];
-    for (let i = 0; i < body.input.length; i++) {
-      if (i === firstConvIndex) outInput.push(...rebuilt);
-      if (isPolicy(body.input[i])) outInput.push(body.input[i]);
-    }
-    if (firstConvIndex < 0) outInput.push(...rebuilt);
-
-    const rewritten = { ...body, input: outInput };
-    writeFileSync(join(RECORDS, `${tag}-after.json`), JSON.stringify(rewritten, null, 2));
-    writeFileSync(
-      join(RECORDS, `${tag}-meta.json`),
-      JSON.stringify(
-        {
-          ordinal: n,
-          fold,
-          stats: projection.stats,
-          policy_items: policy.length,
-          non_text_messages: nonText,
-          conversation_items: conversation.length,
-          rebuilt_reused: reused,
-          rebuilt_synthesised: synthesised,
-          unknown_types: unknown,
-          warning: projection.warning ?? null,
-          messages: projection.messages.map((m: any) => ({ role: m.role, msg: m.msg ?? null, summary: !!m.summary, text: m.text })),
-        },
-        null,
-        2,
-      ),
-    );
-    const s = projection.stats;
-    console.error(
-      `proxy: request ${n} fold=${fold ? JSON.stringify(fold) : "none"} policy=${policy.length} conversation=${s.input_len}->${s.projection_len} items, ${s.input_chars}->${s.projection_chars} chars, blocks=${JSON.stringify(s.blocks)}, summaries=${s.summary_items}, refs=${s.refs_validated}/${s.refs_validated + s.refs_failed}, reused=${reused} synthesised=${synthesised}`,
-    );
-    // A refused fold is not a refused turn: the kernel returns the projection it
-    // still stands behind, with a warning naming the fault. Surface it loudly, and
-    // keep the body projected — do not fall back to the unprojected conversation.
-    if (projection.warning) {
-      console.error(
-        `proxy: request ${n} FOLD REFUSED by kernel (${projection.warning.kind}): ${projection.warning.detail} — forwarding the CURRENT committed projection unchanged`,
-      );
-    }
-    const tag2 = projection.warning ? `warned:${projection.warning.kind}` : "ok";
-    return forward(JSON.stringify(rewritten), { "x-acp-projection": `${tag2}:${s.blocks.join(",")}:${s.projection_len}` });
+    if (req.method !== "POST" || url.pathname !== "/v1/responses") return forward(ctx, rawBody);
+    return handleResponses(ctx, rawBody, encoding);
   },
 });
 

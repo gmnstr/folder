@@ -178,3 +178,60 @@ must be pulled to the host first; a direct `scp` of `/tmp/new-evidence.tgz` fail
 Lesson: an empty rule set reads as "the mechanism worked" in every log line that only compares
 before and after. A checker that asserts `fold != null` on the request it is verifying, or that
 `blocks != []`, would have caught this without reading the config.
+
+## 9. The structural gate, and the split it forced
+
+The repository runs a structural gate over revisions (`slop-gate check --base e09f53d --head HEAD`).
+Against the demo as committed it reported six findings: the two Cargo dependencies, three functions
+over the mass limit (`proxy.ts` `fetch` 476.66, `main.rs` `turn_inner` 329.58, `apply_fold` 84.85)
+and `structural erosion +8.77 %`.
+
+What changed, and why it is a split rather than a rearrangement — each new function is one job, and
+the orchestrator only sequences them:
+
+```
+proxy/proxy.ts   fetch (9 sloc) → handleResponses
+                 → parseRequestBody → splitInput → refuseUnknownItem → matchFold → projectTurn
+                 → alignIds → rebuildItems → spliceProjection → finishProjection → forward
+project/src/main.rs
+                 turn_inner (24 sloc, cc 9) → reconcile → check_prefix → append_remainder
+                 → fold_from_request → render_projected → (apply_fold → record_fold)
+                 main() → handle_line → dispatch → write_response
+```
+
+One sentence was deleted, not moved: `svc.turn = svc.turn.wrapping_add(0);` on the bad-JSON path —
+a no-op left from an earlier `svc.turn` field. Nothing else changed semantically; the log lines, the
+record file names and the `x-acp-projection` header values are unchanged.
+
+The two dependency findings are suppressed in `.slop-gate.toml` at exact locations (line 14, the
+kernel path dependency; line 15, `serde_json` for NDJSON), with the reason inline. No threshold was
+touched.
+
+Did the split change behaviour? Both trees were deployed on CT 104 — the committed one at
+`/tmp/pkg3/acp-rust/demo/codex-live`, the pre-split one at `/tmp/pkg4/acp-rust/demo/codex-live` —
+and the three scenarios were run on each:
+
+```
+folds      recorded 1547h rerun        new input chars differ only by the install path
+  request 2   4->2 items  543->179      4->2 items  585->179   blocks [1] refs 4/4
+  request 3   6->4 items  571->207      6->4 items  613->207   blocks [1] refs 4/4
+  request 4   8->6 items  637->273      8->6 items  679->273   OverlapsCommitted, projection kept
+  request 5  10->8 items  688->324     10->8 items  730->324   blocks [1] refs 4/4
+tool-fold
+  request 3   6->5 items  906->586      6->5 items  948->586   pair byte-identical, refs 6/6
+  requests 4/5/6  8->7, 10->9, 12->11   8->7, 10->9, 12->11  block [1], refs 6/6 each
+tool-split
+  request 3   6->6 items  908->908      6->6 items  950->950   BoundarySplitsGroup, unprojected
+```
+
+Input char counts are uniformly **+42** in the re-run because Codex embeds its working directory in
+the conversation and the deployment path is 34 characters instead of `/tmp/acp-live`'s 11. Every
+projection count, block id, ref count, refusal kind and turn-by-turn transition is identical; the
+re-run's `logs/` and `requests/` for the decisive turns are in `evidence/20261030-154700-folds`,
+`-154846-tool-fold`, `-154853-tool-split`, next to the recorded runs, unedited.
+
+`retry-check.sh` was re-run against both binaries: `RETRY-CHECK: PASS` on each, and the two
+`responses.ndjson` plus `acp-project.log` files are byte-identical. That run needs `ROOT` pointed
+at the deployment, because the script hardcodes `/tmp/acp-live`; `run.sh`'s own invocation inside
+these runs therefore wrote `FAIL 4 responses (0)` into `logs/retry.txt` — a path failure, not a
+service failure — and those three files are not kept.

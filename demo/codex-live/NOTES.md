@@ -20,13 +20,19 @@ mock:18002  (Bun)  ── valid Responses SSE, "ack N"
 
 | file | LOC | what it is |
 |---|---|---|
-| `project/src/main.rs` | 403 | `acp-project`: long-lived NDJSON service over the kernel (`Host` + `History` in memory across turns) |
-| `proxy/proxy.ts` | 360 | Bun HTTP shim on `POST /v1/responses`; owns the item mapping and the caller's fold rules |
+| `project/src/main.rs` | 548 | `acp-project`: long-lived NDJSON service over the kernel (`Host` + `History` in memory across turns) |
+| `proxy/proxy.ts` | 446 | Bun HTTP shim on `POST /v1/responses`; owns the item mapping and the caller's fold rules |
 | `mock/mock.ts` | 141 | Bun SSE upstream; answers per request ordinal, optional tool call |
-| `run.sh` | 166 | builds, boots the stack, runs five `codex exec` turns, collects evidence |
+| `run.sh` | 167 | builds, boots the stack, runs five `codex exec` turns, collects evidence |
 | `retry-check.sh` | 38 | retry determinism, without codex or the proxy |
 
-**1108 LOC total**, of which ~40 % is comments and evidence plumbing. The kernel itself is
+**1340 LOC total**, of which ~40 % is comments and evidence plumbing. The line counts grew when
+each of the two big functions was split into named steps of one job each — `main.rs` now reads
+`turn_inner` (receive → reconcile → plan → project → answer) over `reconcile`, `check_prefix`,
+`append_remainder`, `fold_from_request`, `render_projected` and `apply_fold`/`record_fold`, and
+`proxy.ts` reads `fetch` → `handleResponses` over `matchFold`, `projectTurn`, `alignIds`,
+`rebuildItems`, `spliceProjection` and `finishProjection`. No behaviour changed; the re-run
+numbers below are the pre-split ones. The kernel itself is
 consumed as a path dependency (`vendor/acp-kernel`, a copy of `acp-rust` @ `e09f53d`) and was
 not modified.
 

@@ -27,3 +27,18 @@ severity = "error"
 [rules.structural_erosion]
 severity = "error"
 erosion_limit = 0.50
+
+# Exact-location exceptions, reviewed one by one. A suppression names one file,
+# one line and one rule; it changes no threshold above, and the rule still fires
+# on every other dependency added anywhere in this repository.
+[[suppressions]]
+rule = "dependency-surface-growth"
+path = "demo/codex-live/project/Cargo.toml"
+line = 14
+reason = "acp-txn is this workspace's own kernel crate, consumed as a path dependency (path = \"../../..\") so the demo drives the real kernel and not a copy. A demo of the kernel that did not depend on the kernel would demonstrate nothing."
+
+[[suppressions]]
+rule = "dependency-surface-growth"
+path = "demo/codex-live/project/Cargo.toml"
+line = 15
+reason = "serde_json is the NDJSON codec the acp-project service speaks over stdin/stdout (one JSON request line in, one JSON response line out). It resolves from the committed project/Cargo.lock (1.0.149), introduces no second JSON stack and no network, build or proc-macro surface beyond itoa/memchr already pinned there."

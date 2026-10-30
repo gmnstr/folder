@@ -10,6 +10,11 @@
 //!
 //! There is no compression policy here: a fold happens when and only when the
 //! caller asks for one, and the summary is the caller's text.
+//!
+//! `Svc::turn_inner` is the seam list, in order: parse the request, reconcile it
+//! with the authoritative history, apply the caller's fold, render the committed
+//! projection, re-validate every reference taken at fold time, report. Each step
+//! is its own function; the same holds for planning and committing a fold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
@@ -17,7 +22,7 @@ use std::io::{self, BufRead, Write};
 use acp_txn::history::History;
 use acp_txn::journal::Host;
 use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, MsgRef, Op, ProposalDef, Rendered};
-use acp_txn::{BlockId, GroupId, MsgId, ProposalId};
+use acp_txn::{BlockId, CommitRev, GroupId, MsgId, ProposalId, ViewId};
 use serde_json::{json, Value};
 
 /// One history item. A message item is `role` + `text`; a non-message wire item
@@ -46,6 +51,17 @@ struct Svc {
     /// body returns the identical projection instead of re-planning a fold the
     /// kernel would (correctly) refuse as overlapping.
     last: Option<(String, Value)>,
+}
+
+/// Everything the per-turn report needs about one completed projection.
+struct TurnView<'a> {
+    t: u64,
+    incoming: &'a [Item],
+    input_chars: usize,
+    appended: usize,
+    out: &'a [Value],
+    summary_items: usize,
+    refs_ok: usize,
 }
 
 fn trunc(s: &str) -> String {
@@ -96,6 +112,25 @@ fn tool_pair_at(items: &[Item], i: usize) -> Option<usize> {
     Some(i + 1)
 }
 
+/// Parse and range-check the caller's fold request against the history length.
+fn fold_request(spec: &Value, len: usize) -> Result<(usize, String), String> {
+    let first_n = spec.get("first_n").and_then(Value::as_u64).ok_or("fold.first_n missing")? as usize;
+    let summary = spec.get("summary").and_then(Value::as_str).ok_or("fold.summary missing")?.to_string();
+    if first_n == 0 || first_n > len {
+        return Err(format!("fold.first_n {first_n} outside 1..={len}"));
+    }
+    Ok((first_n, summary))
+}
+
+/// The kernel returns committed blocks or nothing usable; anything else is a
+/// surprise the caller must see, not something to paper over.
+fn committed_blocks(outcome: AcceptOutcome) -> Result<Vec<BlockId>, String> {
+    match outcome {
+        AcceptOutcome::Committed { blocks, .. } => Ok(blocks),
+        other => Err(format!("unexpected accept outcome: {other:?}")),
+    }
+}
+
 impl Svc {
     fn new() -> Svc {
         let history = History::new();
@@ -117,8 +152,8 @@ impl Svc {
         json!({"type":"error","turn":self.turn,"kind":kind,"detail":detail})
     }
 
-    /// Reconcile the caller's message list with the authoritative history, then
-    /// apply the caller's fold if one is asked for, then render.
+    /// Reconcile the caller's message list with the authoritative history, apply
+    /// the caller's fold if one is asked for, then render.
     /// Deterministic replay: a client retry re-POSTs the identical body (codex
     /// does this on any 5xx, up to 5 times), so the answer must be a function of
     /// the body, not of mutable bookkeeping. An identical body returns the
@@ -144,6 +179,7 @@ impl Svc {
         resp
     }
 
+    /// One turn, one step per function: parse, reconcile, fold, render, validate.
     fn turn_inner(&mut self, req: &Value) -> Value {
         let t = self.turn;
         let incoming = match parse_items(req.get("messages")) {
@@ -151,50 +187,81 @@ impl Svc {
             Err(e) => return self.error("bad_messages", e),
         };
         let input_chars: usize = incoming.iter().map(|i| i.text.chars().count()).sum();
+        let appended = match self.reconcile(&incoming, t) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let warning = self.fold_from_request(req, t);
+        let (out, summary_items) = match self.render_projected() {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let refs_ok = match self.validate_refs() {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let view = TurnView { t, incoming: &incoming, input_chars, appended, out: &out, summary_items, refs_ok };
+        self.report(view, warning)
+    }
 
-        // ---- 1. append-only reconciliation -------------------------------
+    // ---- 1. append-only reconciliation ---------------------------------
+
+    /// Check that the caller's prefix is exactly the history we already hold,
+    /// then append the remainder. Returns how many items were new.
+    fn reconcile(&mut self, incoming: &[Item], t: u64) -> Result<usize, Value> {
         let have = self.host.history.len();
         if incoming.len() < have {
-            return self.error(
+            return Err(self.error(
                 "history_shrank",
                 format!("input has {} items, authoritative history has {}", incoming.len(), have),
-            );
+            ));
         }
+        self.check_prefix(incoming, have)?;
+        self.append_remainder(incoming, have, t)?;
+        Ok(incoming.len() - have)
+    }
+
+    /// The history is authoritative: a differing text or role at any already-held
+    /// position means the caller and the host disagree and the turn cannot run.
+    fn check_prefix(&self, incoming: &[Item], have: usize) -> Result<(), Value> {
         for i in 0..have {
             let (h_text, h_id) = {
                 let m = &self.host.history.items()[i];
                 (m.content.clone(), m.id)
             };
             if h_text != incoming[i].text {
-                return self.error(
+                return Err(self.error(
                     "history_diverged",
                     format!("item {i} text differs: history={:?} input={:?}", trunc(&h_text), trunc(&incoming[i].text)),
-                );
+                ));
             }
             let h_role = self.meta.get(&h_id).map(|m| m.role.clone()).unwrap_or_default();
             if h_role != incoming[i].role {
-                return self.error(
+                return Err(self.error(
                     "history_diverged",
                     format!("item {i} role differs: history={h_role:?} input={:?}", incoming[i].role),
-                );
+                ));
             }
         }
-        let appended = incoming.len() - have;
-        // A tool exchange is one indivisible unit from the host's point of view:
-        // a `function_call` and the `function_call_output` that answers it are
-        // meaningless apart, so they are appended as one declared group. History
-        // groups are immutable once appended and cannot be extended later, and
-        // both halves arrive in the same request (codex echoes the call back only
-        // after it has executed it), so the pair is always appended in one batch.
+        Ok(())
+    }
+
+    /// A tool exchange is one indivisible unit from the host's point of view:
+    /// a `function_call` and the `function_call_output` that answers it are
+    /// meaningless apart, so they are appended as one declared group. History
+    /// groups are immutable once appended and cannot be extended later, and
+    /// both halves arrive in the same request (codex echoes the call back only
+    /// after it has executed it), so the pair is always appended in one batch.
+    fn append_remainder(&mut self, incoming: &[Item], have: usize, t: u64) -> Result<(), Value> {
         let mut i = have;
         while i < incoming.len() {
-            if let Some(j) = tool_pair_at(&incoming, i) {
+            if let Some(j) = tool_pair_at(incoming, i) {
                 let group = GroupId(self.next_group);
                 self.next_group += 1;
                 let batch = vec![(incoming[i].text.clone(), Some(group)), (incoming[j].text.clone(), Some(group))];
                 let ids = match self.host.history.append_grouped(batch) {
                     Ok(ids) => ids,
-                    Err(e) => return self.error("group_append_failed", format!("{e:?}")),
+                    Err(e) => return Err(self.error("group_append_failed", format!("{e:?}"))),
                 };
                 for (k, id) in ids.iter().enumerate() {
                     self.meta.insert(*id, incoming[i + k].clone());
@@ -207,58 +274,68 @@ impl Svc {
                 i += 1;
             }
         }
+        Ok(())
+    }
 
-        // ---- 2. caller-supplied fold -------------------------------------
-        // An absent or null `fold` means "the caller asks for no fold here".
-        // A refused fold is NOT a failed turn: the appends above already hold,
-        // the committed projection is still valid, so the caller gets the
-        // current projection plus a warning naming the exact fault. Nothing is
-        // rolled back and nothing is silently degraded.
-        let mut warning: Option<Value> = None;
-        if let Some(spec) = req.get("fold") {
-            if !spec.is_null() {
-                if let Err(e) = self.apply_fold(spec) {
-                    eprintln!("turn {t}: ERROR fold_refused: {e}");
-                    warning = Some(json!({"kind": "fold_refused", "detail": e}));
-                }
+    // ---- 2. caller-supplied fold ---------------------------------------
+
+    /// An absent or null `fold` means "the caller asks for no fold here".
+    /// A refused fold is NOT a failed turn: the appends above already hold,
+    /// the committed projection is still valid, so the caller gets the
+    /// current projection plus a warning naming the exact fault. Nothing is
+    /// rolled back and nothing is silently degraded.
+    fn fold_from_request(&mut self, req: &Value, t: u64) -> Option<Value> {
+        let spec = req.get("fold")?;
+        if spec.is_null() {
+            return None;
+        }
+        match self.apply_fold(spec) {
+            Ok(()) => None,
+            Err(e) => {
+                eprintln!("turn {t}: ERROR fold_refused: {e}");
+                Some(json!({"kind": "fold_refused", "detail": e}))
             }
         }
+    }
 
-        // ---- 3. render ---------------------------------------------------
+    // ---- 3. render -----------------------------------------------------
+
+    fn render_projected(&self) -> Result<(Vec<Value>, usize), Value> {
         let rendered = match self.host.kernel.render(&self.host.history) {
             Ok(r) => r,
-            Err(e) => return self.error("render_failed", format!("{e:?}")),
+            Err(e) => return Err(self.error("render_failed", format!("{e:?}"))),
         };
-        let mut out: Vec<Value> = Vec::with_capacity(rendered.len());
         let mut summary_items = 0usize;
+        let mut out: Vec<Value> = Vec::with_capacity(rendered.len());
         for r in rendered {
             match r {
-                Rendered::Message { msg, .. } => {
-                    let item = self.meta.get(&msg).cloned().unwrap_or(Item {
-                        role: "unknown".to_string(),
-                        text: String::new(),
-                        raw: None,
-                    });
-                    match item.raw {
-                        Some(raw) => out.push(json!({"role":"raw","msg":msg.0,"raw":raw,"text":item.text})),
-                        None => out.push(json!({"role":item.role,"msg":msg.0,"text":item.text})),
-                    }
-                }
+                Rendered::Message { msg, .. } => out.push(self.render_message(msg)),
                 Rendered::Summary { block, summary, covers, first_seq } => {
                     summary_items += 1;
-                    out.push(json!({
-                        "role": "user",
-                        "text": format!("[acp projected summary block {}] {}", block.0, summary),
-                        "summary": true,
-                        "block": block.0,
-                        "first_seq": first_seq.0,
-                        "covers": covers.iter().map(|m| m.0).collect::<Vec<u64>>(),
-                    }));
+                    out.push(render_summary(block, &summary, &covers, first_seq));
                 }
             }
         }
+        Ok((out, summary_items))
+    }
 
-        // ---- 4. every reference taken at fold time must still validate ----
+    /// A retained message is re-emitted as the ORIGINAL item, so ids and types
+    /// stay exactly as the caller sent them.
+    fn render_message(&self, msg: MsgId) -> Value {
+        let item = self.meta.get(&msg).cloned().unwrap_or(Item {
+            role: "unknown".to_string(),
+            text: String::new(),
+            raw: None,
+        });
+        match item.raw {
+            Some(raw) => json!({"role":"raw","msg":msg.0,"raw":raw,"text":item.text}),
+            None => json!({"role":item.role,"msg":msg.0,"text":item.text}),
+        }
+    }
+
+    // ---- 4. every reference taken at fold time must still validate ------
+
+    fn validate_refs(&self) -> Result<usize, Value> {
         let mut ok = 0usize;
         let mut failed: Vec<String> = Vec::new();
         for r in &self.refs {
@@ -268,70 +345,112 @@ impl Svc {
             }
         }
         if !failed.is_empty() {
-            return self.error("ref_invalid", failed.join("; "));
+            return Err(self.error("ref_invalid", failed.join("; ")));
         }
+        Ok(ok)
+    }
 
+    // ---- 5. report ------------------------------------------------------
+
+    fn stats_json(&self, view: &TurnView) -> Value {
         let history_chars: usize = self.host.history.items().iter().map(|m| m.content.chars().count()).sum();
-        let projection_chars: usize = out.iter().filter_map(|v| v.get("text")).filter_map(Value::as_str).map(|s| s.chars().count()).sum();
+        let projection_chars: usize = view.out.iter().filter_map(|v| v.get("text")).filter_map(Value::as_str).map(|s| s.chars().count()).sum();
         let state = self.host.kernel.state();
-        let stats = json!({
-            "turn": t,
-            "input_len": incoming.len(),
-            "input_chars": input_chars,
-            "appended": appended,
+        json!({
+            "turn": view.t,
+            "input_len": view.incoming.len(),
+            "input_chars": view.input_chars,
+            "appended": view.appended,
             "history_len": self.host.history.len(),
             "history_chars": history_chars,
-            "projection_len": out.len(),
+            "projection_len": view.out.len(),
             "projection_chars": projection_chars,
-            "summary_items": summary_items,
+            "summary_items": view.summary_items,
             "blocks": self.blocks.iter().map(|b| b.0).collect::<Vec<u64>>(),
-            "refs_validated": ok,
+            "refs_validated": view.refs_ok,
             "refs_failed": 0,
             "epoch": state.epoch.0,
             "history_rev": state.history_rev.0,
             "kernel_rev": state.kernel_rev.0,
             "commit_rev": state.commit_rev.0,
-        });
+        })
+    }
+
+    fn log_turn(&self, view: &TurnView) {
+        let history_chars: usize = self.host.history.items().iter().map(|m| m.content.chars().count()).sum();
+        let projection_chars: usize = view.out.iter().filter_map(|v| v.get("text")).filter_map(Value::as_str).map(|s| s.chars().count()).sum();
+        let state = self.host.kernel.state();
         eprintln!(
-            "turn {t}: input={} items/{} chars appended={appended} history={} items/{} chars projection={} items/{} chars (summaries={summary_items}) blocks={:?} refs={ok}/{} valid epoch={} hist_rev={} kernel_rev={} commit_rev={}",
-            incoming.len(),
-            input_chars,
+            "turn {}: input={} items/{} chars appended={} history={} items/{} chars projection={} items/{} chars (summaries={}) blocks={:?} refs={}/{} valid epoch={} hist_rev={} kernel_rev={} commit_rev={}",
+            view.t,
+            view.incoming.len(),
+            view.input_chars,
+            view.appended,
             self.host.history.len(),
             history_chars,
-            out.len(),
+            view.out.len(),
             projection_chars,
+            view.summary_items,
             self.blocks.iter().map(|b| b.0).collect::<Vec<u64>>(),
+            view.refs_ok,
             self.refs.len(),
             state.epoch.0,
             state.history_rev.0,
             state.kernel_rev.0,
             state.commit_rev.0,
         );
-        let mut resp = json!({"type":"projection","messages":out,"msg_ids":self.host.history.items().iter().map(|m| m.id.0).collect::<Vec<u64>>(),"stats":stats});
+    }
+
+    fn report(&self, view: TurnView, warning: Option<Value>) -> Value {
+        self.log_turn(&view);
+        let stats = self.stats_json(&view);
+        let mut resp = json!({
+            "type": "projection",
+            "messages": view.out,
+            "msg_ids": self.host.history.items().iter().map(|m| m.id.0).collect::<Vec<u64>>(),
+            "stats": stats,
+        });
         if let Some(w) = warning {
             resp["warning"] = w;
         }
         resp
     }
 
+    // ---- fold planning and commit ---------------------------------------
+
     /// Plan, prepare and accept one explicit range fold. Nothing is committed
     /// unless the kernel accepts; a rejection is returned verbatim to the caller.
     fn apply_fold(&mut self, spec: &Value) -> Result<(), String> {
-        let first_n = spec.get("first_n").and_then(Value::as_u64).ok_or("fold.first_n missing")? as usize;
-        let summary = spec.get("summary").and_then(Value::as_str).ok_or("fold.summary missing")?.to_string();
+        let (first_n, summary) = fold_request(spec, self.host.history.len())?;
+        let (view_id, refs) = self.snapshot_view()?;
+        let def = self.proposal_for(view_id, &refs, first_n, &summary);
+        let prepared = self.host.kernel.prepare(&self.host.history, def).map_err(|f| format!("prepare refused: {f:?}"))?;
+        let (outcome, commit_rev) = self.host.accept(&prepared).map_err(|e| format!("accept refused: {e:?}"))?;
+        let blocks = committed_blocks(outcome)?;
+        self.record_fold(&blocks, first_n, &summary, commit_rev);
+        self.refs = refs;
+        Ok(())
+    }
+
+    /// Take one view of the whole history and a reference for every position in
+    /// it. These are the references a later turn must still be able to validate.
+    fn snapshot_view(&mut self) -> Result<(ViewId, Vec<MsgRef>), String> {
         let len = self.host.history.len();
-        if first_n == 0 || first_n > len {
-            return Err(format!("fold.first_n {first_n} outside 1..={len}"));
-        }
         let view_id = self.host.kernel.issue_view(&self.host.history).map_err(|e| format!("issue_view: {e:?}"))?;
         let refs: Vec<MsgRef> = (0..len)
             .map(|i| self.host.kernel.view(view_id).and_then(|v| v.msg_ref_at(i)))
             .collect::<Option<Vec<MsgRef>>>()
             .ok_or("issued view returned fewer refs than history items")?;
+        Ok((view_id, refs))
+    }
+
+    /// The split itself: one range fold over the first `first_n` items, with the
+    /// covered messages marked `cover` and everything else `retain`.
+    fn proposal_for(&self, view_id: ViewId, refs: &[MsgRef], first_n: usize, summary: &str) -> ProposalDef {
         let op = Op::FoldRange {
             range: FoldRange { start: refs[0].clone(), end: refs[first_n - 1].clone() },
             children: vec![],
-            summary: summary.clone(),
+            summary: summary.to_string(),
             tier: 1,
         };
         let covered: BTreeSet<MsgId> = self.host.history.items()[..first_n].iter().map(|m| m.id).collect();
@@ -342,13 +461,11 @@ impl Svc {
             .iter()
             .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
             .collect();
-        let def = ProposalDef { id: ProposalId(self.proposal), base_view: view_id, ops: vec![op], dispositions };
-        let prepared = self.host.kernel.prepare(&self.host.history, def).map_err(|f| format!("prepare refused: {f:?}"))?;
-        let (outcome, commit_rev) = self.host.accept(&prepared).map_err(|e| format!("accept refused: {e:?}"))?;
-        let blocks = match outcome {
-            AcceptOutcome::Committed { blocks, .. } => blocks,
-            other => return Err(format!("unexpected accept outcome: {other:?}")),
-        };
+        ProposalDef { id: ProposalId(self.proposal), base_view: view_id, ops: vec![op], dispositions }
+    }
+
+    /// Book-keeping and the audit line for an accepted fold.
+    fn record_fold(&mut self, blocks: &[BlockId], first_n: usize, summary: &str, commit_rev: Option<CommitRev>) {
         self.blocks.extend(blocks.iter().copied());
         self.proposal += 1;
         eprintln!(
@@ -361,8 +478,58 @@ impl Svc {
             commit_rev.map(|c| c.0),
             summary
         );
-        self.refs = refs;
-        Ok(())
+    }
+}
+
+/// A projected block is what the caller will see in place of the folded span;
+/// the summary carries its block id and the messages it covers.
+fn render_summary(block: BlockId, summary: &str, covers: &[MsgId], first_seq: acp_txn::Seq) -> Value {
+    json!({
+        "role": "user",
+        "text": format!("[acp projected summary block {}] {}", block.0, summary),
+        "summary": true,
+        "block": block.0,
+        "first_seq": first_seq.0,
+        "covers": covers.iter().map(|m| m.0).collect::<Vec<u64>>(),
+    })
+}
+
+/// Write one response line and flush, so a caller blocked on stdout sees it.
+fn write_response(resp: &Value) {
+    println!("{}", serde_json::to_string(resp).unwrap());
+    io::stdout().flush().ok();
+}
+
+impl Svc {
+    /// Handle one NDJSON line. `true` means the caller asked for shutdown.
+    fn handle_line(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        if line.is_empty() {
+            return false;
+        }
+        if line == "{\"type\":\"shutdown\"}" {
+            return true;
+        }
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = self.error("bad_json", format!("{e}"));
+                write_response(&resp);
+                return false;
+            }
+        };
+        let resp = self.dispatch(&req);
+        write_response(&resp);
+        false
+    }
+
+    fn dispatch(&mut self, req: &Value) -> Value {
+        match req.get("type").and_then(Value::as_str) {
+            Some("turn") => self.turn(req),
+            Some("ping") => json!({"type":"pong"}),
+            Some(other) => self.error("unknown_request", format!("type {other:?}")),
+            None => self.error("unknown_request", "request has no type".to_string()),
+        }
     }
 }
 
@@ -370,34 +537,12 @@ fn main() {
     let stdin = io::stdin();
     let mut svc = Svc::new();
     for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
+        let done = match line {
+            Ok(l) => svc.handle_line(&l),
+            Err(_) => true,
         };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "{\"type\":\"shutdown\"}" {
+        if done {
             break;
         }
-        let req: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                svc.turn = svc.turn.wrapping_add(0);
-                let resp = svc.error("bad_json", format!("{e}"));
-                println!("{}", serde_json::to_string(&resp).unwrap());
-                io::stdout().flush().ok();
-                continue;
-            }
-        };
-        let resp = match req.get("type").and_then(Value::as_str) {
-            Some("turn") => svc.turn(&req),
-            Some("ping") => json!({"type":"pong"}),
-            Some(other) => svc.error("unknown_request", format!("type {other:?}")),
-            None => svc.error("unknown_request", "request has no type".to_string()),
-        };
-        println!("{}", serde_json::to_string(&resp).unwrap());
-        io::stdout().flush().ok();
     }
 }
