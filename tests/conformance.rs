@@ -800,7 +800,14 @@ fn committed_host(commits: usize) -> Host {
         let v = host.kernel.issue_view(&h).unwrap();
         let ids = vec![MsgId(5 - i as u64)];
         let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "s")];
-        let p = host.kernel.prepare(&h, def(i as u64 + 1, v, ops, retain_all(&h))).unwrap();
+        // A fold the host does not attribute carries nothing: cover the folded
+        // message so the block stands for material, and retain the rest.
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .map(|m| if ids.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+            .collect();
+        let p = host.kernel.prepare(&h, def(i as u64 + 1, v, ops, dispositions)).unwrap();
         host.accept(&p).unwrap();
     }
     host
@@ -1016,7 +1023,7 @@ fn recovery_lifts_allocation_counters_above_the_recovered_state() {
     assert!(v.0 >= max_view, "recovered view allocation must not reuse a live id");
 
     let ids = vec![MsgId(1)];
-    let p = kernel.prepare(&host.history, def(9, v, vec![fold(kernel.view(v).unwrap(), &ids, vec![], "s")], retain_all(&host.history))).unwrap();
+    let p = kernel.prepare(&host.history, def(9, v, vec![fold(kernel.view(v).unwrap(), &ids, vec![], "s")], cover_with(&host.history, &ids))).unwrap();
     let AcceptOutcome::Committed { blocks, .. } = kernel.accept(&host.history, &p).unwrap() else { panic!() };
     assert!(blocks[0].0 > max_block, "recovered block allocation must not reuse a live id");
 }
@@ -1248,7 +1255,7 @@ fn a_retained_message_cannot_also_be_omitted() {
     let v = k.issue_view(&h).unwrap();
     let before = snapshot(&k);
     let dispositions = vec![
-        Disposition { msg: MsgId(1), retain: true, cover: None, omit: Some(OmitReason::PolicyBudget) },
+        Disposition { msg: MsgId(1), retain: true, cover: None, omit: Some(OmitReason::PolicyBudget), carry: false },
         Disposition::retain(MsgId(2)),
     ];
     assert_eq!(

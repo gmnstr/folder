@@ -1,0 +1,179 @@
+//! Retrieval: read back what a summary stands for, without changing what was
+//! accepted.
+//!
+//! Restoration in the kernel is an eligibility flag, not a rendering change: a
+//! restored block is still summarised in the projection, it may simply be refolded.
+//! Showing the material again is a *read*, and reads do not belong in the
+//! authoritative state — if they did, "what the model saw" would depend on how many
+//! times a host asked, and two hosts that asked differently would disagree about
+//! accepted history.
+//!
+//! So this module is a pure function of accepted state plus the caller's choice of
+//! depth. It never mutates, never issues capabilities, and never writes a commit.
+//!
+//! One tier up is the useful default: the material the summary replaced, with any
+//! nested summaries left folded.
+
+use crate::history::History;
+use crate::kernel::{Kernel, RenderView};
+use crate::kernel::Block;
+use crate::{BlockId, MsgId, Seq};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Depth {
+    /// The block's own material: direct messages verbatim, nested active blocks as
+    /// one summary line each.
+    OneTierUp,
+    /// Every message the block stands for, recursively.
+    Full,
+}
+
+/// What a block stands for, rendered read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retrieved {
+    pub block: BlockId,
+    pub tier: u8,
+    /// One line per element, in projection order.
+    pub lines: Vec<String>,
+    /// Every message the block transitively covers, in sequence order.
+    pub covers: Vec<MsgId>,
+}
+
+impl Retrieved {
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+}
+
+/// Read the content of `block` without touching accepted state.
+///
+/// `None` when the block does not exist or is retired: a retired block is provenance,
+/// not projection, and re-reading it would hand the caller material no longer
+/// accounted for in the current epoch.
+pub fn block(kernel: &Kernel, history: &History, block: BlockId, depth: Depth) -> Option<Retrieved> {
+    let state = kernel.state();
+    let b = state.blocks.get(&block)?;
+    if !b.is_active() {
+        return None;
+    }
+    let mut lines: Vec<(Seq, String)> = Vec::new();
+    let mut covers: Vec<MsgId> = Vec::new();
+    collect(kernel, b, depth, &mut lines, &mut covers)?;
+    lines.sort_by_key(|(seq, _)| *seq);
+    covers.sort_by_key(|id| history.get(*id).map(|m| m.seq.0).unwrap_or(u64::MAX));
+    Some(Retrieved { block, tier: b.tier, lines: lines.into_iter().map(|(_, l)| l).collect(), covers })
+}
+
+/// The block a projection shows at `index`, and its material.
+pub fn at_slot(kernel: &Kernel, history: &History, view: &RenderView, index: usize, depth: Depth) -> Option<Retrieved> {
+    let block = view.slot_block(index)?;
+    self::block(kernel, history, block.block, depth)
+}
+
+fn collect(
+    kernel: &Kernel,
+    b: &Block,
+    depth: Depth,
+    lines: &mut Vec<(Seq, String)>,
+    covers: &mut Vec<MsgId>,
+) -> Option<()> {
+    for source in &b.sources {
+        lines.push((source.seq, source.content.clone()));
+        covers.push(source.id);
+    }
+    for child in &b.children {
+        let Some(child_block) = kernel.state().blocks.get(child) else { continue };
+        if !child_block.is_active() {
+            continue;
+        }
+        match depth {
+            Depth::OneTierUp => {
+                let anchor = kernel.block_anchor(*child)?;
+                let line = format!("{}: {}", child_block.id.0, child_block.summary);
+                lines.push((anchor, line));
+                for msg in kernel.transitive_sources(*child) {
+                    covers.push(msg);
+                }
+            }
+            Depth::Full => {
+                collect(kernel, child_block, depth, lines, covers)?;
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::History;
+    use crate::kernel::{AcceptOutcome, Disposition, FoldRange, Kernel, Op, ProposalDef};
+    use crate::ProposalId;
+
+    fn folded() -> (History, Kernel, BlockId) {
+        let mut h = History::new();
+        for t in ["first", "second", "third", "fourth"] {
+            h.append(t);
+        }
+        let mut k = Kernel::new(&h);
+        let view = k.issue_view(&h).unwrap();
+        let v = k.view(view).unwrap();
+        let op = Op::FoldRange {
+            range: FoldRange { start: v.msg_ref_at(0).unwrap().into(), end: v.msg_ref_at(1).unwrap().into() },
+            children: vec![],
+            summary: "the opening pair".to_string(),
+            tier: 1,
+        };
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| if i < 2 { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+            .collect();
+        let p = k.prepare(&h, ProposalDef { id: ProposalId(1), base_view: view, ops: vec![op], dispositions }).unwrap();
+        let id = match k.accept(&h, &p).unwrap() {
+            AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("expected a commit, got {other:?}"),
+        };
+        (h, k, id)
+    }
+
+    #[test]
+    fn one_tier_up_returns_the_material_behind_the_summary() {
+        let (h, k, id) = folded();
+        let got = block(&k, &h, id, Depth::OneTierUp).expect("retrievable");
+        assert_eq!(got.text(), "first\nsecond");
+        assert_eq!(got.covers, vec![MsgId(1), MsgId(2)]);
+        assert_eq!(got.tier, 1);
+    }
+
+    #[test]
+    fn retrieval_is_a_read() {
+        let (h, k, id) = folded();
+        let before = k.state().clone();
+        let _ = block(&k, &h, id, Depth::Full);
+        let _ = block(&k, &h, id, Depth::OneTierUp);
+        assert_eq!(k.state(), &before, "reading changes nothing");
+    }
+
+    #[test]
+    fn a_retired_block_is_not_retrievable() {
+        let (h, mut k, id) = folded();
+        let view = k.issue_view(&h).unwrap();
+        let op = Op::Unfold { block: k.block_ref(id).unwrap() };
+        let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+        let p = k.prepare(&h, ProposalDef { id: ProposalId(2), base_view: view, ops: vec![op], dispositions }).unwrap();
+        k.accept(&h, &p).unwrap();
+        assert_eq!(block(&k, &h, id, Depth::OneTierUp), None, "provenance is not projection");
+    }
+
+    #[test]
+    fn a_projection_slot_resolves_to_its_block() {
+        let (h, mut k, id) = folded();
+        let view = k.issue_render_view(&h).unwrap();
+        let rendered = view;
+        let got = at_slot(&k, &h, &rendered, 0, Depth::OneTierUp).expect("slot 0 is the summary");
+        assert_eq!(got.block, id);
+        assert_eq!(at_slot(&k, &h, &rendered, 1, Depth::OneTierUp), None, "slot 1 is a message");
+    }
+}

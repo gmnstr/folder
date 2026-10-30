@@ -139,7 +139,7 @@ fn run_fold(
     let def = ProposalDef {
         id: ProposalId(1),
         base_view: view,
-        ops: vec![Op::FoldRange { range: FoldRange { start, end }, children: Vec::new(), summary: summary.to_string(), tier: 0 }],
+        ops: vec![Op::FoldRange { range: FoldRange { start: start.into(), end: end.into() }, children: Vec::new(), summary: summary.to_string(), tier: 0 }],
         dispositions,
     };
     let prepared = kernel.prepare(&history, def).map_err(|e| format!("prepare: {e:?}"))?;

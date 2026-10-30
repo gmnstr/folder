@@ -38,6 +38,15 @@ pub enum RecoverError {
     PayloadMismatch { at: usize, expected: CommitRev, found: CommitRev },
     /// Recovered state, or the candidate it was built from, is not self-consistent.
     InvalidState(Fault),
+    /// The durable record belongs to a different host namespace.
+    ForeignStore { expected: crate::StoreId, found: crate::StoreId },
+    /// The recovered durable position is behind a floor the host already observed,
+    /// so some later commit is missing: the state is a stale restore, not a
+    /// current one.
+    RollbackDetected { durable: crate::RollbackSeq, floor: crate::RollbackSeq },
+    /// The caller offered the lifetime that issued the recovered capabilities.
+    /// Reusing it would make dead instructions live again.
+    IdentityReuse { incarnation: crate::Incarnation },
     /// Nothing at all survived.
     Empty,
 }
@@ -251,12 +260,55 @@ pub struct Host {
 }
 
 impl Host {
+    /// Bootstrap in the default namespace and lifetime (`StoreId(0)`,
+    /// `Incarnation(0)`). Deterministic, so tests and demos can compare states;
+    /// a host that needs real fencing uses [`Host::bootstrap_with`].
     pub fn bootstrap(history: History) -> Result<Host, RecoverError> {
-        let kernel = Kernel::new(&history);
+        Self::bootstrap_with(crate::StoreId(0), history, crate::Incarnation(0))
+    }
+
+    /// Bootstrap a host that declares its namespace and lifetime.
+    pub fn bootstrap_with(
+        store: crate::StoreId,
+        history: History,
+        incarnation: crate::Incarnation,
+    ) -> Result<Host, RecoverError> {
+        let kernel = Kernel::with_identity(store, incarnation, &history);
         let mut log = Log::new();
         log.push(Kind::Payload { state: kernel.state().clone() });
         log.push(Kind::Commit { commit_rev: kernel.state().commit_rev });
         Ok(Host { kernel, history, log })
+    }
+
+    /// Restart in the default namespace, keeping the recovered lifetime.
+    pub fn recover(history: History, log: Log) -> Result<Host, RecoverError> {
+        let kernel = Log::recovered_kernel(&log)?;
+        kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
+        Ok(Host { kernel, history, log })
+    }
+
+    /// Restart under an explicit identity contract: the record must belong to
+    /// `point.store`, the offered lifetime must be fresh, and the durable position
+    /// must not be behind `point.rollback_floor`. Capabilities issued by the dead
+    /// lifetime are dropped, never reissued.
+    pub fn recover_with(
+        point: crate::identity::RecoveryPoint,
+        history: History,
+        log: Log,
+        incarnation: crate::Incarnation,
+    ) -> Result<Host, RecoverError> {
+        crate::identity::recover(point, history, log, incarnation)
+    }
+
+    /// The point a host should persist outside the journal after this state is
+    /// durable. It names the namespace and the position, never the lifetime: a
+    /// persisted incarnation is exactly the value that must not be reused.
+    pub fn recovery_point(&self) -> crate::identity::RecoveryPoint {
+        let (store, _) = self.kernel.identity();
+        crate::identity::RecoveryPoint {
+            store,
+            rollback_floor: Some(crate::RollbackSeq(self.kernel.state().commit_rev.0)),
+        }
     }
 
     /// Restart: the kernel is a function of recovered durable records only. The
@@ -267,11 +319,7 @@ impl Host {
     /// one the last commit was bound to would otherwise hold two disagreeing
     /// authorities until its first mutation failed. Recovery reports that as an
     /// invalid state instead.
-    pub fn recover(history: History, log: Log) -> Result<Host, RecoverError> {
-        let kernel = Log::recovered_kernel(&log)?;
-        kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
-        Ok(Host { kernel, history, log })
-    }
+    /// (Identity contract: see [`Host::recover_with`].)
 
     /// The durability gate. The caller mutates a staged kernel copy and publishes
     /// it only after this returns `Ok`, so only after both records are appended

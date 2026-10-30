@@ -1,0 +1,735 @@
+//! Reversible lifecycle: restore, refold, unfold, nested consumption, coverage
+//! carry-over, and the identity contract a restart must satisfy.
+//!
+//! These tests are the ones that decide whether the kernel is *reversible*: they
+//! pin that a fold can be undone and redone without moving identity, that a block
+//! which has been replaced by a better summary still answers the same reference,
+//! that sequential independent folds keep earlier coverage, and that a recovered
+//! host cannot hand a dead instruction back to a live model.
+
+use acp_txn::history::History;
+use acp_txn::identity::{recover, RecoveryPoint};
+use acp_txn::journal::{Host, RecoverError};
+use acp_txn::kernel::{
+    AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RangeError,
+    RefError, Rendered, Retirement, View,
+};
+use acp_txn::{BlockId, Incarnation, MsgId, ProposalId, RollbackSeq, Seq, StoreId, ViewId};
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn hist(n: usize) -> History {
+    let mut h = History::new();
+    for i in 0..n {
+        h.append(format!("message {}", i + 1));
+    }
+    h
+}
+
+fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
+    ProposalDef { id: ProposalId(id), base_view: base, ops, dispositions }
+}
+
+fn carry_all(h: &History) -> Vec<Disposition> {
+    h.items().iter().map(|m| Disposition::carry(m.id)).collect()
+}
+
+fn retain_all(h: &History) -> Vec<Disposition> {
+    h.items().iter().map(|m| Disposition::retain(m.id)).collect()
+}
+
+fn cover_with(h: &History, covered: &[MsgId]) -> Vec<Disposition> {
+    h.items()
+        .iter()
+        .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+        .collect()
+}
+
+fn range_op(view: &View, start: usize, end: usize, summary: &str, tier: u8) -> Op {
+    Op::FoldRange {
+        range: FoldRange {
+            start: view.msg_ref_at(start).expect("start ref").into(),
+            end: view.msg_ref_at(end).expect("end ref").into(),
+        },
+        children: vec![],
+        summary: summary.to_string(),
+        tier,
+    }
+}
+
+/// Fold one view span, covering exactly the messages it names.
+fn commit_range(host: &mut Host, h: &History, proposal: u64, start: usize, end: usize, summary: &str) -> BlockId {
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let view = host.kernel.issue_view(h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), start, end, summary, 1);
+    let p = host.kernel.prepare(h, def(proposal, view, vec![op], cover_with(h, &covered))).expect("prepared");
+    match host.kernel.accept(h, &p).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+/// Commit a block-action proposal that keeps every current disposition.
+fn commit_action(host: &mut Host, h: &History, proposal: u64, op: Op) -> Result<AcceptOutcome, Fault> {
+    let view = host.kernel.issue_view(h).expect("view");
+    let p = host.kernel.prepare(h, def(proposal, view, vec![op], carry_all(h)))?;
+    host.kernel.accept(h, &p)
+}
+
+fn restore_op(host: &Host, block: BlockId) -> Op {
+    Op::Restore { block: host.kernel.block_ref(block).expect("live block") }
+}
+
+fn unfold_op(host: &Host, block: BlockId) -> Op {
+    Op::Unfold { block: host.kernel.block_ref(block).expect("live block") }
+}
+
+fn refold_op(host: &Host, block: BlockId, summary: &str, tier: Option<u8>) -> Op {
+    Op::Refold { block: host.kernel.block_ref(block).expect("live block"), summary: summary.to_string(), tier }
+}
+
+fn restore(host: &mut Host, h: &History, proposal: u64, block: BlockId) -> Result<AcceptOutcome, Fault> {
+    let r = host.kernel.block_ref(block).expect("live block");
+    commit_action(host, h, proposal, Op::Restore { block: r })
+}
+
+fn unfold(host: &mut Host, h: &History, proposal: u64, block: BlockId) -> Result<AcceptOutcome, Fault> {
+    let r = host.kernel.block_ref(block).expect("live block");
+    commit_action(host, h, proposal, Op::Unfold { block: r })
+}
+
+fn refold(host: &mut Host, h: &History, proposal: u64, block: BlockId, summary: &str, tier: Option<u8>) -> Result<AcceptOutcome, Fault> {
+    let r = host.kernel.block_ref(block).expect("live block");
+    commit_action(host, h, proposal, Op::Refold { block: r, summary: summary.to_string(), tier })
+}
+
+fn block_of(host: &Host, id: BlockId) -> Block {
+    host.kernel.state().blocks.get(&id).expect("block").clone()
+}
+
+fn covers_of(host: &Host, block: BlockId) -> Vec<MsgId> {
+    let mut out: Vec<MsgId> =
+        host.kernel.state().accounting.iter().filter(|(_, a)| a.cover == Some(block)).map(|(m, _)| *m).collect();
+    out.sort();
+    out
+}
+
+fn text(host: &Host, h: &History) -> String {
+    host.kernel
+        .render(h)
+        .expect("legal projection")
+        .iter()
+        .map(|r| match r {
+            Rendered::Message { content, .. } => content.clone(),
+            Rendered::Summary { summary, .. } => summary.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn summaries(host: &Host, h: &History) -> Vec<BlockId> {
+    host.kernel
+        .render(h)
+        .expect("legal projection")
+        .iter()
+        .filter_map(|r| match r {
+            Rendered::Summary { block, .. } => Some(*block),
+            Rendered::Message { .. } => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// restore and refold
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_marks_a_block_without_moving_identity_covers_or_text() {
+    // Discriminates: restoration is a *transition*, not a re-projection. The block
+    // keeps its id, its anchor and every cover, and the model still sees the
+    // summary — only the eligibility flag changes.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let before_ref = host.kernel.block_ref(block).expect("ref");
+    let before_text = text(&host, &h);
+    let before_covers = covers_of(&host, block);
+
+    let frozen = host.kernel.issue_render_view(&h).expect("render view");
+    assert_eq!(frozen.slots.len(), 4, "five messages, one pair folded");
+
+    restore(&mut host, &h, 2, block).expect("restored");
+    let after = block_of(&host, block);
+    assert!(after.restored, "the block is now eligible for refolding");
+    assert_eq!(host.kernel.block_ref(block), Some(before_ref), "identity and anchor survive restoration");
+    assert_eq!(text(&host, &h), before_text, "restoration does not change what the model sees");
+    assert_eq!(covers_of(&host, block), before_covers, "carry keeps every cover in place");
+    assert_eq!(host.kernel.validate_block_ref(&before_ref), Ok(block), "the capability still resolves");
+}
+
+#[test]
+fn refold_requires_the_block_to_be_restored_first() {
+    // Discriminates: a better summary cannot be written for material the host has
+    // not shown inline. Refolding what was never restored would silently rewrite a
+    // summary the model never re-read.
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let err = refold(&mut host, &h, 2, block, "tighter", None).expect_err("refold without restore");
+    assert!(matches!(err, Fault::Ref { err: RefError::NotRestored(b), .. } if b == block), "got {err:?}");
+}
+
+#[test]
+fn refold_replaces_the_summary_in_place_and_keeps_the_identity() {
+    // Discriminates: the reversible path keeps one identity across
+    // fold -> restored -> refold. A reference taken before the refold still names
+    // the same block afterwards, so a host may hold it across the transition.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let ref_before = host.kernel.block_ref(block).expect("ref");
+    restore(&mut host, &h, 2, block).expect("restored");
+    refold(&mut host, &h, 3, block, "the opening exchange, tightened", None).expect("refolded");
+
+    let after = block_of(&host, block);
+    assert_eq!(after.refolds, 1, "the refold is counted");
+    assert!(!after.restored, "a fresh summary has not been shown inline");
+    assert_eq!(host.kernel.block_ref(block), Some(ref_before), "identity survives the refold");
+    assert_eq!(host.kernel.validate_block_ref(&ref_before), Ok(block), "the pre-refold capability is still live");
+    let out = text(&host, &h);
+    assert!(out.contains("tightened"), "the model sees the new summary");
+    assert!(!out.contains("the opening pair"), "the old summary is gone");
+    assert_eq!(covers_of(&host, block), vec![h.items()[0].id, h.items()[1].id], "coverage is untouched");
+}
+
+#[test]
+fn refold_cannot_regress_the_tier() {
+    // Discriminates: a refold may abstract further but may not claim to restore
+    // detail that was already dropped — tier is a promise about the summary's
+    // granularity, so lowering it would be a silent content upgrade.
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let op = range_op(host.kernel.view(view).unwrap(), 0, 1, "pair", 2);
+    let covered: Vec<MsgId> = h.items()[..2].iter().map(|m| m.id).collect();
+    let p = host.kernel.prepare(&h, def(1, view, vec![op], cover_with(&h, &covered))).unwrap();
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).unwrap() else { panic!("commit") };
+    let block = blocks[0];
+    restore(&mut host, &h, 2, block).expect("restored");
+    let err = refold(&mut host, &h, 3, block, "more detail", Some(1)).expect_err("tier regression");
+    assert_eq!(err, Fault::Defect(Defect::TierRegression { block, from: 2, to: 1 }));
+}
+
+#[test]
+fn refold_rejects_a_summary_that_is_the_source_text() {
+    // Discriminates: refolding is not an escape hatch around the rule that a
+    // summary must actually summarise.
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "pair");
+    restore(&mut host, &h, 2, block).expect("restored");
+    let joined = format!("{}\n{}", h.items()[0].content, h.items()[1].content);
+    let err = refold(&mut host, &h, 3, block, &joined, None).expect_err("summary is the source");
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::SummaryIsSourceText });
+}
+
+// ---------------------------------------------------------------------------
+// unfold
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unfold_retires_the_block_and_stands_its_messages_again() {
+    // Discriminates: unfolding is the irreversible direction, and it must still be
+    // lossless. The block identity is retired — never recycled — and every message
+    // it covered is standing verbatim again.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let stale = host.kernel.block_ref(block).expect("ref");
+    unfold(&mut host, &h, 2, block).expect("unfolded");
+
+    assert_eq!(host.kernel.block_ref(block), None, "a retired block issues no capability");
+    assert_eq!(host.kernel.validate_block_ref(&stale), Err(RefError::RetiredBlock(block)));
+    let out = text(&host, &h);
+    assert!(out.contains("message 1") && out.contains("message 2"), "the sources stand again");
+    assert!(!out.contains("the opening pair"), "the summary is withdrawn");
+    assert!(matches!(block_of(&host, block).status, BlockStatus::Retired(Retirement::Unfolded)));
+    assert_eq!(covers_of(&host, block), Vec::<MsgId>::new(), "an unfolded block owns nothing");
+}
+
+#[test]
+fn a_fold_cannot_reuse_a_retired_block_id() {
+    // Discriminates: identity is allocated once. Unfolding frees the *coverage*, not
+    // the id, so the next fold allocates a fresh block instead of resurrecting an id
+    // a host may still be holding.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    unfold(&mut host, &h, 2, block).expect("unfolded");
+    let again = commit_range(&mut host, &h, 3, 0, 1, "the opening pair, folded again");
+    assert_ne!(again, block);
+    assert!(again.0 > block.0, "the allocator never walks backwards");
+}
+
+// ---------------------------------------------------------------------------
+// nested lifecycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_nested_fold_retires_the_child_and_redirects_its_covers() {
+    // Discriminates: nesting is declared, not inferred. The parent names the child,
+    // the child stops being a projection unit, and every message the child covered
+    // is now accounted for by the parent — one position, one summary.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let refs: Vec<_> = [0usize, 3, 4].iter().map(|&i| host.kernel.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| if (1..=2).contains(&i) { Disposition::carry(m.id) } else { Disposition::cover(m.id, 0) })
+        .collect();
+    let op = Op::Fold { sources: refs, children: vec![inner], summary: "the whole conversation".to_string(), tier: 1 };
+    let p = host.kernel.prepare(&h, def(2, view, vec![op], dispositions)).expect("prepared");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else { panic!("commit") };
+    let parent = blocks[0];
+
+    assert!(matches!(block_of(&host, inner).status, BlockStatus::Retired(Retirement::Consumed(b)) if b == parent));
+    for m in &h.items()[1..=2] {
+        assert_eq!(host.kernel.state().accounting[&m.id].cover, Some(parent), "the child's covers moved to the parent");
+    }
+    let expected: std::collections::BTreeSet<MsgId> = h.items().iter().map(|m| m.id).collect();
+    assert_eq!(host.kernel.transitive_sources(parent), expected);
+
+    let out = host.kernel.render(&h).expect("legal");
+    assert_eq!(out.len(), 1, "the whole history is one position now");
+    assert!(!out.iter().any(|r| matches!(r, Rendered::Summary { block, .. } if *block == inner)));
+}
+
+#[test]
+fn a_range_that_spans_a_block_must_declare_it() {
+    // Discriminates: silent nesting. Folding across a block without naming it would
+    // produce a summary that duplicates covering already in force, so the range is
+    // rejected by name instead of being widened or narrowed automatically.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
+    let view = host.kernel.issue_view(&h).unwrap();
+    let op = range_op(host.kernel.view(view).unwrap(), 0, 4, "everything", 1);
+    let covered: Vec<MsgId> = h.items().iter().map(|m| m.id).collect();
+    let err = host.kernel.prepare(&h, def(2, view, vec![op], cover_with(&h, &covered))).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::UnnamedBlockInSpan { block: inner } });
+}
+
+#[test]
+fn a_declared_child_must_lie_inside_the_range() {
+    // Discriminates: a child declared outside the span is not a nesting, it is a
+    // claim that the range covers material it does not name.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let view = host.kernel.issue_view(&h).unwrap();
+    let v = host.kernel.view(view).unwrap();
+    let op = Op::FoldRange {
+        range: FoldRange { start: v.msg_ref_at(3).unwrap().into(), end: v.msg_ref_at(4).unwrap().into() },
+        children: vec![inner],
+        summary: "the tail".to_string(),
+        tier: 1,
+    };
+    let covered: Vec<MsgId> = h.items()[3..=4].iter().map(|m| m.id).collect();
+    let err = host.kernel.prepare(&h, def(2, view, vec![op], cover_with(&h, &covered))).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::BlockOutsideSpan { block: inner } });
+}
+
+#[test]
+fn consuming_one_block_twice_is_rejected() {
+    // Discriminates: a block is consumed at most once. Two ops naming the same child
+    // would give it two parents and make provenance undecidable.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
+    let view = host.kernel.issue_view(&h).unwrap();
+    let v = host.kernel.view(view).unwrap();
+    let fold = |sources: &[usize], summary: &str| Op::Fold {
+        sources: sources.iter().map(|&i| v.msg_ref_at(i).unwrap()).collect(),
+        children: vec![inner],
+        summary: summary.to_string(),
+        tier: 1,
+    };
+    let ops = vec![fold(&[0, 3], "first"), fold(&[4, 5], "second")];
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| match i {
+            1 | 2 => Disposition::carry(m.id),
+            0 | 3 => Disposition::cover(m.id, 0),
+            _ => Disposition::cover(m.id, 1),
+        })
+        .collect();
+    let err = host.kernel.prepare(&h, def(2, view, ops, dispositions)).unwrap_err();
+    assert_eq!(err, Fault::Defect(Defect::DuplicateChild { op: 1, block: inner }));
+}
+
+#[test]
+fn restoring_and_unfolding_one_block_in_one_proposal_is_rejected() {
+    // Discriminates: contradictory block actions in a single plan. Acceptance is
+    // all-or-nothing, so the two must not be silently ordered by op index.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let r = host.kernel.block_ref(block).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let err = host.kernel.prepare(&h, def(2, view, vec![Op::Restore { block: r }, Op::Unfold { block: r }], carry_all(&h))).unwrap_err();
+    assert_eq!(err, Fault::Defect(Defect::ConflictingBlockOps(block)));
+}
+
+// ---------------------------------------------------------------------------
+// coverage across sequential commits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn carry_preserves_earlier_coverage_across_independent_folds() {
+    // Discriminates: the property this phase exists for. Two independent folds over
+    // disjoint spans, committed one after the other; the first summary survives the
+    // second commit because the host carried the dispositions it did not restate.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let first = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let covered: Vec<MsgId> = h.items()[4..=5].iter().map(|m| m.id).collect();
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::carry(m.id) })
+        .collect();
+    let op = range_op(host.kernel.view(view).unwrap(), 4, 5, "the closing pair", 1);
+    let p = host.kernel.prepare(&h, def(2, view, vec![op], dispositions)).expect("prepared");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else { panic!("commit") };
+    let second = blocks[0];
+
+    assert_eq!(summaries(&host, &h), vec![first, second], "both summaries stand, in order");
+    for m in &h.items()[0..2] {
+        assert_eq!(host.kernel.state().accounting[&m.id].cover, Some(first), "earlier coverage was not dropped");
+    }
+    assert_eq!(text(&host, &h).lines().count(), 4, "two summaries and two retained messages");
+}
+
+#[test]
+fn an_explicit_retain_withdraws_coverage_but_never_content() {
+    // Discriminates: the documented meaning of an explicit retain. It is an
+    // authoritative restatement, so the block stops being projected — and the
+    // messages it covered stand verbatim instead. Nothing is lost and nothing is
+    // duplicated.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 1, 2, "the middle pair");
+    let view = host.kernel.issue_view(&h).unwrap();
+    let p = host.kernel.prepare(&h, def(2, view, vec![], retain_all(&h))).unwrap();
+    host.kernel.accept(&h, &p).expect("retain-all is a legal commit");
+
+    let out = text(&host, &h);
+    assert!(!out.contains("the middle pair"), "the summary is withdrawn");
+    assert!(out.contains("message 2") && out.contains("message 3"), "the content stands");
+    assert_eq!(covers_of(&host, block), Vec::<MsgId>::new());
+}
+
+#[test]
+fn carry_without_prior_state_defaults_to_retain() {
+    // Discriminates: carry means "whatever stands now", and at the beginning what
+    // stands is retention — never omission, and never an unaccounted message.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let p = host.kernel.prepare(&h, def(1, view, vec![], carry_all(&h))).unwrap();
+    assert_eq!(host.kernel.accept(&h, &p).unwrap(), AcceptOutcome::NoOp, "nothing changed, so nothing is written");
+    assert!(host.kernel.state().accounting.is_empty(), "a no-op writes no accounting");
+}
+
+#[test]
+fn a_carry_disposition_cannot_also_carry_flags() {
+    // Discriminates: two answers to one question. Either the message keeps the
+    // accepted disposition or it is restated; both at once is ambiguous.
+    let h = hist(2);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let mut d = Disposition::carry(MsgId(1));
+    d.retain = true;
+    let err = host.kernel.prepare(&h, def(1, view, vec![], vec![d, Disposition::retain(MsgId(2))])).unwrap_err();
+    assert_eq!(err, Fault::Defect(Defect::CarryWithDisposition(MsgId(1))));
+}
+
+#[test]
+fn a_fold_nothing_covers_is_rejected_at_plan_time() {
+    // Discriminates: the kernel refuses to create a summary the projection would
+    // never show. (A block orphaned *later* by an explicit retain is legal; a block
+    // born uncovered is not.)
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let v = host.kernel.view(view).unwrap();
+    let op = Op::Fold {
+        sources: vec![v.msg_ref_at(0).unwrap(), v.msg_ref_at(1).unwrap()],
+        children: vec![],
+        summary: "pair".to_string(),
+        tier: 1,
+    };
+    let err = host.kernel.prepare(&h, def(1, view, vec![op], retain_all(&h))).unwrap_err();
+    assert_eq!(err, Fault::Defect(Defect::UncoveredBlock { index: 0 }));
+}
+
+// ---------------------------------------------------------------------------
+// identity and recovery
+// ---------------------------------------------------------------------------
+
+fn host_with_identity() -> (History, Host) {
+    let h = hist(4);
+    let host = Host::bootstrap_with(StoreId::new(7), h.clone(), Incarnation::new(11)).expect("host");
+    (h, host)
+}
+
+/// Fold one view span through the durability gate, so the journal holds it.
+fn commit_durable(host: &mut Host, h: &History, proposal: u64, start: usize, end: usize, summary: &str) -> BlockId {
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let view = host.kernel.issue_view(h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), start, end, summary, 1);
+    let p = host.kernel.prepare(h, def(proposal, view, vec![op], cover_with(h, &covered))).expect("prepared");
+    match host.accept(&p).expect("accepted durably") {
+        (AcceptOutcome::Committed { blocks, .. }, Some(_)) => blocks[0],
+        other => panic!("expected a durable commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn recovery_adopts_the_store_and_a_fresh_incarnation() {
+    // Discriminates: the split between what must be restored and what must not.
+    // Blocks, accounting and the binding survive a restart; every capability the
+    // dead lifetime issued does not, and the view allocator never walks backwards.
+    let (h, mut host) = host_with_identity();
+    let block = commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    let view_before = host.kernel.issue_view(&h).unwrap();
+    let ref_before = host.kernel.view(view_before).unwrap().msg_ref_at(0).unwrap();
+    let point = host.recovery_point();
+    assert_eq!(point.store, StoreId::new(7));
+    assert_eq!(point.rollback_floor, Some(RollbackSeq(host.kernel.state().commit_rev.0)), "the floor is the durable position");
+    let log = host.log.clone();
+
+    let mut recovered = Host::recover_with(point, h.clone(), log, Incarnation::new(12)).expect("recovered");
+    assert_eq!(recovered.kernel.identity(), (StoreId::new(7), Incarnation::new(12)));
+    assert_eq!(recovered.kernel.state().accounting, host.kernel.state().accounting, "accepted accounting survives");
+    assert!(recovered.kernel.state().blocks.contains_key(&block), "accepted blocks survive");
+    let after = recovered.kernel.block_ref(block).expect("block ref");
+    assert_eq!(
+        (after.store, after.epoch, after.block, after.anchor),
+        (StoreId::new(7), ref_before.epoch, block, ref_before.seq),
+        "block identity is restored verbatim"
+    );
+    assert_eq!(after.incarnation, Incarnation::new(12), "but the lifetime tag is the new one");
+    assert!(recovered.kernel.view(view_before).is_none(), "views of the dead lifetime are dropped");
+    assert_eq!(
+        recovered.kernel.validate_ref(&h, &ref_before),
+        Err(RefError::WrongIncarnation { expected: Incarnation::new(12), found: Incarnation::new(11) }),
+        "a capability from the dead lifetime is fenced, not silently honoured"
+    );
+    let fresh = recovered.kernel.issue_view(&h).unwrap();
+    assert!(fresh.0 >= view_before.0, "the recovered cursor is honoured, not reset");
+    assert!(recovered.kernel.view(fresh).is_some(), "and the new view belongs to the new lifetime");
+}
+
+#[test]
+fn recovery_refuses_the_incarnation_that_issued_the_capabilities() {
+    // Discriminates: the exact hole the identity split closes. A host that restores
+    // its old lifetime number would make instructions it already abandoned valid
+    // again, so the reuse is an error rather than a convenience.
+    let (h, mut host) = host_with_identity();
+    commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    let point = host.recovery_point();
+    let log = host.log.clone();
+    let err = recover(point, h, log, Incarnation::new(11)).unwrap_err();
+    assert_eq!(err, RecoverError::IdentityReuse { incarnation: Incarnation::new(11) });
+}
+
+#[test]
+fn recovery_refuses_a_record_from_another_store() {
+    // Discriminates: cross-store aliasing. Message and block numbers mean nothing
+    // outside the namespace that issued them.
+    let (h, mut host) = host_with_identity();
+    commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    let log = host.log.clone();
+    let err = recover(RecoveryPoint::new(StoreId::new(8), None), h, log, Incarnation::new(12)).unwrap_err();
+    assert_eq!(err, RecoverError::ForeignStore { expected: StoreId::new(8), found: StoreId::new(7) });
+}
+
+#[test]
+fn recovery_refuses_a_state_behind_the_floor_it_already_observed() {
+    // Discriminates: monotonicity, which uniqueness cannot provide. A self-consistent
+    // restore of an older generation passes every structural check; only the external
+    // floor says a later commit is missing.
+    let (h, mut host) = host_with_identity();
+    commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    let old_log = host.log.clone();
+    commit_durable(&mut host, &h, 2, 2, 3, "the closing pair");
+    let point = host.recovery_point();
+    assert!(point.rollback_floor.unwrap().0 > old_log.last_commit_rev().unwrap().0);
+
+    let err = recover(point, h, old_log, Incarnation::new(12)).unwrap_err();
+    assert!(matches!(err, RecoverError::RollbackDetected { .. }), "a stale restore is detected: {err:?}");
+}
+
+#[test]
+fn recovery_without_a_floor_fences_identity_only() {
+    // Discriminates: the two guarantees are independent. A host that persists no
+    // position still gets fencing; it simply cannot notice a rollback.
+    let (h, mut host) = host_with_identity();
+    commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    let old_log = host.log.clone();
+    commit_durable(&mut host, &h, 2, 2, 3, "the closing pair");
+    let point = RecoveryPoint::fencing_only(StoreId::new(7));
+    let recovered = recover(point, h.clone(), old_log, Incarnation::new(12)).expect("fencing-only recovery");
+    assert_eq!(recovered.kernel.state().commit_rev, acp_txn::CommitRev(1), "the older accepted state");
+    assert!(!recovered.kernel.state().blocks.is_empty(), "the older accepted state is intact");
+}
+
+// ---------------------------------------------------------------------------
+// model-visible projection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_render_view_freezes_what_the_model_saw_and_stays_citable() {
+    // Discriminates: the rendered view as a first-class binding. A message the model
+    // saw stays citable after a later fold replaced it, because the render view is
+    // the record of that projection — while a label in it is never a reference.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let first = host.kernel.issue_render_view(&h).expect("render view");
+    let cited = first.slot_message(MsgId(2)).expect("message slot");
+    assert_eq!(cited.seq, Seq(2));
+    assert_eq!(first.slots.len(), 5);
+
+    commit_durable(&mut host, &h, 1, 1, 2, "the middle pair");
+    assert_eq!(host.kernel.validate_ref(&h, &cited), Ok(()), "a citation of what the model saw survives the fold");
+    let after = host.kernel.issue_render_view(&h).expect("render view");
+    assert_eq!(after.slots.len(), 4, "five messages became four positions");
+    assert!(after.slot_message(MsgId(2)).is_none(), "the folded message is no longer its own slot");
+    assert_eq!(after.slot_label(0).as_deref(), Some("m00001"), "slot labels are presentation only");
+    assert!(after.slot_message(MsgId(2)).is_none(), "a label never resolves a message");
+}
+
+#[test]
+fn unfolding_stands_every_message_again_in_the_next_render_view() {
+    // Discriminates: the projection follows the accepted state, not the history of
+    // summaries. After an unfold the render view has no summary slot at all.
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    unfold(&mut host, &h, 2, block).expect("unfold");
+    let view = host.kernel.issue_render_view(&h).expect("still legal");
+    assert_eq!(view.slots.len(), 3, "unfolding stands every message again");
+    assert_eq!(view.slots.iter().filter(|s| matches!(s, acp_txn::kernel::RenderSlot::Summary { .. })).count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// durable lifecycle
+// ---------------------------------------------------------------------------
+
+/// Commit one op through the durability gate, returning the outcome.
+fn commit_durable_op(host: &mut Host, h: &History, proposal: u64, op: Op) -> AcceptOutcome {
+    let view = host.kernel.issue_view(h).expect("view");
+    let p = host.kernel.prepare(h, def(proposal, view, vec![op], carry_all(h))).expect("prepared");
+    match host.accept(&p).expect("durable accept") {
+        (outcome, Some(_)) => outcome,
+        (outcome, None) => panic!("expected a durable commit, got {outcome:?}"),
+    }
+}
+
+#[test]
+fn a_durable_lifecycle_survives_a_crash_between_restore_and_refold() {
+    // Discriminates the whole reversal path under durability, in the order a host
+    // would drive it: compress, restore, refold, crash, recover, unfold. Each step
+    // must be durable on its own, and the recovered projection must be the one the
+    // model was reading before the crash — with the refold's summary, not the one it
+    // replaced.
+    let h = hist(6);
+    let mut host = Host::bootstrap_with(StoreId::new(3), h.clone(), Incarnation::new(1)).expect("host");
+    let block = commit_durable(&mut host, &h, 1, 0, 1, "first pair");
+
+    let op = restore_op(&host, block);
+    commit_durable_op(&mut host, &h, 2, op);
+    let op = refold_op(&host, block, "the first pair, rewritten", Some(2));
+    commit_durable_op(&mut host, &h, 3, op);
+
+    let shown = host.kernel.issue_render_view(&h).unwrap();
+    let summary_before = match &shown.slots[0] {
+        acp_txn::kernel::RenderSlot::Summary { summary, .. } => summary.clone(),
+        other => panic!("slot 0 is the summary, got {other:?}"),
+    };
+    let anchor_before = host.kernel.block_ref(block).expect("live ref").anchor;
+    let point = host.recovery_point();
+    let log = host.log.clone();
+
+    let mut recovered = Host::recover_with(point, h.clone(), log, Incarnation::new(2)).expect("recovered");
+    let after = recovered.kernel.issue_render_view(&h).expect("recovered projection");
+    assert_eq!(after.text(), shown.text(), "the model's view is unchanged by the crash");
+    assert_eq!(after.slots.len(), shown.slots.len(), "same slots");
+    assert_eq!(after.slot_label(0), shown.slot_label(0), "same presentation label");
+    let summary_after = match &after.slots[0] {
+        acp_txn::kernel::RenderSlot::Summary { summary, .. } => summary.clone(),
+        other => panic!("slot 0 is still the summary, got {other:?}"),
+    };
+    assert_eq!(summary_after, summary_before, "the refolded summary is what survived");
+    assert_eq!(recovered.kernel.block_ref(block).expect("live ref").anchor, anchor_before, "and so is its anchor");
+    assert!(!recovered.kernel.state().blocks[&block].restored, "the refold cleared restoration");
+
+    let op = unfold_op(&recovered, block);
+    commit_durable_op(&mut recovered, &h, 4, op);
+    let view = recovered.kernel.issue_render_view(&h).unwrap();
+    assert_eq!(view.slots.len(), 6, "every message stands again");
+    assert!(!recovered.kernel.state().blocks[&block].is_active(), "and the block is provenance now");
+}
+
+#[test]
+fn a_second_crash_does_not_revive_a_capability_from_the_first() {
+    // Discriminates: recovery identity is per lifetime, and the second recovery
+    // rejects the capability the first one issued — even though both descend from
+    // the same durable record.
+    let h = hist(3);
+    let mut host = Host::bootstrap_with(StoreId::new(3), h.clone(), Incarnation::new(1)).expect("host");
+    commit_durable(&mut host, &h, 1, 0, 1, "pair");
+    let log = host.log.clone();
+    let point = host.recovery_point();
+    let mut first = Host::recover_with(point, h.clone(), log.clone(), Incarnation::new(2)).expect("first recovery");
+    let issued = first.kernel.issue_view(&h).unwrap();
+    let cited = first.kernel.view(issued).unwrap().msg_ref_at(0).unwrap();
+    let second = Host::recover_with(point, h.clone(), log, Incarnation::new(3)).expect("second recovery");
+    assert_eq!(
+        second.kernel.validate_ref(&h, &cited),
+        Err(RefError::WrongIncarnation { expected: Incarnation::new(3), found: Incarnation::new(2) }),
+        "the intermediate lifetime's capability is dead too"
+    );
+}
+
+#[test]
+fn a_rollup_may_consume_blocks_without_new_material() {
+    // Discriminates: a real hierarchy. Rolling up two summaries adds no message of
+    // its own, so requiring a direct source would make the tree flat by construction.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
+    let view = host.kernel.issue_view(&h).unwrap();
+    let op = Op::Fold { sources: vec![], children: vec![inner], summary: "both opening turns".to_string(), tier: 2 };
+    let p = host.kernel.prepare(&h, def(2, view, vec![op], carry_all(&h))).unwrap();
+    let parent = match host.kernel.accept(&h, &p).unwrap() {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
+    assert_eq!(block_of(&host, inner).status, acp_txn::kernel::BlockStatus::Retired(acp_txn::kernel::Retirement::Consumed(parent)));
+    assert_eq!(covers_of(&host, parent), vec![MsgId(1), MsgId(2)], "the child's covers moved up");
+    assert_eq!(host.kernel.issue_render_view(&h).unwrap().slots.len(), 3, "one summary plus two messages");
+    assert_eq!(host.kernel.state().blocks[&parent].tier, 2, "the rollup sits above its child");
+}

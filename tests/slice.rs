@@ -55,8 +55,8 @@ fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> P
 fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
     Op::FoldRange {
         range: FoldRange {
-            start: view.msg_ref_at(start).expect("start ref"),
-            end: view.msg_ref_at(end).expect("end ref"),
+            start: view.msg_ref_at(start).expect("start ref").into(),
+            end: view.msg_ref_at(end).expect("end ref").into(),
         },
         children: vec![],
         summary: summary.to_string(),
@@ -157,7 +157,7 @@ fn fold_rejects_a_summary_that_is_the_source_text() {
     // a compression and must not be committed as one.
     let h = hist(4);
     let mut host = Host::bootstrap(h.clone()).unwrap();
-    let source = format!("{}{}", h.items()[1].content, h.items()[2].content);
+    let source = format!("{}\n{}", h.items()[1].content, h.items()[2].content);
     let err = prepare_range(&mut host, &h, 1, 1, 2, &source, cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap_err();
     assert_eq!(err, Fault::Range { op: 0, err: RangeError::SummaryIsSourceText });
 }
@@ -564,7 +564,7 @@ fn fold_list_rejects_a_summary_that_is_the_source_text() {
     let v = host.kernel.issue_view(&h).unwrap();
     let view = host.kernel.view(v).unwrap();
     let sources: Vec<_> = [MsgId(2), MsgId(3)].iter().map(|i| view.msg_ref(*i).unwrap()).collect();
-    let joined = format!("{}{}", h.items()[1].content, h.items()[2].content);
+    let joined = format!("{}\n{}", h.items()[1].content, h.items()[2].content);
     let ops = vec![Op::Fold { sources, children: vec![], summary: joined, tier: 1 }];
     let err = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &[MsgId(2), MsgId(3)]))).unwrap_err();
     assert_eq!(err, Fault::Range { op: 0, err: RangeError::SummaryIsSourceText });

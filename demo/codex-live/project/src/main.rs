@@ -448,7 +448,7 @@ impl Svc {
     /// covered messages marked `cover` and everything else `retain`.
     fn proposal_for(&self, view_id: ViewId, refs: &[MsgRef], first_n: usize, summary: &str) -> ProposalDef {
         let op = Op::FoldRange {
-            range: FoldRange { start: refs[0].clone(), end: refs[first_n - 1].clone() },
+            range: FoldRange { start: refs[0].clone().into(), end: refs[first_n - 1].clone().into() },
             children: vec![],
             summary: summary.to_string(),
             tier: 1,
@@ -478,6 +478,89 @@ impl Svc {
             commit_rev.map(|c| c.0),
             summary
         );
+    }
+}
+
+impl Svc {
+    // ---- lifecycle: restore, refold, unfold ---------------------------
+
+    /// Turn a `{"type":"lifecycle"}` request into the kernel op it names. The
+    /// request may only name a block the kernel currently holds live; resolving the
+    /// reference here is what makes a stale block id an error rather than a guess.
+    fn lifecycle_op(&self, req: &Value) -> Result<Op, String> {
+        let block = req.get("block").and_then(Value::as_u64).map(BlockId).ok_or("block is required")?;
+        let r = self
+            .host
+            .kernel
+            .block_ref(block)
+            .ok_or_else(|| format!("block {} is not live in this epoch", block.0))?;
+        match req.get("action").and_then(Value::as_str) {
+            Some("restore") => Ok(Op::Restore { block: r }),
+            Some("unfold") => Ok(Op::Unfold { block: r }),
+            Some("refold") => {
+                let summary = req.get("summary").and_then(Value::as_str).ok_or("refold needs a summary")?;
+                let tier = req.get("tier").and_then(Value::as_u64).map(|t| t as u8);
+                Ok(Op::Refold { block: r, summary: summary.to_string(), tier })
+            }
+            other => Err(format!("unknown action {other:?}")),
+        }
+    }
+
+    /// Carry one lifecycle request to the kernel and report the projection it left
+    /// behind. The projection is rendered after the transition, so the caller sees
+    /// what the model would see on the next turn rather than what it saw before.
+    fn lifecycle(&mut self, req: &Value) -> Value {
+        let block = req.get("block").and_then(Value::as_u64).unwrap_or(0);
+        let op = match self.lifecycle_op(req) {
+            Ok(op) => op,
+            Err(e) => return self.error("bad_lifecycle", e),
+        };
+        let dispositions: Vec<Disposition> =
+            self.host.history.items().iter().map(|m| Disposition::carry(m.id)).collect();
+        let (view_id, refs) = match self.snapshot_view() {
+            Ok(v) => v,
+            Err(e) => return self.error("view_failed", e),
+        };
+        let def = ProposalDef { id: ProposalId(self.proposal), base_view: view_id, ops: vec![op], dispositions };
+        let prepared = match self.host.kernel.prepare(&self.host.history, def) {
+            Ok(p) => p,
+            Err(f) => return self.error("prepare_refused", format!("{f:?}")),
+        };
+        let (outcome, commit_rev) = match self.host.accept(&prepared) {
+            Ok(v) => v,
+            Err(e) => return self.error("accept_refused", format!("{e:?}")),
+        };
+        self.proposal += 1;
+        self.refs = refs;
+        self.turn += 1;
+        let (out, summary_items) = match self.render_projected() {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let status = self
+            .host
+            .kernel
+            .state()
+            .blocks
+            .get(&BlockId(block))
+            .map(|b| format!("{:?}", b.status))
+            .unwrap_or_else(|| "unknown".to_string());
+        eprintln!(
+            "turn {}: LIFECYCLE action={:?} block={} committed={} commit_rev={:?}",
+            self.turn - 1,
+            req.get("action").and_then(Value::as_str),
+            block,
+            matches!(outcome, AcceptOutcome::Committed { .. }),
+            commit_rev.map(|c| c.0)
+        );
+        json!({
+            "type": "lifecycle",
+            "action": req.get("action"),
+            "block": block,
+            "status": status,
+            "messages": out,
+            "stats": {"summary_items": summary_items, "commit_rev": commit_rev.map(|c| c.0)},
+        })
     }
 }
 
@@ -526,6 +609,7 @@ impl Svc {
     fn dispatch(&mut self, req: &Value) -> Value {
         match req.get("type").and_then(Value::as_str) {
             Some("turn") => self.turn(req),
+            Some("lifecycle") => self.lifecycle(req),
             Some("ping") => json!({"type":"pong"}),
             Some(other) => self.error("unknown_request", format!("type {other:?}")),
             None => self.error("unknown_request", "request has no type".to_string()),
