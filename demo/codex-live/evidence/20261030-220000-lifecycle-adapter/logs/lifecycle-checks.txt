@@ -1,0 +1,16 @@
+PASS one reply per request (11/11)
+PASS the fold turn answered with a projection
+PASS the fold produced exactly one summary item
+PASS the summary names block 1 (got 1)
+PASS stats count one summary
+PASS restore committed
+PASS restore keeps the block active (Active)
+PASS refold committed
+PASS the refolded summary is what the projection renders
+PASS unfold committed
+PASS unfold stands every message again (6 messages)
+PASS unfold retires the block (Retired(Unfolded))
+PASS a retired block cannot be restored
+PASS the refusal names the reason (block 1 is not live in this epoch)
+PASS a retired block cannot be refolded
+-- lifecycle: all checks passed

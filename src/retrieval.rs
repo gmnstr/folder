@@ -12,17 +12,20 @@
 //! depth. It never mutates, never issues capabilities, and never writes a commit.
 //!
 //! One tier up is the useful default: the material the summary replaced, with any
-//! nested summaries left folded.
+//! nested summaries left folded — a nested block is always a block this one consumed,
+//! because the kernel retires a child into its parent rather than keeping two live
+//! summaries over one span.
 
 use crate::history::History;
 use crate::kernel::{Kernel, RenderView};
 use crate::kernel::Block;
+use crate::kernel::{BlockStatus, Retirement};
 use crate::{BlockId, MsgId, Seq};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
-    /// The block's own material: direct messages verbatim, nested active blocks as
-    /// one summary line each.
+    /// The block's own material: direct messages verbatim, nested blocks — live or
+    /// consumed by this parent — as one summary line each.
     OneTierUp,
     /// Every message the block stands for, recursively.
     Full,
@@ -58,7 +61,7 @@ pub fn block(kernel: &Kernel, history: &History, block: BlockId, depth: Depth) -
     }
     let mut lines: Vec<(Seq, String)> = Vec::new();
     let mut covers: Vec<MsgId> = Vec::new();
-    collect(kernel, b, depth, &mut lines, &mut covers)?;
+    collect(kernel, b, depth, &mut lines, &mut covers);
     lines.sort_by_key(|(seq, _)| *seq);
     covers.sort_by_key(|id| history.get(*id).map(|m| m.seq.0).unwrap_or(u64::MAX));
     Some(Retrieved { block, tier: b.tier, lines: lines.into_iter().map(|(_, l)| l).collect(), covers })
@@ -70,25 +73,34 @@ pub fn at_slot(kernel: &Kernel, history: &History, view: &RenderView, index: usi
     self::block(kernel, history, block.block, depth)
 }
 
-fn collect(
-    kernel: &Kernel,
-    b: &Block,
-    depth: Depth,
-    lines: &mut Vec<(Seq, String)>,
-    covers: &mut Vec<MsgId>,
-) -> Option<()> {
+/// A child of `parent` that still belongs to its material: either a live block, or
+/// one this parent consumed (the kernel retires a nested block into its parent, so
+/// "nested" and "consumed" are the same relation here).
+fn nested(child: &Block, parent: BlockId) -> bool {
+    match child.status {
+        BlockStatus::Active => true,
+        BlockStatus::Retired(Retirement::Consumed(by)) => by == parent,
+        BlockStatus::Retired(Retirement::Unfolded) => false,
+    }
+}
+
+fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, String)>, covers: &mut Vec<MsgId>) {
     for source in &b.sources {
         lines.push((source.seq, source.content.clone()));
         covers.push(source.id);
     }
     for child in &b.children {
         let Some(child_block) = kernel.state().blocks.get(child) else { continue };
-        if !child_block.is_active() {
+        if !nested(child_block, b.id) {
             continue;
         }
         match depth {
             Depth::OneTierUp => {
-                let anchor = kernel.block_anchor(*child)?;
+                // A child summary with no binding position (its material is no
+                // longer bound — a state only reachable through `from_state`, since
+                // reconciliation drops such blocks) still carries material, so it is
+                // rendered after positioned material instead of aborting the read.
+                let anchor = kernel.block_anchor(*child).unwrap_or(Seq(u64::MAX));
                 let line = format!("{}: {}", child_block.id.0, child_block.summary);
                 lines.push((anchor, line));
                 for msg in kernel.transitive_sources(*child) {
@@ -96,18 +108,17 @@ fn collect(
                 }
             }
             Depth::Full => {
-                collect(kernel, child_block, depth, lines, covers)?;
+                collect(kernel, child_block, depth, lines, covers);
             }
         }
     }
-    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::history::History;
-    use crate::kernel::{AcceptOutcome, Disposition, FoldRange, Kernel, Op, ProposalDef};
+    use crate::kernel::{AcceptOutcome, Binding, Disposition, FoldRange, Kernel, Op, ProposalDef};
     use crate::ProposalId;
 
     fn folded() -> (History, Kernel, BlockId) {
@@ -175,5 +186,28 @@ mod tests {
         let got = at_slot(&k, &h, &rendered, 0, Depth::OneTierUp).expect("slot 0 is the summary");
         assert_eq!(got.block, id);
         assert_eq!(at_slot(&k, &h, &rendered, 1, Depth::OneTierUp), None, "slot 1 is a message");
+    }
+
+    #[test]
+    fn a_child_without_a_binding_position_still_renders() {
+        let (h, mut k, child) = folded();
+        let view = k.issue_view(&h).unwrap();
+        let op = Op::Fold { sources: vec![], children: vec![child], summary: "rollup".to_string(), tier: 2 };
+        let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::carry(m.id)).collect();
+        let p = k.prepare(&h, ProposalDef { id: ProposalId(2), base_view: view, ops: vec![op], dispositions }).unwrap();
+        let parent = match k.accept(&h, &p).unwrap() {
+            AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("expected a commit, got {other:?}"),
+        };
+        // A state whose binding no longer holds the child's material is not one the
+        // accepting kernel would produce, but `from_state` accepts it as structurally
+        // valid; the read must still be complete rather than aborting.
+        let mut state = k.state().clone();
+        state.binding = Binding { epoch: state.epoch, history_rev: state.history_rev, items: Vec::new() };
+        state.accounting.clear();
+        let orphaned = Kernel::from_state(state).expect("structurally valid");
+        let got = block(&orphaned, &h, parent, Depth::OneTierUp).expect("summary still renders");
+        assert!(got.lines.last().expect("a line").ends_with(": the opening pair"), "lines: {:?}", got.lines);
+        assert_eq!(got.covers, vec![MsgId(1), MsgId(2)], "the child's material is still reported");
     }
 }

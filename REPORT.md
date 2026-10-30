@@ -2,10 +2,15 @@
 
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
-2606 lines of library code plus a 416-line demo binary, 2159 lines of tests,
-std-only)
-Evidence depth: 87 executable tests (58 conformance + 29 compression slice) +
-36/36 killed mutants.
+std-only, no dependencies)
+Evidence depth: 131 executable tests (15 library + 58 conformance + 28
+reversible-lifecycle + 29 compression slice) + 48/48 killed mutants.
+
+Round note: this report is the **v1** record (the contract-survival argument) and
+its verdict table is unchanged. The v2 phase — reversible lifecycle, rendered
+binding, identity-fenced recovery, policy modules — is specified in
+`docs/kernel-v2-contract.md` and tested in `tests/lifecycle.rs`; README carries
+the current counts and the mutation table.
 
 Short verdict: **the transactional core of the contract is implementable as
 specified and the contract's claims C1–C6 survive unmodified in spirit.** Seven

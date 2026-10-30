@@ -27,7 +27,7 @@ codex exec ──POST /v1/responses──▶ proxy (Bun) ──NDJSON──▶ a
 | `mock/` | A local Responses-API server emitting valid SSE. It produces canned acknowledgements: this demonstrates the *projection*, not model behaviour. |
 | `run.sh` | Starts the stack, runs five turns in one session, collects evidence, and exits nonzero if any turn, the retry check or the scenario assertions failed. Scenarios: `folds` (default), `tool-fold`, `tool-split`, `tool`. |
 | `retry-check.sh` | Re-POSTs an identical body to prove the fold decision is content-deterministic. Self-locating: it drives `$ROOT/bin/acp-project` (where `run.sh` installs it, defeat with `ACP_PROJECT_BIN`) and exits nonzero when an assertion fails. |
-| `checks/` | The assertions, in Bun. `verify.ts` answers one question per subcommand — `retry` and `scenario <runDir> <scenario>`; `fake-project.sh` is a scripted NDJSON kernel; `negative.ts` drives the real proxy and mock against it to separate the failure classes; `modes.ts` prints the Codex config `run.sh` would write and asserts what the sandbox is per mode; `sanitize.ts` walks staged evidence and fails on credential shapes. |
+| `checks/` | The assertions, in Bun. `verify.ts` answers one question per subcommand — `retry` and `scenario <runDir> <scenario>`; `fake-project.sh` is a scripted NDJSON kernel; `negative.ts` drives the real proxy and mock against it to separate the failure classes; `modes.ts` prints the Codex config `run.sh` would write and asserts what the sandbox is per mode; `sanitize.ts` walks staged evidence and fails on credential shapes; `lifecycle.ts` drives the real `acp-project` over NDJSON through restore, refold and unfold. |
 | `NOTES.md` | What the machinery actually needed, protocol facts, and the limits. |
 | `RUNLOG.md` | The commands as they were run, failures included. |
 | `evidence/` | Recorded request bodies and logs; see `evidence/README.md`. |
@@ -124,6 +124,7 @@ REAL_MODEL=openai/gpt-4o-mini ./run.sh   # same traffic, a real Responses-API mo
 bun checks/negative.ts            # the failure taxonomy, against the real proxy
 bun checks/modes.ts               # the Codex sandbox, per mode, without codex or cargo
 bun checks/sanitize.ts            # staged evidence carries no credential
+PROJECT_BIN=<built acp-project> bun checks/lifecycle.ts   # restore/refold/unfold over NDJSON
 ```
 
 `REAL_MODEL` replaces the mock as the proxy's upstream; `REAL_UPSTREAM` (default

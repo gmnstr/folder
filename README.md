@@ -5,8 +5,11 @@ context protocol) kernel correctness contract: identity epochs, model-view
 identities, commit revisions, append-safe reference validation, rewrite
 reconciliation/invalidation, and a crash-recoverable host/kernel binding.
 
-`std`-only Rust. No dependencies. No compression policy, no wire adapter, no
-provider delivery, no filesystem code.
+`std`-only Rust. No dependencies. No provider delivery and no filesystem code:
+durability is a typed in-memory log that models an ordered append with an atomic
+commit gate. Compression policy, token budgeting, tier growth and retrieval are
+shipped as pure functions in their own modules, outside the kernel; the kernel
+never calls them.
 
 - `docs/contract.md` — the language-independent contract this prototype
   implements (claims C1–C6, the prepare→validate→accept protocol, epochs and
@@ -22,8 +25,10 @@ provider delivery, no filesystem code.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `58 passed` in `tests/conformance.rs`
-and `29 passed` in `tests/slice.rs` (library 0 tests, 87 in total).
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `15 passed` in the library
+(`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`),
+`59 passed` in `tests/conformance.rs`, `28 passed` in `tests/lifecycle.rs` and
+`29 passed` in `tests/slice.rs` — 131 in total.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -36,9 +41,9 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 
 ## Mutation check (do the tests discriminate?)
 
-`./mutants.sh` disables exactly one guard at a time, runs the suite, prints the
-catching tests, and restores `src/` from a pristine copy. Observed: **36/36
-mutants killed**, no survivor:
+`./mutants.sh` disables exactly one guard at a time, runs the suite (library,
+conformance, lifecycle, slice), prints the catching tests, and restores `src/`
+from a pristine copy. Observed: **48/48 mutants killed**, no survivor:
 
 | mutant | disabled guard | caught by |
 |---|---|---|
@@ -78,6 +83,21 @@ mutants killed**, no survivor:
 | M34 | list form skips the summary rule | `fold_list_rejects_a_summary_that_is_the_source_text`, `fold_list_rejects_a_summary_that_is_only_whitespace` |
 | M35 | load accepts a disposition that both covers and omits | `recovery_rejects_a_disposition_that_both_covers_and_omits` |
 | M36 | render ignores two summaries at one anchor | `render_refuses_two_blocks_that_claim_one_position` |
+| M37 | refold on a block that was never restored | `refold_requires_the_block_to_be_restored_first` |
+| M38 | refold may lower the tier | `refold_cannot_regress_the_tier` |
+| M39 | a `carry` disposition may also carry flags | `a_carry_disposition_cannot_also_carry_flags` |
+| M40 | one child may be consumed twice | `consuming_one_block_twice_is_rejected` |
+| M41 | one proposal may consume and act on one block | `consuming_and_acting_on_one_block_in_one_proposal_is_rejected` |
+| M42 | a retired block stays addressable | `unfold_retires_the_block_and_stands_its_messages_again` |
+| M43 | a render view is not a capability | `a_render_view_freezes_what_the_model_saw_and_stays_citable` |
+| M44 | a wrong incarnation is accepted | `a_second_crash_does_not_revive_a_capability_from_the_first` |
+| M45 | recovery accepts the identity that issued the capabilities | `recovery_refuses_the_incarnation_that_issued_the_capabilities` |
+| M46 | recovery ignores the rollback floor | `recovery_refuses_a_state_behind_the_floor_it_already_observed` |
+| M47 | a damaged log invents a revision it never held | `damage_before_the_first_committed_pair_does_not_invent_a_revision` |
+| M48 | a consumed child loses its summary in retrieval | `retrieval::tests::a_child_without_a_binding_position_still_renders` |
+
+`ONLY=<name-fragment>` runs a subset (used while re-anchoring a stale marker); a
+full run is the record.
 
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
@@ -87,7 +107,7 @@ run it in a scratch copy of the crate.
 
 ## Model
 
-Four identities, deliberately independent (`src/lib.rs`, `src/kernel.rs`):
+Identities, deliberately independent (`src/lib.rs`, `src/kernel.rs`, `src/identity.rs`):
 
 - `Epoch` — one history generation. A rewrite opens a new epoch; an epoch is
   never reused, so a reference from an older generation can never bind.
@@ -99,6 +119,12 @@ Four identities, deliberately independent (`src/lib.rs`, `src/kernel.rs`):
   `unknown_view_is_not_resolvable_by_display_string`).
 - `CommitRev` — orders accepted host/kernel bindings, including rewrite
   transitions. Not a message or view count.
+- `BlockId` — allocated once per compressed span, never recycled; a retired block
+  stays retired (see *Reversible lifecycle*).
+- `StoreId` / `Incarnation` / `RollbackSeq` — host namespace, per-recovery
+  lifetime, and monotone rollback floor. `Incarnation` is never derived from
+  remembered state, which is what makes a restored log unable to revive an
+  abandoned capability.
 
 `MsgId`/`Seq` are history-scoped; `Seq` (1-based position) is reassigned by a
 rewrite, so a moved message is observably reordered.
@@ -338,21 +364,83 @@ cargo run --offline --bin acp-fold-demo -- \
 `demo/codex-rollout-sample.jsonl` is a short synthetic fixture in the real
 schema, so the demo runs without an out-of-tree transcript.
 
+## Reversible lifecycle
+
+A fold is no longer one-way. [`docs/kernel-v2-contract.md`](docs/kernel-v2-contract.md)
+records the decisions (D1–D10), the block lifecycle and the invariants; the code
+implements them:
+
+- **Block identity is allocated once** — `(epoch, BlockId)` — and never reused.
+  `BlockStatus` moves `Active → Retired(Unfolded | Consumed(parent))`; retired
+  blocks keep their provenance and are never rendered, covered or consumed again.
+- `Op::Restore` marks a block *restored* (`Block.restored`): eligibility for
+  in-place refolding. Restoration does not change what the model sees — expand it
+  with `retrieval::block`.
+- `Op::Refold` replaces the summary of a restored block **in place**: same id, same
+  covers, same anchor, `restored` cleared, `refolds += 1`; the tier may rise, never
+  fall (`Defect::TierRegression`).
+- `Op::Unfold` retires a block and stands its messages again; the id stays retired
+  forever (`a_fold_cannot_reuse_a_retired_block_id`).
+- **Nesting is declared, never inferred**: a range that contains an active block
+  must name it in `children` (`RangeError::UnnamedBlockInSpan`), and a named child
+  must lie inside the range (`BlockOutsideSpan`). A consumed child's covers are
+  redirected to the parent.
+- `Disposition::carry(msg)` preserves the coverage already accepted for a message,
+  so a second, independent fold no longer silently withdraws the first one's
+  summary; an explicit `retain`/`cover`/`omit` still overwrites it.
+- `Kernel::issue_render_view` freezes what the model saw into a `RenderView` with
+  `MsgRef`/`BlockRef` capabilities; those stay citable after later folds, and slot
+  labels (`m00001`, `b00001`) are presentation only.
+
+## Modules outside the kernel
+
+The kernel is authoritative over accepted state and calls none of these:
+
+- `src/policy.rs` — `next_fold(history, view, keep_recent) -> Option<FoldCandidate>`:
+  the oldest foldable run, never cutting into the recent tail and never splitting a
+  group.
+- `src/budget.rs` — `estimate_tokens` (chars/4), `view_tokens`, `over_budget`,
+  `nudge_due` with a flat `NUDGE_GROWTH_TOKENS = 50_000`.
+- `src/tiers.rs` — `SUMMARY`/`ROLLUP`/`ARCHIVE`, `deeper`, `for_children`.
+- `src/retrieval.rs` — `block(kernel, history, id, Depth::OneTierUp | Full)`: a
+  read that expands a summary without mutating the kernel.
+
+## Durability and identity
+
+`src/identity.rs` implements the split from
+[`docs/recovery-contract-spec.md`](docs/recovery-contract-spec.md):
+`StoreId(u128)` namespaces a host, `Incarnation(u128)` is an opaque per-recovery
+lifetime that is never derived from remembered state, and `RollbackSeq(u64)` is an
+optional external floor. `Host::bootstrap_with` / `Host::recover_with` /
+`Host::recovery_point` are the surface; recovery checks store, then incarnation
+reuse (`IdentityReuse`), then the rollback floor, adopts durable state verbatim,
+clears the views that were never durable, and **writes nothing** to the log.
+`Host::bootstrap(history)` and `Host::recover(history, log)` keep their
+single-lifetime behaviour for callers that do not fence.
+
 ## Layout
 
 ```
-src/lib.rs        opaque identity newtypes
+src/lib.rs        opaque identity newtypes, StoreId/Incarnation/RollbackSeq
 src/history.rs    authoritative host history: append, grouped append, rewrite
 src/kernel.rs     views, references, binding, prepare/accept/reconcile, accounting
 src/kernel/fold.rs  explicit-range folding and the model-visible rendering
+src/identity.rs   recovery identity: RecoveryPoint, fencing checks, adoption
+src/policy.rs     compression policy: which run to fold next (pure)
+src/budget.rs     token estimation, budget headroom, nudge growth (pure)
+src/tiers.rs      summary/rollup/archive tier arithmetic (pure)
+src/retrieval.rs  read-only expansion of a summary to one tier up or full
 src/rollout.rs    Codex rollout JSONL reader (JSON values, records, grouping)
 src/bin/acp-fold-demo.rs  end-to-end fold/commit/render/continuation driver
+src/bin/acp-lifecycle-demo.rs  fold/restore/refold/unfold/rollup transcript
 src/journal.rs    typed log, recovery, Host (durable commit boundary)
 tests/conformance.rs
+tests/lifecycle.rs  reversible lifecycle, carry, block identity, recovery identity
 tests/slice.rs    compression slice: range rules, accounting, render, continuation
 demo/codex-rollout-sample.jsonl  demo/summary.txt
 mutants.sh
 docs/contract.md  docs/assessment.md  docs/compression-slice.md
+docs/kernel-v2-contract.md  docs/recovery-contract-spec.md
 ```
 
 ## Provenance

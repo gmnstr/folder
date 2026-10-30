@@ -1,8 +1,10 @@
 //! Minimal executable ACP transactional state machine prototype.
 //!
-//! Scope: transaction *metadata* only — history epochs, presented-view identity,
-//! reference validation, rewrite reconciliation and host/kernel binding. There
-//! is no compression behaviour, no wire adapter and no general ACP claim.
+//! Scope: transaction *metadata* and a reversible projection over it — history
+//! epochs, presented-view identity, reference validation, rewrite reconciliation,
+//! host/kernel binding, and the fold/restore/refold/unfold lifecycle. Compression
+//! policy, budgeting, tiers and retrieval are downstream modules in this crate;
+//! there is no wire adapter and no general ACP claim.
 //!
 //! Declared model (see README for the full list of limits):
 //!

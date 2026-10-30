@@ -389,6 +389,35 @@ fn restoring_and_unfolding_one_block_in_one_proposal_is_rejected() {
     assert_eq!(err, Fault::Defect(Defect::ConflictingBlockOps(block)));
 }
 
+#[test]
+fn consuming_and_acting_on_one_block_in_one_proposal_is_rejected() {
+    // Discriminates: a block consumed by another block in this proposal is already
+    // part of that parent's material; restoring it in the same plan would be two
+    // instructions for one block, and acceptance must not pick whichever comes first.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let child = commit_range(&mut host, &h, 1, 1, 2, "the opening pair");
+    let r = host.kernel.block_ref(child).expect("live");
+    let view = host.kernel.issue_view(&h).expect("view");
+    let v = host.kernel.view(view).expect("view exists");
+    let op = Op::FoldRange {
+        range: FoldRange { start: v.msg_ref_at(0).unwrap().into(), end: v.msg_ref_at(3).unwrap().into() },
+        children: vec![child],
+        summary: "the opening four turns".to_string(),
+        tier: 2,
+    };
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .map(|m| if m.id.0 == 1 || m.id.0 == 4 { Disposition::cover(m.id, 0) } else { Disposition::carry(m.id) })
+        .collect();
+    let err = host
+        .kernel
+        .prepare(&h, def(2, view, vec![op, Op::Restore { block: r }], dispositions))
+        .unwrap_err();
+    assert_eq!(err, Fault::Defect(Defect::ConflictingBlockOps(child)));
+}
+
 // ---------------------------------------------------------------------------
 // coverage across sequential commits
 // ---------------------------------------------------------------------------

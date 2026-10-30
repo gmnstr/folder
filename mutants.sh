@@ -9,10 +9,13 @@
 # of silently mutating the wrong line.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
-export CARGO_HOME=/tmp/work/.cargo RUSTUP_HOME=/tmp/work/.rustup
-export PATH=/tmp/work/.cargo/bin:$PATH
+# A build host can supply its own toolchain and scratch paths; the defaults are
+# the workstation this harness was written on.
+export CARGO_HOME=${CARGO_HOME:-/tmp/work/.cargo}
+export RUSTUP_HOME=${RUSTUP_HOME:-/tmp/work/.rustup}
+export PATH=${CARGO_BIN:-/tmp/work/.cargo/bin}:$PATH
 
-PRISTINE=/tmp/work/src.orig
+PRISTINE=${PRISTINE:-/tmp/work/src.orig}
 rm -rf "$PRISTINE" && cp -a src "$PRISTINE"
 
 restore() {
@@ -22,6 +25,8 @@ restore() {
 
 run_mutant() { # name file marker replacement
   local name="$1" file="$2" marker="$3" repl="$4"
+  # ONLY=M8 runs the matching mutants only; a full run is still the record.
+  if [ -n "${ONLY:-}" ] && [[ "$name" != *"$ONLY"* ]]; then return; fi
   restore
   local hits line
   hits=$(grep -cF -- "$marker" "src/${file}" || true)
@@ -36,7 +41,7 @@ run_mutant() { # name file marker replacement
   esc=${esc//&/\\&}
   sed -i "${line}s|.*|${esc}|" "src/${file}"
   local out
-  out=$(cargo test --test conformance --test slice 2>&1)
+  out=$(cargo test --lib --test conformance --test lifecycle --test slice 2>&1)
   if echo "$out" | grep -q "could not compile\|^error\[E"; then
     echo "MUTANT $name: did not compile"
     echo "$out" | grep -E "^error" | head -3
@@ -44,7 +49,7 @@ run_mutant() { # name file marker replacement
   fi
   local summary failed
   summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
-  failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z_]+$' | sed 's/^    //' | sort -u | paste -sd, -)
+  failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z_:]+$' | sed 's/^    //' | sort -u | paste -sd, -)
   echo "MUTANT $name -> ${summary}"
   echo "  caught by: ${failed:-<none>}"
 }
@@ -65,7 +70,7 @@ run_mutant "M6-no-duplicate-receipt" kernel.rs \
 run_mutant "M7-accept-stale-history" kernel.rs \
   'if p.history_rev != history.rev() {' '        if false {'
 run_mutant "M8-no-revalidation-drift-check" kernel.rs \
-  'if blocks != prepared.blocks {' '        if false {'
+  'if plan.blocks != prepared.blocks || plan.actions != prepared.actions {' '        if false {'
 run_mutant "M9-allow-non-monotone-sources" kernel.rs \
   'if items.last().map(|p: &ViewItem| p.seq >= m.seq).unwrap_or(false) {' '                if false {'
 run_mutant "M13-no-epoch-fence-on-accept" kernel.rs \
@@ -84,8 +89,8 @@ run_mutant "M15-load-accepts-dangling-cover" kernel.rs \
 run_mutant "M20-reconcile-forgets-accounting" kernel.rs \
   'if !next.retain && next.cover.is_none() && next.omit.is_none() {' '            if true {'
 run_mutant "M21-accept-drops-coverage-accounting" kernel.rs \
-  '            accounting.insert(d.msg, Accounted { retain: d.retain, cover, omit: d.omit });' \
-  '            accounting.insert(d.msg, Accounted { retain: d.retain, cover: None, omit: d.omit });'
+  'Accounted { retain: d.retain, cover: d.cover.and_then(|index| ids.get(index).copied()), omit: d.omit }' \
+  '            Accounted { retain: d.retain, cover: None, omit: d.omit }'
 
 # --- journal.rs: durability, crash recovery ----------------------------------
 run_mutant "M10-payload-commit-mismatch-ok" journal.rs \
@@ -129,15 +134,45 @@ run_mutant "M32-commit-skips-dispositions" kernel.rs \
   '        self.check_dispositions(history, &p.dispositions)?;' '        // mutant: dispositions are not checked'
 
 run_mutant "M33-folds-list-trusts-the-caller" kernel.rs \
-  '        self.check_overlap(oi, &ids[..])?;' '        // mutant: a list may re-fold covered material'
+  '        self.check_overlap(oi, &ids[..], children)?;' '        // mutant: a list may re-fold covered material'
 run_mutant "M34-folds-list-skips-summary-rule" kernel.rs \
-  '        fold::check_summary(oi, summary, &joined)?;' '        // mutant: any summary is accepted'
+  '        fold::check_summary(oi, summary, &joined.join("\n"))?;' '        // mutant: any summary is accepted'
 run_mutant "M35-load-accepts-cover-and-omit" kernel.rs \
   '        if accounted.cover.is_some() && accounted.omit.is_some() {' '        if false {'
 run_mutant "M36-render-ignores-a-shared-anchor" kernel/fold.rs \
   '                    return Err(ProjectionError::DuplicateBlockPosition { first: previous, second: block });' \
   '                    let _ = previous;'
 
+# --- v2: reversible lifecycle, block identity, carry, recovery identity ------
+run_mutant "M37-refold-before-restore" kernel.rs \
+  '            return Err(Fault::Ref { op: oi, index: 0, err: RefError::NotRestored(block) });' \
+  '            // mutant: a block can be refolded without being read'
+run_mutant "M38-refold-may-regress-the-tier" kernel.rs \
+  '            if t < current.tier {' '            if false {'
+run_mutant "M39-carry-may-also-carry-flags" kernel.rs \
+  '        if d.retain || d.cover.is_some() || d.omit.is_some() {' '        if false {'
+run_mutant "M40-consume-one-child-twice" kernel.rs \
+  '            if consumed.insert(*c, parent).is_some() {' \
+  '            if consumed.insert(*c, parent).is_some() && false {'
+run_mutant "M41-consume-and-act-on-one-block" kernel.rs \
+  '            if touched.contains(child) {' '            if false {'
+run_mutant "M42-address-a-retired-block" kernel.rs \
+  '            return Err(RefError::RetiredBlock(r.block));' '            // mutant: a retired id is addressable again'
+run_mutant "M43-render-view-is-not-a-capability" kernel.rs \
+  '        match self.state.rendered.get(&r.view) {' '        match None::<&RenderView> {'
+run_mutant "M44-ignore-wrong-incarnation" kernel.rs \
+  '        if incarnation != self.incarnation {' '        if false {'
+run_mutant "M45-recovery-accepts-identity-reuse" identity.rs \
+  '    if state.incarnation == incarnation {' '    if false {'
+run_mutant "M46-recovery-ignores-the-rollback-floor" identity.rs \
+  '        if state.commit_rev.0 < floor.0 {' '        if false {'
+run_mutant "M47-damage-invents-a-revision" journal.rs \
+  '                Err(mismatch(i, None, None))' \
+  '                Err(mismatch(i, Some(CommitRev(0)), Some(CommitRev(0))))'
+run_mutant "M48-retrieved-child-loses-its-summary" retrieval.rs \
+  '        BlockStatus::Retired(Retirement::Consumed(by)) => by == parent,' \
+  '        BlockStatus::Retired(Retirement::Consumed(by)) => by == parent && false,'
+
 restore
 echo "--- restored ---"
-cargo test --test conformance --test slice 2>&1 | grep -E "^test result:"
+cargo test --lib --test conformance --test lifecycle --test slice 2>&1 | grep -E "^test result:"

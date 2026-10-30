@@ -298,11 +298,41 @@ limitations in §5. The discriminating tests, by claim:
 | a range that hides a block must declare it | `tests/lifecycle.rs::a_range_that_spans_a_block_must_declare_it` |
 | restore/refold survive a crash | `tests/lifecycle.rs::a_durable_lifecycle_survives_a_crash_between_restore_and_refold` |
 | a capability does not outlive its incarnation | `tests/lifecycle.rs::a_second_crash_does_not_revive_a_capability_from_the_first` |
+| one block cannot be consumed and acted on in one plan | `tests/lifecycle.rs::consuming_and_acting_on_one_block_in_one_proposal_is_rejected` |
+| a damaged log does not invent a revision it never held | `tests/conformance.rs::damage_before_the_first_committed_pair_does_not_invent_a_revision` |
+| a nested summary still renders when its material is unbounded | `src/retrieval.rs::tests::a_child_without_a_binding_position_still_renders` |
 | recovery refuses reuse, foreign stores and rollback | `tests/lifecycle.rs::recovery_refuses_the_incarnation_that_issued_the_capabilities`, `…another_store`, `…behind_the_floor_it_already_observed` |
 | what the model saw stays citable | `tests/lifecycle.rs::a_render_view_freezes_what_the_model_saw_and_stays_citable` |
 | unfolding stands every message again | `tests/lifecycle.rs::unfolding_stands_every_message_again_in_the_next_render_view` |
 
-Suite: 14 lib + 58 conformance + 27 lifecycle + 29 slice = 128 tests.
+What this resolved from `docs/contract.md` §8 (unresolved design decisions):
+restoration (item 4) now has a lifecycle and an invariant, and reference
+lifetime (item 7) is decided by the `BlockRef`/`MsgRef` scope tuple plus the
+incarnation fence. Still open there: pinning default (item 1), tool structure
+(item 2), rewrite continuity (3 — partially: `carry` covers the projection, not
+the capability), budget acceptance (5, now host policy in `budget`), persistence
+boundary (6), summary trust (8, unchanged by D9).
+
+Suite: 15 lib + 59 conformance + 28 lifecycle + 29 slice = 131 tests; 48/48
+mutants killed (`mutants.sh`, evidence in `MUTATION-EVIDENCE.log`).
 `cargo run --bin acp-lifecycle-demo` prints the lifecycle end to end
 (`src/bin/acp-lifecycle-demo.rs`); the host adapter carries the same transitions
 over the line protocol (`demo/codex-live/project/src/main.rs`, `{"type":"lifecycle"}`).
+
+## 7. Review round (first blind review, commit `05ea6d0`)
+
+`judge.first-review` returned `result: FINDINGS`, `ship_decision: null` on a
+byte-identical fixture of `05ea6d0` (`system/Meta/reports/acp-rust-v2/fixtures/`).
+No correctness defect was found in the reviewed code; the findings were
+documentation and diagnostics, and are remediated here:
+
+| finding | severity | remediation |
+|---|---|---|
+| FR-1 README contradicted the shipped modules and test counts | medium | README rewritten: counts 131, lifecycle/modules/identity sections, layout |
+| FR-2 mutation evidence stopped at M36 and covered only the v1 suite | medium | `mutants.sh` now runs four targets, M37–M48 added, `MUTATION-EVIDENCE.log` regenerated |
+| FR-3 `PayloadMismatch` reported `expected == found` before the first committed pair | low | `expected`/`found` became `Option<CommitRev>`; `damage_before_the_first_committed_pair_does_not_invent_a_revision` |
+| FR-4 retrieval aborted when a nested child had no binding position | low | `retrieval::nested` accepts consumed children; anchor falls back to the tail |
+
+Residual limitation of the review itself: the review profile could not execute
+`cargo test` (shell denied), so the suite result in that round is dispatcher-run
+evidence, not reviewer-run. The re-verification on this hash is recorded in §6.

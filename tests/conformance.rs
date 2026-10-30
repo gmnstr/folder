@@ -941,6 +941,21 @@ fn torn_or_damaged_interior_record_fails_closed() {
 }
 
 #[test]
+fn damage_before_the_first_committed_pair_does_not_invent_a_revision() {
+    let host = committed_host(3);
+    let mut log = host.log.clone();
+    log.tear_at(0); // nothing survived to say which revision this position should hold
+    match Host::recover(host.history.clone(), log) {
+        Err(RecoverError::PayloadMismatch { at, expected, found }) => {
+            assert_eq!(at, 0);
+            assert_eq!(expected, None, "no committed revision exists yet");
+            assert_eq!(found, None, "no payload survived to declare one");
+        }
+        other => panic!("expected a payload mismatch, got {other:?}"),
+    }
+}
+
+#[test]
 fn missing_payload_or_swapped_payloads_are_rejected() {
     let host = committed_host(3);
 
