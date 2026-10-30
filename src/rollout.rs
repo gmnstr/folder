@@ -207,8 +207,7 @@ impl<'a> Cursor<'a> {
         self.i += 1;
         let mut out = String::new();
         loop {
-            let byte = *self.b.get(self.i)?;
-            match byte {
+            match *self.b.get(self.i)? {
                 b'"' => {
                     self.i += 1;
                     return Some(out);
@@ -218,33 +217,28 @@ impl<'a> Cursor<'a> {
                     self.escape(&mut out)?;
                 }
                 0x00..=0x1f => return None,
-                _ => {
-                    let len = utf8_len(byte)?;
-                    let chunk = self.b.get(self.i..self.i + len)?;
-                    out.push_str(std::str::from_utf8(chunk).ok()?);
-                    self.i += len;
-                }
+                byte => self.plain(&mut out, byte)?,
             }
         }
     }
 
+    /// Copy one unescaped UTF-8 character, advancing one code point.
+    fn plain(&mut self, out: &mut String, byte: u8) -> Option<()> {
+        let len = utf8_len(byte)?;
+        let chunk = self.b.get(self.i..self.i + len)?;
+        out.push_str(std::str::from_utf8(chunk).ok()?);
+        self.i += len;
+        Some(())
+    }
+
     fn escape(&mut self, out: &mut String) -> Option<()> {
-        match *self.b.get(self.i)? {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{8}'),
-            b'f' => out.push('\u{c}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'u' => {
-                self.i += 1;
-                out.push(self.unicode());
-                return Some(());
-            }
-            _ => return None,
+        let byte = *self.b.get(self.i)?;
+        if byte == b'u' {
+            self.i += 1;
+            out.push(self.unicode());
+            return Some(());
         }
+        out.push(simple_escape(byte)?);
         self.i += 1;
         Some(())
     }
@@ -287,6 +281,21 @@ impl<'a> Cursor<'a> {
 }
 
 /// Length in bytes of the UTF-8 sequence starting with `byte`.
+/// The one-character escapes of JSON, as a table rather than a match arm each.
+fn simple_escape(byte: u8) -> Option<char> {
+    Some(match byte {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        _ => return None,
+    })
+}
+
 fn utf8_len(byte: u8) -> Option<usize> {
     match byte {
         0x00..=0x7f => Some(1),
@@ -353,7 +362,26 @@ pub struct Rollout {
 /// unreadable lines are skipped and counted: a transcript is host data, and a
 /// reader that crashes on an unfamiliar record cannot be run over real ones.
 pub fn parse_rollout(text: &str) -> Rollout {
-    let mut records: Vec<Json> = Vec::new();
+    let (records, mut skipped) = read_records(text);
+    let echoed = echoed_user_texts(&records);
+    let mut items = Vec::new();
+    for record in &records {
+        let consumed = match record.get_str("type") {
+            Some("response_item") => push_response_item(record, &mut items),
+            Some("event_msg") => push_event_msg(record, &mut items, &echoed),
+            _ => true,
+        };
+        if !consumed {
+            skipped += 1;
+        }
+    }
+    Rollout { items, skipped }
+}
+
+/// One JSON value per non-empty line. A line that does not parse is counted, not
+/// fatal.
+fn read_records(text: &str) -> (Vec<Json>, usize) {
+    let mut records = Vec::new();
     let mut skipped = 0;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -365,32 +393,20 @@ pub fn parse_rollout(text: &str) -> Rollout {
             None => skipped += 1,
         }
     }
-    // A user turn is mirrored as `event_msg {type:"user_message"}`, so the same
-    // text often appears twice. The `response_item` copy wins; the event copy is
-    // only used when nothing else carries the text.
-    let mut echoed: BTreeSet<String> = BTreeSet::new();
-    for record in &records {
+    (records, skipped)
+}
+
+/// A user turn is mirrored as `event_msg {type:"user_message"}`, so the same text
+/// often appears twice. The `response_item` copy wins; the event copy is only used
+/// when nothing else carries the text.
+fn echoed_user_texts(records: &[Json]) -> BTreeSet<String> {
+    let mut echoed = BTreeSet::new();
+    for record in records {
         if let Some((Role::User, text)) = response_message(record) {
             echoed.insert(text);
         }
     }
-    let mut items = Vec::new();
-    for record in &records {
-        match record.get_str("type") {
-            Some("response_item") => {
-                if !push_response_item(record, &mut items) {
-                    skipped += 1;
-                }
-            }
-            Some("event_msg") => {
-                if !push_event_msg(record, &mut items, &echoed) {
-                    skipped += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    Rollout { items, skipped }
+    echoed
 }
 
 fn payload(record: &Json) -> Option<&Json> {
@@ -435,32 +451,47 @@ fn push_response_item(record: &Json, items: &mut Vec<Item>) -> bool {
         None => return false,
     };
     match payload.get_str("type") {
-        // Codex emits tool calls in two shapes: `function_call` carries
-        // `arguments`, `custom_tool_call` carries `input`. Both name a `call_id`
-        // their output refers to.
         Some("function_call" | "custom_tool_call") => {
-            let name = payload.get_str("name").unwrap_or("tool").to_string();
-            let arguments = match payload.get("arguments").or_else(|| payload.get("input")) {
-                Some(Json::String(s)) => s.clone(),
-                Some(other) => other.to_json_text(),
-                None => String::new(),
-            };
-            let call_id = payload.get_str("call_id").unwrap_or_default().to_string();
-            items.push(Item::Call { call_id, name, arguments });
+            items.push(call_item(payload));
             true
         }
         Some("function_call_output" | "custom_tool_call_output") => {
-            let call_id = payload.get_str("call_id").unwrap_or_default().to_string();
-            let text = match payload.get("output") {
-                Some(Json::String(s)) => s.clone(),
-                Some(other) => other.to_json_text(),
-                None => String::new(),
-            };
-            items.push(Item::Output { call_id, text });
+            items.push(output_item(payload));
             true
         }
         _ => false,
     }
+}
+
+/// Codex emits tool calls in two shapes: `function_call` carries `arguments`,
+/// `custom_tool_call` carries `input`. Both name a `call_id` their output refers to.
+fn call_item(payload: &Json) -> Item {
+    Item::Call {
+        call_id: payload.get_str("call_id").unwrap_or_default().to_string(),
+        name: payload.get_str("name").unwrap_or("tool").to_string(),
+        arguments: first_text(payload, &["arguments", "input"]),
+    }
+}
+
+fn output_item(payload: &Json) -> Item {
+    Item::Output {
+        call_id: payload.get_str("call_id").unwrap_or_default().to_string(),
+        text: first_text(payload, &["output"]),
+    }
+}
+
+/// A string field verbatim, any other JSON value re-serialised, a missing key as
+/// the empty string: a transcript is host data and a shape we did not expect is
+/// still text we must not drop.
+fn first_text(payload: &Json, keys: &[&str]) -> String {
+    for key in keys {
+        match payload.get(key) {
+            Some(Json::String(s)) => return s.clone(),
+            Some(other) => return other.to_json_text(),
+            None => {}
+        }
+    }
+    String::new()
 }
 
 fn push_event_msg(record: &Json, items: &mut Vec<Item>, echoed: &BTreeSet<String>) -> bool {
