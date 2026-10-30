@@ -310,6 +310,17 @@ prototype deliberately does not make.
   but still fenced.
 - Equality is exact structural equality, not a hash. It detects drift and
   accidental corruption; it is not a defence against a malicious writer.
+- **Two guarantees, two mechanisms.** *Stale-reference fencing* — a capability
+  minted in one recovery never validates in another — needs only that the
+  incarnation be unique per recovery; the preferred default for the contract is a
+  **random host-supplied identity**, which is unique without a durable counter and
+  survives any restore. *Rollback detection* — refusing a log older than the host's
+  last durable state — is the stronger, **optional** guarantee, and needs a floor
+  kept **outside** the backup set and never rolled back. This prototype implements
+  the counter variant, so it delivers the first across restarts but not across a
+  restore, and it refuses a random floor rather than accepting one; the split is
+  stated in
+  [`docs/store-identity-and-view-fencing.md`](docs/store-identity-and-view-fencing.md) §7.
 - **Store identity is host-supplied, not host-enforced.** `StoreId` is a namespace
   the host allocates and persists; the kernel rejects a capability from another
   store (`RefError::ForeignStore`) and a log from another store
@@ -328,7 +339,9 @@ prototype deliberately does not make.
   view counter catches up to the id it names
   (`a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback`).
   That is not a defect the kernel can fix — the restored world is byte-identical
-  to one where the abandon never happened.
+  to one where the abandon never happened. Rollback *detection* is the optional
+  guarantee and needs a floor kept outside the backup set
+  ([`docs/store-identity-and-view-fencing.md`](docs/store-identity-and-view-fencing.md) §7).
 - **Persist-before-publish is host policy, not kernel behaviour.** A view that
   must survive a crash has to be made durable by the host before it is exposed;
   the kernel does not journal view issuance, and holds the view to be a

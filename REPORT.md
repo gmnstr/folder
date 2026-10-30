@@ -337,6 +337,22 @@ authenticate anything — ids are namespacing, and equality is still not proof o
 authorship. No change to per-record atomicity, `fsync` ordering or device semantics
 is implied.
 
+### 9.6 Which guarantee is which
+
+The two promises are separated deliberately (`docs/store-identity-and-view-fencing.md`
+§7). **Stale-reference fencing** needs only a unique incarnation per recovery, and
+the preferred default is a random host-supplied identity: unique without a durable
+counter, and effective across a restore, because the restored world draws a fresh
+value and the lost future's capabilities fail. **Rollback detection** is the
+optional, stronger guarantee and needs an external monotonic authority — a floor
+outside the backup set that is never rolled back.
+
+This branch implements the counter variant, so it delivers the first across
+restarts, not across a self-consistent restore, and it refuses a floor above the
+recovered incarnation rather than accepting a host-minted random one. Neither the
+random-identity API nor the external authority is in this branch; both are contract
+decisions for the owner.
+
 One documentation divergence is left to the contract owner rather than edited
 here: `docs/contract.md` C1 scopes a reference to "one message or block within an
 epoch", which is now narrower than the implementation (store and incarnation are

@@ -281,7 +281,79 @@ made visible rather than a property the library can prove.
   `check_view_stores`, and the `folded` test helper); the gate is what demanded
   it, not taste.
 
-## 7. Residuals
+## 7. Which identity buys which guarantee
+
+Two different promises are often conflated here. They need different mechanisms,
+and only one of them is about rolling back at all.
+
+| Guarantee | Promise | What the mechanism needs |
+|---|---|---|
+| **Stale-reference fencing** | A capability minted in one recovery never validates in another. A reference from before a restart fails. | The incarnation value must be **unique per recovery**. Uniqueness, not consecutiveness — nothing needs to know the previous value. |
+| **Rollback detection** | A log older than the host's last durable state is **refused** at recovery, before adoption. | An **external monotonic authority**: a floor that lives outside the backup set, is never restored to an older value, and outranks every log the host will ever present. |
+
+### 7.1 Preferred default for stale-reference fencing: a random host-supplied identity
+
+The recommended default for the contract is that the **host mints the incarnation
+randomly** — for example 128 bits from its own entropy source at each recovery —
+and the kernel adopts it verbatim. Identity is the pair `(StoreId, Incarnation)`.
+
+Why this is the default rather than a counter:
+
+- **Uniqueness needs no memory.** A counter is unique only if the last value
+  survives, which is exactly what a restore destroys. A random draw is unique
+  without coordination, without a durable counter, and without a monotonic
+  authority.
+- **It is restore-safe.** After any restore the host draws a fresh value, so a
+  capability minted in the lost future fails with `StaleIncarnation` instead of
+  reviving when the restored counters catch up (the counterexample in §6.4 and the
+  test named there).
+- **It does not claim rollback detection.** Nothing is compared, so nothing is
+  detected: the store starts normally against an older log. That is the honest
+  trade — the guarantee is deliberately narrower.
+
+The kernel's only obligation under this option is to reject a repeat it can
+observe: an incarnation equal to the one it is recovering is not unique and
+indicates a host bug, and adopting it would reintroduce the collision the identity
+exists to prevent.
+
+### 7.2 Optional: rollback detection needs external monotonic authority
+
+Detecting a restore is a strictly stronger and *optional* requirement. It cannot be
+derived from the log, because a restored log agrees with itself in every counter it
+carries. It needs a floor held outside the backup set that is never rolled back —
+a separate durable record, a host-side epoch line in a monotonic store, a hardware
+counter, anything the restore procedure does not touch.
+
+With that authority `IncarnationRegressed { durable, floor }` refuses the older log
+before any of it is adopted. Without it there is nothing to compare, and no kernel
+can manufacture the evidence.
+
+The two guarantees compose: a host that needs both keeps a monotonic floor
+externally **and** draws the incarnation randomly above it, so the floor answers
+"is this log stale?" and the random identity answers "was this capability minted
+in an earlier life?".
+
+### 7.3 What this prototype implements, and what it does not
+
+This branch implements the **counter variant**: `Kernel::fence` derives
+`incarnation = max(recovered, floor).next()`, and `check_recovery_identity`
+requires `floor <= recovered` — a floor above the recovered incarnation is refused
+as `IncarnationRegressed`, because it means the log lost a newer incarnation.
+
+Consequences, stated plainly:
+
+- Identity is a durable counter, so it **repeats** after a self-consistent restore;
+  stale-reference fencing therefore holds across restarts but not across a restore
+  that brings the point back with the log (§6.4 pins that case).
+- A host **cannot** inject a random identity through `RecoveryPoint`: its floor is a
+  lower bound on what the log must already hold, so a random value above the durable
+  incarnation is refused before adoption. Verified against this tree, not assumed.
+- Random host-supplied identity needs `Host::recover` to accept the identity the
+  host minted, with the kernel adopting it instead of deriving it. That is an API
+  change, and it is deliberately **not** in this branch, together with the external
+  rollback authority. Both are contract-level decisions for the owner.
+
+## 8. Residuals
 
 - **The host must persist the point `persist_fence` returns.** The floor lives
   outside the log on purpose — a value stored inside the log is restored *with* the
@@ -314,11 +386,18 @@ made visible rather than a property the library can prove.
   restore that brings the point back with the log restores the incarnation counter
   too, leaving the fence nothing to compare — a capability minted after that
   snapshot then validates once the restored view counter reaches its id.
-- **The floor check is one-directional.** A host that persists a floor *higher*
-  than any real incarnation will refuse its own recovery; that is a host bug that
-  surfaces as `IncarnationRegressed`, and the error carries both numbers so it is
-  diagnosable.
-- **Not attempted** (out of scope for a capability-scope change): persist-before-
-  publish, journal view records, an entropy port, authentication, compression
-  behaviour, wire adapters.
+- **The floor is a lower bound, not a comparison.** A host that persists a floor
+  *above* the recovered incarnation refuses its own recovery; that is either a host
+  bug or a genuinely older log, and the two are indistinguishable by design —
+  `IncarnationRegressed` carries both numbers so an operator can tell which case
+  they are looking at.
+- **Rollback detection is the optional guarantee, not the default one.** §7
+  separates them: random host-supplied identity buys stale-reference fencing alone;
+  refusing an older log needs an external monotonic authority this branch does not
+  add.
+- **Not attempted** (out of scope for this branch, as decided): random host-supplied
+  incarnation identity (the preferred default for stale-reference fencing, §7.1) and
+  an external monotonic rollback authority (§7.2); also persist-before-publish,
+  journal view records, an entropy port, authentication, compression behaviour and
+  wire adapters.
 
