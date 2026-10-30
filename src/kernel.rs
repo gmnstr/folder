@@ -791,47 +791,27 @@ impl Kernel {
         if r.epoch != history.epoch() {
             return Err(RefError::WrongEpoch { expected: history.epoch(), found: r.epoch });
         }
-        match self.state.views.get(&r.view) {
-            Some(view) => {
-                if view.epoch != r.epoch {
-                    return Err(RefError::ViewEpochMismatch { view: r.view, view_epoch: view.epoch, ref_epoch: r.epoch });
-                }
-                let presented = match view.items.iter().find(|i| i.id == r.id) {
-                    Some(i) => i,
-                    None => return Err(RefError::NotInView { view: r.view, id: r.id }),
-                };
-                if presented.content != r.content {
-                    return Err(RefError::ViewContentMismatch { view: r.view, id: r.id });
-                }
-                if presented.seq != r.seq {
-                    return Err(RefError::ViewOrderMismatch { view: r.view, id: r.id });
-                }
-            }
-            // A rendered projection is a view too: a host cites what the model saw,
-            // including a message that was later folded, so the capability must
-            // survive the fold for as long as the projection is retained.
-            None => match self.state.rendered.get(&r.view) {
-                Some(view) => {
-                    if view.epoch != r.epoch {
-                        return Err(RefError::ViewEpochMismatch {
-                            view: r.view,
-                            view_epoch: view.epoch,
-                            ref_epoch: r.epoch,
-                        });
-                    }
-                    match view.slot_message(r.id) {
-                        Some(m) if m.seq == r.seq && m.content == r.content => {}
-                        Some(_) => return Err(RefError::ViewContentMismatch { view: r.view, id: r.id }),
-                        None => return Err(RefError::NotInView { view: r.view, id: r.id }),
-                    }
-                }
-                None => return Err(RefError::UnknownView(r.view)),
-            },
+        self.check_presentation(r)?;
+        self.check_history_identity(history, r)
+    }
+
+    /// The view that presented the message must still present it the same way. A
+    /// rendered projection is a view too: a host cites what the model saw, including
+    /// a message that was folded later, so the capability must survive the fold for
+    /// as long as the projection is retained.
+    fn check_presentation(&self, r: &MsgRef) -> Result<(), RefError> {
+        if let Some(view) = self.state.views.get(&r.view) {
+            return check_view_item(view, r);
         }
-        let msg = match history.get(r.id) {
-            Some(m) => m,
-            None => return Err(RefError::UnknownIdentity(r.id)),
-        };
+        match self.state.rendered.get(&r.view) {
+            Some(view) => check_render_slot(view, r),
+            None => Err(RefError::UnknownView(r.view)),
+        }
+    }
+
+    /// The authoritative history still holds this identity at this order and text.
+    fn check_history_identity(&self, history: &History, r: &MsgRef) -> Result<(), RefError> {
+        let msg = history.get(r.id).ok_or(RefError::UnknownIdentity(r.id))?;
         if msg.content != r.content {
             return Err(RefError::ContentChanged(r.id));
         }
@@ -913,40 +893,21 @@ impl Kernel {
     /// of an accepted proposal returns its receipt instead of applying again.
     pub fn accept(&mut self, history: &History, prepared: &Prepared) -> Result<AcceptOutcome, Fault> {
         let p = &prepared.proposal;
-
-        // Epoch fencing comes first: a proposal from an older history generation is
-        // invalid regardless of whether its token was once committed. Historical
-        // receipts stay readable through `Kernel::receipt`, which is observational
-        // only and never authorises acceptance.
-        if p.epoch != history.epoch() {
-            return Err(Fault::EpochMismatch { expected: p.epoch, found: history.epoch() });
-        }
-        if let Some(applied) = self.state.applied.get(&p.id) {
-            if applied.proposal == *p {
-                return Ok(AcceptOutcome::Duplicate { commit_rev: applied.commit_rev });
-            }
-            return Err(Fault::TokenReused(p.id));
-        }
-        if p.kernel_rev != self.state.kernel_rev {
-            return Err(Fault::StaleKernel { expected: p.kernel_rev, found: self.state.kernel_rev });
-        }
-        if p.history_rev != history.rev() {
-            return Err(Fault::StaleHistory { expected: p.history_rev, found: history.rev() });
+        if let Some(outcome) = self.check_fences(history, p)? {
+            return Ok(outcome);
         }
         self.check_binding(history).map_err(Fault::Bind)?;
         // Acceptance owns the completeness of the accounting it will write. Doing
-        // this here, before `resolve` and before any mutation, means a candidate
-        // that forgets a bound message, names a foreign one or names it twice is
-        // rejected by the transaction itself and never reaches state.
+        // this before `resolve` and before any mutation means a candidate that
+        // forgets a bound message, names a foreign one or names it twice is rejected
+        // by the transaction itself and never reaches state.
         self.check_dispositions(history, &p.dispositions)?;
-
         // Revalidate the candidate against the history as it is *now*.
         let plan = self.resolve(history, p.base_view, &p.ops, &p.dispositions)?;
         if plan.blocks != prepared.blocks || plan.actions != prepared.actions {
             return Err(Fault::Defect(Defect::PlanDrift));
         }
-        let mut next = self.state.next_block;
-        let ids: Vec<BlockId> = (0..plan.blocks.len() as u64).map(|i| BlockId(next + i)).collect();
+        let ids = self.allocate(&plan);
         // Build the accounting the commit will record *before* touching state, so a
         // rejection here cannot leave a half-applied commit behind.
         let accounting = self.account_commit(&plan, &ids);
@@ -954,73 +915,10 @@ impl Kernel {
         // new. Restating the current dispositions, or restating different ones (an
         // explicit retain that withdraws a cover), is a real change and must be
         // durable: otherwise a host could not withdraw a summary at all.
-        let no_change =
-            plan.blocks.is_empty() && plan.actions.is_empty() && self.accounting_unchanged(&accounting);
-        if no_change {
+        if plan.blocks.is_empty() && plan.actions.is_empty() && self.accounting_unchanged(&accounting) {
             return Ok(AcceptOutcome::NoOp);
         }
-        // Transitions first: a block consumed by this commit is retired before its
-        // parent is inserted, so the committed graph never holds a live child.
-        for action in &plan.actions {
-            match action {
-                BlockAction::Restore(block) => {
-                    if let Some(b) = self.state.blocks.get_mut(block) {
-                        b.restored = true;
-                    }
-                }
-                BlockAction::Unfold(block) => {
-                    if let Some(b) = self.state.blocks.get_mut(block) {
-                        b.status = BlockStatus::Retired(Retirement::Unfolded);
-                        b.restored = false;
-                    }
-                }
-                BlockAction::Refold { block, summary, tier } => {
-                    if let Some(b) = self.state.blocks.get_mut(block) {
-                        b.summary = summary.clone();
-                        if let Some(t) = tier {
-                            b.tier = *t;
-                        }
-                        b.restored = false;
-                        b.refolds += 1;
-                    }
-                }
-                BlockAction::Retire { block, by } => {
-                    if let Some(b) = self.state.blocks.get_mut(block) {
-                        b.status = BlockStatus::Retired(Retirement::Consumed(ids[*by]));
-                        b.restored = false;
-                    }
-                }
-            }
-        }
-        for (b, id) in plan.blocks.iter().zip(ids.iter()) {
-            next += 1;
-            self.state.blocks.insert(
-                *id,
-                Block {
-                    id: *id,
-                    epoch: b.epoch,
-                    tier: b.tier,
-                    summary: b.summary.clone(),
-                    sources: b.sources.clone(),
-                    children: b.children.clone(),
-                    status: BlockStatus::Active,
-                    restored: false,
-                    refolds: 0,
-                },
-            );
-        }
-        self.state.next_block = next;
-        self.state.kernel_rev = self.state.kernel_rev.next();
-        self.state.commit_rev = self.state.commit_rev.next();
-        self.state.history_rev = history.rev();
-        self.state.binding = Binding::of(history);
-        self.state.store = self.store;
-        self.state.incarnation = self.incarnation;
-        // Record the accepted disposition of every bound message, so the current
-        // projection is explicit state rather than something a reader has to
-        // infer from the proposal history.
-        self.state.accounting = accounting;
-        self.state.applied.insert(p.id, Applied { commit_rev: self.state.commit_rev, proposal: p.clone() });
+        self.publish(history, &plan, &ids, accounting, p);
         debug_assert!(self.state.validate_provenance().is_ok(), "provenance: {:?}", self.state.validate_provenance());
         debug_assert!(self.projection().is_ok(), "projection: {:?}", self.projection());
         Ok(AcceptOutcome::Committed {
@@ -1031,6 +929,103 @@ impl Kernel {
         })
     }
 
+    /// Fences a proposal must clear before it may touch anything: epoch, then the
+    /// token it presents, then the revisions it was prepared against. Epoch comes
+    /// first because a proposal from an older history generation is invalid
+    /// regardless of whether its token was once committed; historical receipts stay
+    /// readable through `Kernel::receipt`, which never authorises acceptance.
+    fn check_fences(&self, history: &History, p: &Proposal) -> Result<Option<AcceptOutcome>, Fault> {
+        if p.epoch != history.epoch() {
+            return Err(Fault::EpochMismatch { expected: p.epoch, found: history.epoch() });
+        }
+        if let Some(applied) = self.state.applied.get(&p.id) {
+            if applied.proposal == *p {
+                return Ok(Some(AcceptOutcome::Duplicate { commit_rev: applied.commit_rev }));
+            }
+            return Err(Fault::TokenReused(p.id));
+        }
+        if p.kernel_rev != self.state.kernel_rev {
+            return Err(Fault::StaleKernel { expected: p.kernel_rev, found: self.state.kernel_rev });
+        }
+        if p.history_rev != history.rev() {
+            return Err(Fault::StaleHistory { expected: p.history_rev, found: history.rev() });
+        }
+        Ok(None)
+    }
+
+    /// Ids for the blocks this commit creates, allocated contiguously from the
+    /// cursor only once the whole plan has been accepted, so a refused commit burns
+    /// no ids.
+    fn allocate(&self, plan: &Plan) -> Vec<BlockId> {
+        let next = self.state.next_block;
+        (0..plan.blocks.len() as u64).map(|i| BlockId(next + i)).collect()
+    }
+
+    /// Write the accepted commit. Transitions run before inserts, so a consumed
+    /// child is retired before its parent exists.
+    fn publish(&mut self, history: &History, plan: &Plan, ids: &[BlockId], accounting: BTreeMap<MsgId, Accounted>, p: &Proposal) {
+        self.apply_actions(&plan.actions, ids);
+        self.insert_blocks(&plan.blocks, ids);
+        self.state.kernel_rev = self.state.kernel_rev.next();
+        self.state.commit_rev = self.state.commit_rev.next();
+        self.state.history_rev = history.rev();
+        self.state.binding = Binding::of(history);
+        self.state.store = self.store;
+        self.state.incarnation = self.incarnation;
+        // Record the accepted disposition of every bound message, so the current
+        // projection is explicit state rather than something a reader has to infer
+        // from the proposal history.
+        self.state.accounting = accounting;
+        self.state.applied.insert(p.id, Applied { commit_rev: self.state.commit_rev, proposal: p.clone() });
+    }
+
+    fn apply_actions(&mut self, actions: &[BlockAction], ids: &[BlockId]) {
+        for action in actions {
+            self.apply_action(action, ids);
+        }
+    }
+
+    /// One transition. A block named by an action always exists and is same-epoch
+    /// by the time it gets here: `validate_block_ref` refused everything else.
+    fn apply_action(&mut self, action: &BlockAction, ids: &[BlockId]) {
+        match action {
+            BlockAction::Restore(block) => {
+                if let Some(b) = self.state.blocks.get_mut(block) {
+                    b.restored = true;
+                }
+            }
+            BlockAction::Unfold(block) => {
+                if let Some(b) = self.state.blocks.get_mut(block) {
+                    b.status = BlockStatus::Retired(Retirement::Unfolded);
+                    b.restored = false;
+                }
+            }
+            BlockAction::Refold { block, summary, tier } => {
+                if let Some(b) = self.state.blocks.get_mut(block) {
+                    b.summary = summary.clone();
+                    if let Some(t) = tier {
+                        b.tier = *t;
+                    }
+                    b.restored = false;
+                    b.refolds += 1;
+                }
+            }
+            BlockAction::Retire { block, by } => {
+                if let Some(b) = self.state.blocks.get_mut(block) {
+                    b.status = BlockStatus::Retired(Retirement::Consumed(ids[*by]));
+                    b.restored = false;
+                }
+            }
+        }
+    }
+
+    fn insert_blocks(&mut self, pending: &[PendingBlock], ids: &[BlockId]) {
+        for (b, id) in pending.iter().zip(ids.iter()) {
+            self.state.next_block += 1;
+            self.state.blocks.insert(*id, new_block(*id, b));
+        }
+    }
+
     /// Every bound message has exactly one disposition, and no disposition names a
     /// message outside the binding. Declared as a set condition so it can run
     /// before block ids exist, and therefore before `resolve` allocates anything.
@@ -1038,18 +1033,7 @@ impl Kernel {
         let bound: BTreeSet<MsgId> = history.items().iter().map(|m| m.id).collect();
         let mut seen: BTreeSet<MsgId> = BTreeSet::new();
         for d in dispositions {
-            if !bound.contains(&d.msg) {
-                return Err(Fault::Commit(CommitError::ForeignDisposition(d.msg)));
-            }
-            if !seen.insert(d.msg) {
-                return Err(Fault::Commit(CommitError::DuplicateDisposition(d.msg)));
-            }
-            // A carried disposition has no content of its own: it means "keep what
-            // is already accepted". Letting it also name a cover or an omission
-            // would make the meaning depend on a resolution order nothing states.
-            if d.carry && (d.retain || d.cover.is_some() || d.omit.is_some()) {
-                return Err(Fault::Defect(Defect::CarryWithDisposition(d.msg)));
-            }
+            check_one_disposition(d, &bound, &mut seen)?;
         }
         for m in history.items() {
             if !seen.contains(&m.id) {
@@ -1078,42 +1062,36 @@ impl Kernel {
     /// keeps the accepted coverage, and coverage of a block this commit retires is
     /// redirected to the surviving parent or dropped together with the block.
     fn account_commit(&self, plan: &Plan, ids: &[BlockId]) -> BTreeMap<MsgId, Accounted> {
-        let mut retired: BTreeMap<BlockId, Option<usize>> = BTreeMap::new();
-        for action in &plan.actions {
-            match action {
-                BlockAction::Unfold(block) => {
-                    retired.insert(*block, None);
-                }
-                BlockAction::Retire { block, by } => {
-                    retired.insert(*block, Some(*by));
-                }
-                _ => {}
-            }
-        }
+        let retired = retired_targets(&plan.actions);
         let mut accounting: BTreeMap<MsgId, Accounted> = BTreeMap::new();
         for d in &plan.dispositions {
-            let mut entry = if d.carry {
-                self.state.accounting.get(&d.msg).copied().unwrap_or(Accounted { retain: true, cover: None, omit: None })
-            } else {
-                Accounted { retain: d.retain, cover: d.cover.and_then(|index| ids.get(index).copied()), omit: d.omit }
-            };
-            debug_assert!(d.cover.is_none() || entry.cover.is_some(), "cover index out of range survived validation");
-            if let Some(cover) = entry.cover {
-                if let Some(target) = retired.get(&cover) {
-                    match target {
-                        Some(parent) => entry.cover = Some(ids[*parent]),
-                        None => {
-                            entry.cover = None;
-                            if !entry.retain && entry.omit.is_none() {
-                                entry.retain = true;
-                            }
-                        }
-                    }
-                }
-            }
-            accounting.insert(d.msg, entry);
+            accounting.insert(d.msg, self.account_entry(d, ids, &retired));
         }
         accounting
+    }
+
+    /// The disposition this commit records for one message: what is accepted when
+    /// carried, otherwise what the disposition says, with any cover that named a
+    /// block this commit retires redirected to the parent or dropped with the block.
+    fn account_entry(&self, d: &Disposition, ids: &[BlockId], retired: &BTreeMap<BlockId, Option<usize>>) -> Accounted {
+        let mut entry = if d.carry {
+            self.accepted(d.msg)
+        } else {
+            Accounted { retain: d.retain, cover: d.cover.and_then(|index| ids.get(index).copied()), omit: d.omit }
+        };
+        debug_assert!(d.cover.is_none() || entry.cover.is_some(), "cover index out of range survived validation");
+        if let Some(cover) = entry.cover {
+            if let Some(target) = retired.get(&cover) {
+                remap_cover(&mut entry, *target, ids);
+            }
+        }
+        entry
+    }
+
+    /// What is accepted for this message now. Nothing accepted means retained,
+    /// which is what a pristine projection does anyway.
+    fn accepted(&self, msg: MsgId) -> Accounted {
+        self.state.accounting.get(&msg).copied().unwrap_or(Accounted { retain: true, cover: None, omit: None })
     }
 
     /// Explicit rewrite reconciliation. A block survives only if every source
@@ -1228,40 +1206,15 @@ impl Kernel {
         ops: &[Op],
         dispositions: &[Disposition],
     ) -> Result<Plan, Fault> {
-        let view = match self.state.views.get(&base) {
-            Some(v) => v,
-            None => return Err(Fault::Defect(Defect::UnknownBaseView(base))),
-        };
-        if view.epoch != history.epoch() {
-            return Err(Fault::Defect(Defect::BaseViewEpoch { view: view.epoch, history: history.epoch() }));
-        }
-
+        self.check_base_view(base, history)?;
         // Blocks this proposal retires, mapped to the index of the block that
         // consumes them. Built before accounting so coverage can be redirected.
         let mut consumed: BTreeMap<BlockId, usize> = BTreeMap::new();
         // Blocks this proposal otherwise transitions. A block may carry at most one
         // instruction per commit, and none at all if it is being consumed.
         let mut touched: BTreeSet<BlockId> = BTreeSet::new();
-        let mut blocks: Vec<PendingBlock> = Vec::new();
-        let mut actions: Vec<BlockAction> = Vec::new();
-        for (oi, op) in ops.iter().enumerate() {
-            let index = blocks.len();
-            match op {
-                Op::Fold { sources, children, summary, tier } => {
-                    let b = self.resolve_fold(history, oi, index, sources, children, summary, *tier, &mut consumed)?;
-                    blocks.push(b);
-                }
-                Op::FoldRange { range, children, summary, tier } => {
-                    let b = self.expand_range(history, oi, index, range, children, summary, *tier, dispositions, &mut consumed)?;
-                    blocks.push(b);
-                }
-                Op::Restore { block } => actions.push(self.resolve_restore(oi, block, &mut touched)?),
-                Op::Unfold { block } => actions.push(self.resolve_unfold(oi, block, &mut touched)?),
-                Op::Refold { block, summary, tier } => {
-                    actions.push(self.resolve_refold(history, oi, block, summary, *tier, &mut touched)?)
-                }
-            }
-        }
+        let blocks = self.resolve_blocks(history, ops, dispositions, &mut consumed)?;
+        let mut actions = self.resolve_actions(history, ops, &mut touched)?;
         for child in consumed.keys() {
             if touched.contains(child) {
                 return Err(Fault::Defect(Defect::ConflictingBlockOps(*child)));
@@ -1273,9 +1226,63 @@ impl Kernel {
         for (child, parent) in &consumed {
             actions.push(BlockAction::Retire { block: *child, by: *parent });
         }
-
         self.check_accounting(history, &blocks, &consumed, dispositions).map_err(Fault::Defect)?;
         Ok(Plan { blocks, actions, dispositions: dispositions.to_vec() })
+    }
+
+    /// The view the proposal was prepared against must exist and belong to the
+    /// history generation it is being committed into.
+    fn check_base_view(&self, base: ViewId, history: &History) -> Result<(), Fault> {
+        let view = match self.state.views.get(&base) {
+            Some(v) => v,
+            None => return Err(Fault::Defect(Defect::UnknownBaseView(base))),
+        };
+        if view.epoch != history.epoch() {
+            return Err(Fault::Defect(Defect::BaseViewEpoch { view: view.epoch, history: history.epoch() }));
+        }
+        Ok(())
+    }
+
+    /// Every op that produces a block, in proposal order. A block's position in this
+    /// vector is the index `Disposition::cover` refers to.
+    fn resolve_blocks(
+        &self,
+        history: &History,
+        ops: &[Op],
+        dispositions: &[Disposition],
+        consumed: &mut BTreeMap<BlockId, usize>,
+    ) -> Result<Vec<PendingBlock>, Fault> {
+        let mut blocks: Vec<PendingBlock> = Vec::new();
+        for (oi, op) in ops.iter().enumerate() {
+            let index = blocks.len();
+            match op {
+                Op::Fold { sources, children, summary, tier } => {
+                    blocks.push(self.resolve_fold(history, oi, index, sources, children, summary, *tier, consumed)?);
+                }
+                Op::FoldRange { range, children, summary, tier } => {
+                    let b = self.expand_range(history, oi, index, range, children, summary, *tier, dispositions, consumed)?;
+                    blocks.push(b);
+                }
+                _ => {}
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Every op that transitions an existing block, in proposal order.
+    fn resolve_actions(&self, history: &History, ops: &[Op], touched: &mut BTreeSet<BlockId>) -> Result<Vec<BlockAction>, Fault> {
+        let mut actions: Vec<BlockAction> = Vec::new();
+        for (oi, op) in ops.iter().enumerate() {
+            match op {
+                Op::Restore { block } => actions.push(self.resolve_restore(oi, block, touched)?),
+                Op::Unfold { block } => actions.push(self.resolve_unfold(oi, block, touched)?),
+                Op::Refold { block, summary, tier } => {
+                    actions.push(self.resolve_refold(history, oi, block, summary, *tier, touched)?)
+                }
+                _ => {}
+            }
+        }
+        Ok(actions)
     }
 
     fn resolve_restore(&self, oi: usize, r: &BlockRef, touched: &mut BTreeSet<BlockId>) -> Result<BlockAction, Fault> {
@@ -1425,43 +1432,7 @@ impl Kernel {
         consumed: &BTreeMap<BlockId, usize>,
         dispositions: &[Disposition],
     ) -> Result<(), Defect> {
-        let mut seen: BTreeMap<MsgId, &Disposition> = BTreeMap::new();
-        for d in dispositions {
-            if seen.insert(d.msg, d).is_some() {
-                return Err(Defect::DuplicateDisposition(d.msg));
-            }
-            if history.get(d.msg).is_none() {
-                return Err(Defect::UnknownMessage(d.msg));
-            }
-            if d.carry {
-                // A carried disposition has no content of its own: it means "keep what
-                // is already accepted". Letting it also name a cover or an omission
-                // would make the meaning depend on a resolution order nothing states.
-                if d.retain || d.cover.is_some() || d.omit.is_some() {
-                    return Err(Defect::CarryWithDisposition(d.msg));
-                }
-                continue;
-            }
-            let has_cover = d.cover.is_some();
-            let has_omit = d.omit.is_some();
-            if !d.retain && !has_cover && !has_omit {
-                return Err(Defect::Unaccounted(d.msg));
-            }
-            if has_cover && has_omit {
-                return Err(Defect::ContradictoryDisposition(d.msg));
-            }
-            // Retained *and* covered is legitimate (pinned material). Retained and
-            // omitted is not: the message cannot be both kept and dropped.
-            if d.retain && has_omit {
-                return Err(Defect::ContradictoryDisposition(d.msg));
-            }
-            if let Some(reason) = d.omit {
-                if reason == OmitReason::Unspecified {
-                    return Err(Defect::OmittedWithoutReason(d.msg));
-                }
-            }
-        }
-
+        let seen = index_dispositions(history, dispositions)?;
         let coverage: Vec<BTreeSet<MsgId>> = pending.iter().map(|p| self.pending_coverage(p)).collect();
         let mut claimed: BTreeSet<usize> = BTreeSet::new();
         for m in history.items() {
@@ -1469,26 +1440,7 @@ impl Kernel {
                 Some(d) => *d,
                 None => return Err(Defect::Unaccounted(m.id)),
             };
-            if d.carry {
-                // Carrying keeps whatever was accepted. When the accepted cover is a
-                // block this commit consumes, the claim moves to the parent.
-                if let Some(cover) = self.state.accounting.get(&m.id).and_then(|a| a.cover) {
-                    if let Some(parent) = consumed.get(&cover) {
-                        claimed.insert(*parent);
-                    }
-                }
-                continue;
-            }
-            if let Some(index) = d.cover {
-                let set = match coverage.get(index) {
-                    Some(s) => s,
-                    None => return Err(Defect::CoverOutOfRange { msg: m.id, index }),
-                };
-                if !set.contains(&m.id) {
-                    return Err(Defect::CoverNotInSources { msg: m.id, index });
-                }
-                claimed.insert(index);
-            }
+            self.claim(m.id, d, &coverage, consumed, &mut claimed)?;
         }
         // A block nothing covers is unreachable material: its creation would be a
         // commit that loses content, so it is refused before ids are allocated.
@@ -1497,6 +1449,40 @@ impl Kernel {
                 return Err(Defect::UncoveredBlock { index });
             }
         }
+        Ok(())
+    }
+
+    /// Record which pending block this message's disposition claims. A carried
+    /// disposition claims whatever its accepted cover names, unless this commit
+    /// consumes that block, in which case the claim moves to the parent.
+    fn claim(
+        &self,
+        msg: MsgId,
+        d: &Disposition,
+        coverage: &[BTreeSet<MsgId>],
+        consumed: &BTreeMap<BlockId, usize>,
+        claimed: &mut BTreeSet<usize>,
+    ) -> Result<(), Defect> {
+        if d.carry {
+            if let Some(cover) = self.state.accounting.get(&msg).and_then(|a| a.cover) {
+                if let Some(parent) = consumed.get(&cover) {
+                    claimed.insert(*parent);
+                }
+            }
+            return Ok(());
+        }
+        let index = match d.cover {
+            Some(index) => index,
+            None => return Ok(()),
+        };
+        let set = match coverage.get(index) {
+            Some(s) => s,
+            None => return Err(Defect::CoverOutOfRange { msg, index }),
+        };
+        if !set.contains(&msg) {
+            return Err(Defect::CoverNotInSources { msg, index });
+        }
+        claimed.insert(index);
         Ok(())
     }
 
@@ -1554,70 +1540,224 @@ impl State {
     /// Prove that all dependencies resolve and the block graph is acyclic.
     pub fn validate_provenance(&self) -> Result<(), Defect> {
         for (id, b) in &self.blocks {
-            if b.sources.is_empty() && b.children.is_empty() {
-                return Err(Defect::EmptySources { op: 0 });
-            }
-            for c in &b.children {
-                if !self.blocks.contains_key(c) {
-                    return Err(Defect::MissingDependency { op: 0, missing: *c });
-                }
-                if c == id {
-                    return Err(Defect::Cycle(*id));
-                }
-            }
-            // Retirement is a one-way edge: a consumed child must name the block
-            // that consumed it, and a live block may not sit under a live parent
-            // (consumption is exactly what makes the child non-renderable).
-            match b.status {
-                BlockStatus::Retired(Retirement::Consumed(parent)) => {
-                    let owns = self.blocks.get(&parent).map(|p| p.children.contains(id)).unwrap_or(false);
-                    if !owns {
-                        return Err(Defect::ConflictingBlockOps(*id));
-                    }
-                }
-                BlockStatus::Retired(Retirement::Unfolded) => {
-                    let consumed_elsewhere = self.blocks.values().any(|p| p.is_active() && p.children.contains(id));
-                    if consumed_elsewhere {
-                        return Err(Defect::ConflictingBlockOps(*id));
-                    }
-                }
-                BlockStatus::Active => {
-                    let consumes_live = b.children.iter().any(|c| self.blocks.get(c).map(|x| x.is_active()).unwrap_or(false));
-                    if consumes_live {
-                        return Err(Defect::ConflictingBlockOps(*id));
-                    }
-                }
-            }
+            check_block_shape(*id, b, &self.blocks)?;
+            check_retirement_status(*id, b, &self.blocks)?;
         }
+        check_acyclic(&self.blocks)
+    }
+}
 
-        #[derive(Clone, Copy, PartialEq)]
-        enum Mark {
-            New,
-            Open,
-            Done,
+/// A block names material: it has at least one source or child, every child exists,
+/// and no block is its own child.
+fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
+    if b.sources.is_empty() && b.children.is_empty() {
+        return Err(Defect::EmptySources { op: 0 });
+    }
+    for c in &b.children {
+        if !blocks.contains_key(c) {
+            return Err(Defect::MissingDependency { op: 0, missing: *c });
         }
-        fn visit(
-            id: BlockId,
-            blocks: &BTreeMap<BlockId, Block>,
-            marks: &mut BTreeMap<BlockId, Mark>,
-        ) -> Result<(), Defect> {
-            match marks.get(&id).copied().unwrap_or(Mark::Done) {
-                Mark::Done => return Ok(()),
-                Mark::Open => return Err(Defect::Cycle(id)),
-                Mark::New => {}
+        if c == &id {
+            return Err(Defect::Cycle(id));
+        }
+    }
+    Ok(())
+}
+
+/// Retirement is a one-way edge: a consumed child names the block that consumed it,
+/// and a live block may not sit under a live parent — consumption is exactly what
+/// makes a child non-renderable.
+fn check_retirement_status(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
+    match b.status {
+        BlockStatus::Retired(Retirement::Consumed(parent)) => {
+            let owns = blocks.get(&parent).map(|p| p.children.contains(&id)).unwrap_or(false);
+            if !owns {
+                return Err(Defect::ConflictingBlockOps(id));
             }
-            marks.insert(id, Mark::Open);
-            for c in &blocks[&id].children {
-                visit(*c, blocks, marks)?;
-            }
-            marks.insert(id, Mark::Done);
             Ok(())
         }
-
-        let mut marks: BTreeMap<BlockId, Mark> = self.blocks.keys().map(|k| (*k, Mark::New)).collect();
-        for id in self.blocks.keys().copied().collect::<Vec<_>>() {
-            visit(id, &self.blocks, &mut marks)?;
+        BlockStatus::Retired(Retirement::Unfolded) => {
+            if blocks.values().any(|p| p.is_active() && p.children.contains(&id)) {
+                return Err(Defect::ConflictingBlockOps(id));
+            }
+            Ok(())
         }
+        BlockStatus::Active => {
+            if b.children.iter().any(|c| blocks.get(c).map(|x| x.is_active()).unwrap_or(false)) {
+                return Err(Defect::ConflictingBlockOps(id));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Depth-first cycle detection over the child edges.
+fn check_acyclic(blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        New,
+        Open,
+        Done,
+    }
+    fn visit(id: BlockId, blocks: &BTreeMap<BlockId, Block>, marks: &mut BTreeMap<BlockId, Mark>) -> Result<(), Defect> {
+        match marks.get(&id).copied().unwrap_or(Mark::Done) {
+            Mark::Done => return Ok(()),
+            Mark::Open => return Err(Defect::Cycle(id)),
+            Mark::New => {}
+        }
+        marks.insert(id, Mark::Open);
+        for c in &blocks[&id].children {
+            visit(*c, blocks, marks)?;
+        }
+        marks.insert(id, Mark::Done);
         Ok(())
     }
+    let mut marks: BTreeMap<BlockId, Mark> = blocks.keys().map(|k| (*k, Mark::New)).collect();
+    for id in blocks.keys().copied().collect::<Vec<_>>() {
+        visit(id, blocks, &mut marks)?;
+    }
+    Ok(())
+}
+
+/// One item of a filtered view, checked against the capability that cites it.
+fn check_view_item(view: &View, r: &MsgRef) -> Result<(), RefError> {
+    if view.epoch != r.epoch {
+        return Err(RefError::ViewEpochMismatch { view: r.view, view_epoch: view.epoch, ref_epoch: r.epoch });
+    }
+    let presented = match view.items.iter().find(|i| i.id == r.id) {
+        Some(i) => i,
+        None => return Err(RefError::NotInView { view: r.view, id: r.id }),
+    };
+    if presented.content != r.content {
+        return Err(RefError::ViewContentMismatch { view: r.view, id: r.id });
+    }
+    if presented.seq != r.seq {
+        return Err(RefError::ViewOrderMismatch { view: r.view, id: r.id });
+    }
+    Ok(())
+}
+
+/// One message slot of a rendered projection, checked the same way.
+fn check_render_slot(view: &RenderView, r: &MsgRef) -> Result<(), RefError> {
+    if view.epoch != r.epoch {
+        return Err(RefError::ViewEpochMismatch { view: r.view, view_epoch: view.epoch, ref_epoch: r.epoch });
+    }
+    match view.slot_message(r.id) {
+        Some(m) if m.seq == r.seq && m.content == r.content => Ok(()),
+        Some(_) => Err(RefError::ViewContentMismatch { view: r.view, id: r.id }),
+        None => Err(RefError::NotInView { view: r.view, id: r.id }),
+    }
+}
+
+/// A block as the commit that created it publishes it: active, unread, never
+/// refolded. Its sources and children are already validated.
+fn new_block(id: BlockId, b: &PendingBlock) -> Block {
+    Block {
+        id,
+        epoch: b.epoch,
+        tier: b.tier,
+        summary: b.summary.clone(),
+        sources: b.sources.clone(),
+        children: b.children.clone(),
+        status: BlockStatus::Active,
+        restored: false,
+        refolds: 0,
+    }
+}
+
+/// Whether a disposition is a standalone statement about a bound message, and
+/// whether its flags are internally consistent.
+fn check_one_disposition(d: &Disposition, bound: &BTreeSet<MsgId>, seen: &mut BTreeSet<MsgId>) -> Result<(), Fault> {
+    if !bound.contains(&d.msg) {
+        return Err(Fault::Commit(CommitError::ForeignDisposition(d.msg)));
+    }
+    if !seen.insert(d.msg) {
+        return Err(Fault::Commit(CommitError::DuplicateDisposition(d.msg)));
+    }
+    // A carried disposition has no content of its own: it means "keep what is
+    // already accepted". Letting it also name a cover or an omission would make the
+    // meaning depend on a resolution order nothing states.
+    if d.carry && (d.retain || d.cover.is_some() || d.omit.is_some()) {
+        return Err(Fault::Defect(Defect::CarryWithDisposition(d.msg)));
+    }
+    Ok(())
+}
+
+/// Blocks this commit retires, mapped to the index of the consumer (`None` for a
+/// block that is simply unfolded).
+fn retired_targets(actions: &[BlockAction]) -> BTreeMap<BlockId, Option<usize>> {
+    let mut retired: BTreeMap<BlockId, Option<usize>> = BTreeMap::new();
+    for action in actions {
+        match action {
+            BlockAction::Unfold(block) => {
+                retired.insert(*block, None);
+            }
+            BlockAction::Retire { block, by } => {
+                retired.insert(*block, Some(*by));
+            }
+            _ => {}
+        }
+    }
+    retired
+}
+
+/// Move a cover onto the surviving block, or drop it and stand the message again
+/// when the block it named is gone.
+fn remap_cover(entry: &mut Accounted, target: Option<usize>, ids: &[BlockId]) {
+    match target {
+        Some(parent) => entry.cover = Some(ids[parent]),
+        None => {
+            entry.cover = None;
+            if !entry.retain && entry.omit.is_none() {
+                entry.retain = true;
+            }
+        }
+    }
+}
+
+/// Every disposition once, by message, with its shape checked. Completeness against
+/// history is checked by the caller, so that a missing disposition is reported as
+/// the commitment error it is rather than as a plan defect.
+fn index_dispositions<'a>(history: &History, dispositions: &'a [Disposition]) -> Result<BTreeMap<MsgId, &'a Disposition>, Defect> {
+    let mut seen: BTreeMap<MsgId, &Disposition> = BTreeMap::new();
+    for d in dispositions {
+        if seen.insert(d.msg, d).is_some() {
+            return Err(Defect::DuplicateDisposition(d.msg));
+        }
+        if history.get(d.msg).is_none() {
+            return Err(Defect::UnknownMessage(d.msg));
+        }
+        check_disposition_shape(d)?;
+    }
+    Ok(seen)
+}
+
+/// What a single disposition must say about itself, independent of any block.
+fn check_disposition_shape(d: &Disposition) -> Result<(), Defect> {
+    if d.carry {
+        // A carried disposition has no content of its own: it means "keep what is
+        // already accepted". Letting it also name a cover or an omission would make
+        // the meaning depend on a resolution order nothing states.
+        if d.retain || d.cover.is_some() || d.omit.is_some() {
+            return Err(Defect::CarryWithDisposition(d.msg));
+        }
+        return Ok(());
+    }
+    let has_cover = d.cover.is_some();
+    let has_omit = d.omit.is_some();
+    if !d.retain && !has_cover && !has_omit {
+        return Err(Defect::Unaccounted(d.msg));
+    }
+    if has_cover && has_omit {
+        return Err(Defect::ContradictoryDisposition(d.msg));
+    }
+    // Retained *and* covered is legitimate (pinned material). Retained and omitted
+    // is not: the message cannot be both kept and dropped.
+    if d.retain && has_omit {
+        return Err(Defect::ContradictoryDisposition(d.msg));
+    }
+    if d.omit == Some(OmitReason::Unspecified) {
+        return Err(Defect::OmittedWithoutReason(d.msg));
+    }
+    Ok(())
 }

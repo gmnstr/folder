@@ -21,7 +21,7 @@ use std::io::{self, BufRead, Write};
 
 use acp_txn::history::History;
 use acp_txn::journal::Host;
-use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, MsgRef, Op, ProposalDef, Rendered};
+use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, MsgRef, Op, Prepared, ProposalDef, Rendered};
 use acp_txn::{BlockId, CommitRev, GroupId, MsgId, ProposalId, ViewId};
 use serde_json::{json, Value};
 
@@ -484,6 +484,73 @@ impl Svc {
 impl Svc {
     // ---- lifecycle: restore, refold, unfold ---------------------------
 
+    /// Carry one lifecycle request to the kernel and report the projection it left
+    /// behind. The projection is rendered after the transition, so the caller sees
+    /// what the model would see on the next turn rather than what it saw before.
+    fn lifecycle(&mut self, req: &Value) -> Value {
+        let block = req.get("block").and_then(Value::as_u64).unwrap_or(0);
+        let (prepared, refs) = match self.lifecycle_plan(req) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let (outcome, commit_rev) = match self.host.accept(&prepared) {
+            Ok(v) => v,
+            Err(e) => return self.error("accept_refused", format!("{e:?}")),
+        };
+        self.proposal += 1;
+        self.refs = refs;
+        self.turn += 1;
+        eprintln!(
+            "turn {}: LIFECYCLE action={:?} block={} committed={} commit_rev={:?}",
+            self.turn - 1,
+            req.get("action").and_then(Value::as_str),
+            block,
+            matches!(outcome, AcceptOutcome::Committed { .. }),
+            commit_rev.map(|c| c.0)
+        );
+        self.lifecycle_report(req, block, outcome, commit_rev)
+    }
+
+    /// Everything up to the commit: the op the request names, the view it was
+    /// prepared against, and the plan the kernel validated.
+    fn lifecycle_plan(&mut self, req: &Value) -> Result<(Prepared, Vec<MsgRef>), Value> {
+        let op = self.lifecycle_op(req).map_err(|e| self.error("bad_lifecycle", e))?;
+        let dispositions: Vec<Disposition> =
+            self.host.history.items().iter().map(|m| Disposition::carry(m.id)).collect();
+        let (view_id, refs) = self.snapshot_view().map_err(|e| self.error("view_failed", e))?;
+        let def = ProposalDef { id: ProposalId(self.proposal), base_view: view_id, ops: vec![op], dispositions };
+        let prepared = self
+            .host
+            .kernel
+            .prepare(&self.host.history, def)
+            .map_err(|f| self.error("prepare_refused", format!("{f:?}")))?;
+        Ok((prepared, refs))
+    }
+
+    fn lifecycle_report(&self, req: &Value, block: u64, outcome: AcceptOutcome, commit_rev: Option<CommitRev>) -> Value {
+        let status = self
+            .host
+            .kernel
+            .state()
+            .blocks
+            .get(&BlockId(block))
+            .map(|b| format!("{:?}", b.status))
+            .unwrap_or_else(|| "unknown".to_string());
+        let (messages, summary_items) = match self.render_projected() {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        json!({
+            "type": "lifecycle",
+            "action": req.get("action"),
+            "block": block,
+            "status": status,
+            "committed": matches!(outcome, AcceptOutcome::Committed { .. }),
+            "messages": messages,
+            "stats": {"summary_items": summary_items, "commit_rev": commit_rev.map(|c| c.0)},
+        })
+    }
+
     /// Turn a `{"type":"lifecycle"}` request into the kernel op it names. The
     /// request may only name a block the kernel currently holds live; resolving the
     /// reference here is what makes a stale block id an error rather than a guess.
@@ -504,63 +571,6 @@ impl Svc {
             }
             other => Err(format!("unknown action {other:?}")),
         }
-    }
-
-    /// Carry one lifecycle request to the kernel and report the projection it left
-    /// behind. The projection is rendered after the transition, so the caller sees
-    /// what the model would see on the next turn rather than what it saw before.
-    fn lifecycle(&mut self, req: &Value) -> Value {
-        let block = req.get("block").and_then(Value::as_u64).unwrap_or(0);
-        let op = match self.lifecycle_op(req) {
-            Ok(op) => op,
-            Err(e) => return self.error("bad_lifecycle", e),
-        };
-        let dispositions: Vec<Disposition> =
-            self.host.history.items().iter().map(|m| Disposition::carry(m.id)).collect();
-        let (view_id, refs) = match self.snapshot_view() {
-            Ok(v) => v,
-            Err(e) => return self.error("view_failed", e),
-        };
-        let def = ProposalDef { id: ProposalId(self.proposal), base_view: view_id, ops: vec![op], dispositions };
-        let prepared = match self.host.kernel.prepare(&self.host.history, def) {
-            Ok(p) => p,
-            Err(f) => return self.error("prepare_refused", format!("{f:?}")),
-        };
-        let (outcome, commit_rev) = match self.host.accept(&prepared) {
-            Ok(v) => v,
-            Err(e) => return self.error("accept_refused", format!("{e:?}")),
-        };
-        self.proposal += 1;
-        self.refs = refs;
-        self.turn += 1;
-        let (out, summary_items) = match self.render_projected() {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let status = self
-            .host
-            .kernel
-            .state()
-            .blocks
-            .get(&BlockId(block))
-            .map(|b| format!("{:?}", b.status))
-            .unwrap_or_else(|| "unknown".to_string());
-        eprintln!(
-            "turn {}: LIFECYCLE action={:?} block={} committed={} commit_rev={:?}",
-            self.turn - 1,
-            req.get("action").and_then(Value::as_str),
-            block,
-            matches!(outcome, AcceptOutcome::Committed { .. }),
-            commit_rev.map(|c| c.0)
-        );
-        json!({
-            "type": "lifecycle",
-            "action": req.get("action"),
-            "block": block,
-            "status": status,
-            "messages": out,
-            "stats": {"summary_items": summary_items, "commit_rev": commit_rev.map(|c| c.0)},
-        })
     }
 }
 
