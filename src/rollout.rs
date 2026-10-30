@@ -206,18 +206,26 @@ impl<'a> Cursor<'a> {
         }
         self.i += 1;
         let mut out = String::new();
-        loop {
-            match *self.b.get(self.i)? {
-                b'"' => {
-                    self.i += 1;
-                    return Some(out);
-                }
-                b'\\' => {
-                    self.i += 1;
-                    self.escape(&mut out)?;
-                }
-                0x00..=0x1f => return None,
-                byte => self.plain(&mut out, byte)?,
+        while self.character(&mut out)? {}
+        Some(out)
+    }
+
+    /// One character of a string body: `Ok(false)` at the closing quote.
+    fn character(&mut self, out: &mut String) -> Option<bool> {
+        match *self.b.get(self.i)? {
+            b'"' => {
+                self.i += 1;
+                Some(false)
+            }
+            b'\\' => {
+                self.i += 1;
+                self.escape(out)?;
+                Some(true)
+            }
+            0x00..=0x1f => None,
+            byte => {
+                self.plain(out, byte)?;
+                Some(true)
             }
         }
     }

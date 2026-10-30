@@ -8,10 +8,10 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use acp_txn::history::History;
+use acp_txn::history::{History, Message};
 use acp_txn::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef, Rendered};
 use acp_txn::rollout::{self, Built, Role};
-use acp_txn::{GroupId, MsgId, ProposalId};
+use acp_txn::{GroupId, MsgId, ProposalId, ViewId};
 
 struct Args {
     transcript: Option<String>,
@@ -159,16 +159,31 @@ fn run_fold(
     failures += check("no_content_lost", no_content_lost(&history, &rendered, folded));
 
     if let Some(turn) = append {
-        history.append(turn);
-        println!("appended: chars={}", turn.chars().count());
-        let after = kernel.render(&history).map_err(|e| format!("render after append: {e:?}"))?;
-        print_render("projection_after_append", &after);
-        println!("volume after append: messages={} chars={}", after.len(), render_chars(&after));
-        failures += check("continuation_refs", surviving_refs(&kernel, &history, view));
-        failures += check("continuation_tail", continuation_tail(&after, turn));
-        failures += check("continuation_no_loss", no_content_lost(&history, &after, folded));
+        failures += continuation(&mut history, &kernel, view, turn, folded);
     }
     Ok(failures)
+}
+
+/// The continuation check: append the next user turn on top of the committed
+/// state and re-render. The surviving tail must be untouched and nothing that was
+/// folded may come back as text or disappear.
+fn continuation(history: &mut History, kernel: &Kernel, view: ViewId, turn: &str, folded: &FoldCheck) -> usize {
+    history.append(turn);
+    println!("appended: chars={}", turn.chars().count());
+    let after = match kernel.render(history) {
+        Ok(after) => after,
+        Err(e) => {
+            println!("check continuation_render: FAIL render after append: {e:?}");
+            return 1;
+        }
+    };
+    print_render("projection_after_append", &after);
+    println!("volume after append: messages={} chars={}", after.len(), render_chars(&after));
+    let mut failures = 0;
+    failures += check("continuation_refs", surviving_refs(kernel, history, view));
+    failures += check("continuation_tail", continuation_tail(&after, turn));
+    failures += check("continuation_no_loss", no_content_lost(history, &after, folded));
+    failures
 }
 
 /// Which messages the fold is supposed to replace, captured before the commit so
@@ -287,18 +302,12 @@ fn accounting_complete(kernel: &Kernel, history: &History) -> Result<(), String>
 /// Nothing disappeared except the span the caller folded: every other message is
 /// still in the projection, verbatim.
 fn no_content_lost(history: &History, rendered: &[Rendered], folded: &FoldCheck) -> Result<(), String> {
-    let mut covered: BTreeSet<MsgId> = BTreeSet::new();
-    for item in rendered {
-        if let Rendered::Summary { covers, .. } = item {
-            covered.extend(covers.iter().copied());
-        }
-    }
+    let covered = summarised(rendered);
     for m in history.items() {
         if folded.folded.contains(&m.id) {
             continue;
         }
-        let shown = rendered.iter().any(|r| matches!(r, Rendered::Message { msg, content, .. } if *msg == m.id && *content == m.content));
-        if !shown && !covered.contains(&m.id) {
+        if !shown_verbatim(rendered, m) && !covered.contains(&m.id) {
             return Err(format!("message {} vanished from the projection", m.id.0));
         }
     }
@@ -311,6 +320,24 @@ fn no_content_lost(history: &History, rendered: &[Rendered], folded: &FoldCheck)
         }
     }
     Ok(())
+}
+
+/// Every message any rendered summary claims to stand for.
+fn summarised(rendered: &[Rendered]) -> BTreeSet<MsgId> {
+    let mut covered = BTreeSet::new();
+    for item in rendered {
+        if let Rendered::Summary { covers, .. } = item {
+            covered.extend(covers.iter().copied());
+        }
+    }
+    covered
+}
+
+/// Whether this message survives as its own text, byte for byte.
+fn shown_verbatim(rendered: &[Rendered], m: &Message) -> bool {
+    rendered
+        .iter()
+        .any(|r| matches!(r, Rendered::Message { msg, content, .. } if *msg == m.id && *content == m.content))
 }
 
 fn continuation_tail(rendered: &[Rendered], turn: &str) -> Result<(), String> {
