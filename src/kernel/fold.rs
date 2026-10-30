@@ -172,34 +172,14 @@ impl Kernel {
             return Err(ProjectionError::StaleEpoch { expected: self.state.epoch, found: history.epoch() });
         }
         self.check_accounting_state()?;
-        // Before the first commit there is no accepted projection to honour, so
-        // every message is simply itself — the same "nothing accepted yet" case
-        // `projection()` reports as `Ok(None)`.
-        let pristine = self.state.commit_rev.0 == 0 && self.state.accounting.is_empty();
-        let plan = self.render_plan()?;
-        let bound: BTreeSet<MsgId> = self.state.binding.items.iter().map(|m| m.id).collect();
+        let mut walk = RenderWalk::new(self)?;
         let mut order: Vec<&Message> = history.items().iter().collect();
         order.sort_by_key(|m| m.seq.0);
-        let mut out: Vec<Rendered> = Vec::with_capacity(order.len());
-        let mut emitted: BTreeSet<BlockId> = BTreeSet::new();
+        walk.out.reserve(order.len());
         for m in order {
-            if pristine || !bound.contains(&m.id) {
-                out.push(Rendered::Message { msg: m.id, seq: m.seq, content: m.content.clone() });
-                continue;
-            }
-            let accounted = *self.state.accounting.get(&m.id).ok_or(ProjectionError::Unaccounted(m.id))?;
-            Self::check_disposition(m.id, &accounted)?;
-            if accounted.retain {
-                out.push(Rendered::Message { msg: m.id, seq: m.seq, content: m.content.clone() });
-            }
-            if let Some(block) = accounted.cover {
-                self.check_cover(m.id, block)?;
-                if plan.get(&block).map(|p| p.at) == Some(m.seq) && emitted.insert(block) {
-                    out.push(self.render_summary(block, &plan, m.id)?);
-                }
-            }
+            walk.push(m)?;
         }
-        Ok(out)
+        Ok(walk.out)
     }
 
     /// Where each block must render: the order token of its earliest covered
@@ -257,6 +237,59 @@ impl Kernel {
             .map(|m| m.id)
             .collect();
         Ok(Rendered::Summary { block, summary: b.summary.clone(), covers, first_seq })
+    }
+}
+
+/// One pass of `render`: the per-message rules, with the walk state (which blocks
+/// have already rendered) held explicitly rather than in locals of one long loop.
+struct RenderWalk<'k> {
+    kernel: &'k Kernel,
+    pristine: bool,
+    bound: BTreeSet<MsgId>,
+    plan: BTreeMap<BlockId, RenderPlan>,
+    emitted: BTreeSet<BlockId>,
+    out: Vec<Rendered>,
+}
+
+impl<'k> RenderWalk<'k> {
+    fn new(kernel: &'k Kernel) -> Result<Self, ProjectionError> {
+        Ok(Self {
+            kernel,
+            // Before the first commit there is no accepted projection to honour,
+            // so every message is simply itself — the same "nothing accepted yet"
+            // case `projection()` reports as `Ok(None)`.
+            pristine: kernel.state.commit_rev.0 == 0 && kernel.state.accounting.is_empty(),
+            bound: kernel.state.binding.items.iter().map(|m| m.id).collect(),
+            plan: kernel.render_plan()?,
+            emitted: BTreeSet::new(),
+            out: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, m: &Message) -> Result<(), ProjectionError> {
+        if self.pristine || !self.bound.contains(&m.id) {
+            self.verbatim(m);
+            return Ok(());
+        }
+        let accounted = *self.kernel.state.accounting.get(&m.id).ok_or(ProjectionError::Unaccounted(m.id))?;
+        Kernel::check_disposition(m.id, &accounted)?;
+        if accounted.retain {
+            self.verbatim(m);
+        }
+        let block = match accounted.cover {
+            Some(block) => block,
+            None => return Ok(()),
+        };
+        self.kernel.check_cover(m.id, block)?;
+        if self.plan.get(&block).map(|p| p.at) == Some(m.seq) && self.emitted.insert(block) {
+            let summary = self.kernel.render_summary(block, &self.plan, m.id)?;
+            self.out.push(summary);
+        }
+        Ok(())
+    }
+
+    fn verbatim(&mut self, m: &Message) {
+        self.out.push(Rendered::Message { msg: m.id, seq: m.seq, content: m.content.clone() });
     }
 }
 

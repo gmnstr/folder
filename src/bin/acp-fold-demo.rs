@@ -11,10 +11,10 @@ use std::process::ExitCode;
 use acp_txn::history::History;
 use acp_txn::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef, Rendered};
 use acp_txn::rollout::{self, Built, Role};
-use acp_txn::{GroupId, MsgId, ProposalId, Seq};
+use acp_txn::{GroupId, MsgId, ProposalId};
 
 struct Args {
-    transcript: String,
+    transcript: Option<String>,
     from: Option<u64>,
     to: Option<u64>,
     summary: Option<String>,
@@ -30,10 +30,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let text = match std::fs::read_to_string(&args.transcript) {
+    let path = match &args.transcript {
+        Some(p) => p,
+        None => return ExitCode::from(2),
+    };
+    let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("acp-fold-demo: cannot read {}: {e}", args.transcript);
+            eprintln!("acp-fold-demo: cannot read {path}: {e}");
             return ExitCode::from(2);
         }
     };
@@ -52,33 +56,40 @@ fn main() -> ExitCode {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut transcript = None;
-    let mut from = None;
-    let mut to = None;
-    let mut summary = None;
-    let mut append = None;
     let mut it = std::env::args().skip(1);
+    let mut args = Args { transcript: None, from: None, to: None, summary: None, append: None };
     while let Some(flag) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
-        match flag.as_str() {
-            "--transcript" => transcript = Some(value()?),
-            "--from" => from = Some(value()?.parse::<u64>().map_err(|e| format!("--from: {e}"))?),
-            "--to" => to = Some(value()?.parse::<u64>().map_err(|e| format!("--to: {e}"))?),
-            "--summary" => {
-                let path = value()?;
-                summary = Some(std::fs::read_to_string(&path).map_err(|e| format!("--summary {path}: {e}"))?);
-            }
-            "--append" => append = Some(value()?),
+        let raw = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        args.set(&flag, raw)?;
+    }
+    if args.transcript.is_none() {
+        return Err("--transcript is required".to_string());
+    }
+    Ok(args)
+}
+
+impl Args {
+    /// One flag and its raw value. Split out of `parse_args` so the argument
+    /// grammar stays readable and each rejection names its own flag.
+    fn set(&mut self, flag: &str, raw: String) -> Result<(), String> {
+        match flag {
+            "--transcript" => self.transcript = Some(raw),
+            "--from" => self.from = Some(parse_index(flag, &raw)?),
+            "--to" => self.to = Some(parse_index(flag, &raw)?),
+            "--summary" => self.summary = Some(read_text(&raw)?),
+            "--append" => self.append = Some(raw),
             other => return Err(format!("unknown argument {other}")),
         }
+        Ok(())
     }
-    Ok(Args {
-        transcript: transcript.ok_or("--transcript is required")?,
-        from,
-        to,
-        summary,
-        append,
-    })
+}
+
+fn parse_index(flag: &str, raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>().map_err(|e| format!("{flag}: {e}"))
+}
+
+fn read_text(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("--summary {path}: {e}"))
 }
 
 fn run(args: &Args, text: &str) -> Result<usize, String> {
@@ -363,11 +374,4 @@ fn group_complete(built: &Built, g: GroupId) -> bool {
 
 fn group_ends_before(built: &Built, g: GroupId, limit: usize) -> bool {
     built.history.items().iter().enumerate().all(|(i, m)| m.group != Some(g) || i < limit)
-}
-
-/// Kept for readers of the sample output: the fold never invents content, so a
-/// summary that is empty would represent a span with nothing in it.
-#[allow(dead_code)]
-fn seq_of(history: &History, index: usize) -> Option<Seq> {
-    history.items().get(index).map(|m| m.seq)
 }
