@@ -1,0 +1,1 @@
+Repo read: listed the working tree with shell and applied one patch to src/lib.rs; both tool calls returned exit code 0.

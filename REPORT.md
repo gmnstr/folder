@@ -3,7 +3,8 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 1492 lines of library code, 1530 lines of tests, std-only)
-Evidence depth: 58 executable conformance tests + 26/26 killed mutants.
+Evidence depth: 80 executable tests (58 conformance + 22 compression slice) +
+32/32 killed mutants.
 
 Short verdict: **the transactional core of the contract is implementable as
 specified and the contract's claims C1–C6 survive unmodified in spirit.** Seven
@@ -240,3 +241,34 @@ Limits this round keeps: the workflow file itself is not defended by the gate �
 change that edits `.github/workflows/slop-gate.yml` runs its own edited logic, so
 `main` needs branch protection requiring review on `.github/**`. That is a
 repository setting, not something the artifact can assert.
+
+## 9. Compression vertical slice (explicit ranges, model-visible projection)
+
+The slice adds what the contract above left to a compression policy: an
+explicit-range fold (`Op::FoldRange`), complete disposition accounting at
+acceptance, and `Kernel::render`, the projection the model actually sees. It
+changes no accepted-state rule; it makes two of them enforceable at the commit
+boundary and adds the read side that did not exist.
+
+| Addition | Why the contract needed it |
+|---|---|
+| `Kernel::expand_range` producing an explicit `Vec<MsgId>` | the contract's selection is an explicit identity list; a range is only a spelling of one, so it is expanded, validated and then committed exactly like a list — nothing downstream knows ranges exist |
+| `CommitError::{UnaccountedSource, ForeignDisposition, DuplicateDisposition}` before mutation | "explicitly accounted for, or rejected" (C2) was previously enforced at `prepare` only; the commit boundary now re-checks the set condition, so a hand-built or stale proposal cannot commit half a projection |
+| `Kernel::render` | the accepted projection was a data structure, not a model view; rendering had no owner, so ordering, block placement and the retained-with-cover case were undefined |
+| `ProjectionError::{StaleEpoch, DuplicateBlockPosition}` | `render` is the first consumer that receives a history it did not commit, so it must refuse an epoch it never reconciled rather than describe a previous epoch's bytes |
+
+Two defects were found while reviewing the slice, both now pinned:
+
+- **Stale epoch (Medium, real).** `render` returned `Ok` for a history from an
+  unreconciled rewrite: a summary stood for three messages while one of them had
+  changed. Fixed with `ProjectionError::StaleEpoch`, tested by
+  `render_refuses_a_history_from_a_later_epoch` and mutant M31.
+- **Range-fold overlap policy (design, documented).** The reference kernel warns
+  and skips already-covered messages; this slice rejects the range
+  (`RangeError::OverlapsCommitted`), because a silent skip is the loss the slice
+  exists to prevent. The host narrows the range itself.
+
+Known gap this round keeps: after an invalidating rewrite there is no
+"keep everything, re-project" op — an all-retain empty proposal is a `NoOp` and
+writes no accounting, so a host must re-fold the changed span or omit with a
+reason. `docs/compression-slice.md` states this and the other non-goals.

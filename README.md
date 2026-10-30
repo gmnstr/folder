@@ -22,11 +22,11 @@ provider delivery, no filesystem code.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `test result: ok. 58 passed; 0
-failed` (library 0 tests, one integration binary with 58).
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `58 passed` in `tests/conformance.rs`
+and `22 passed` in `tests/slice.rs` (library 0 tests, 80 in total).
 
-All tests live in ONE integration binary, `tests/conformance.rs`, and need no
-files outside this directory, so the compiled binary is self-contained:
+Both integration binaries need no files outside this directory, so each compiled
+binary is self-contained:
 
 ```
 cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
@@ -37,7 +37,7 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 ## Mutation check (do the tests discriminate?)
 
 `./mutants.sh` disables exactly one guard at a time, runs the suite, prints the
-catching tests, and restores `src/` from a pristine copy. Observed: **26/26
+catching tests, and restores `src/` from a pristine copy. Observed: **32/32
 mutants killed**, no survivor:
 
 | mutant | disabled guard | caught by |
@@ -68,6 +68,12 @@ mutants killed**, no survivor:
 | M24 | load skips the coverage predicate | `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message` |
 | M25 | load accepts accounting outside the binding | `recovery_rejects_accounting_for_a_message_outside_the_binding` |
 | M26 | recovery skips the history/binding check | `recovery_rejects_a_history_that_contradicts_the_committed_binding`, `recovery_rejects_a_history_that_is_shorter_than_the_committed_binding` |
+| M27 | range fold ignores an unnamed message in its span | `fold_rejects_a_non_contiguous_span` |
+| M28 | range fold splits a group | `fold_rejects_a_range_that_splits_a_group` |
+| M29 | range fold accepts the source text as its summary | `fold_rejects_a_summary_that_is_the_source_text` |
+| M30 | range fold overlaps a committed block | `fold_rejects_an_overlapping_range` |
+| M31 | render accepts a history from a later epoch | `render_refuses_a_history_from_a_later_epoch` |
+| M32 | accept skips the disposition set check | `accept_rejects_a_disposition_for_a_message_outside_the_binding`, `accept_rejects_a_duplicate_disposition`, `accept_rejects_a_proposal_that_forgets_a_bound_message` |
 
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
@@ -293,16 +299,56 @@ edits `.github/workflows/slop-gate.yml` runs its own edited logic. That needs
 branch protection requiring review on `.github/**`, which is a repository
 setting and not something this file can assert.
 
+## Compression slice
+
+The first compression vertical slice is in: explicit-range folding with a
+caller-supplied summary, complete source accounting at acceptance, and a
+model-visible rendering, driven end to end from a Codex rollout transcript.
+Full rules, non-goals and gaps: [`docs/compression-slice.md`](docs/compression-slice.md).
+
+- `Op::FoldRange { range: FoldRange { start, end }, .. }` composes with the
+  existing `Op::Fold`; `Fold` keeps its explicit source list and meaning.
+- `prepare` rejects a reversed, non-contiguous, already-covered or
+  group-splitting range, and a summary that is blank or is the source text
+  (`RangeError`, surfaced as `Fault::Range`).
+- `accept` refuses a proposal that forgets, duplicates or invents a disposition
+  (`Fault::Commit(CommitError)`) *before* mutating state.
+- `Kernel::render(&history)` returns the model-visible `Vec<Rendered>`: one
+  summary at its first covered position, retained messages verbatim, omitted
+  messages gone with their reason still on record, and messages appended after
+  the commit rendered verbatim.
+- `Kernel::render` refuses a history from a later epoch
+  (`ProjectionError::StaleEpoch`): a rewrite has to be reconciled first, and an
+  invalidating rewrite withdraws the summary instead of printing it.
+- `src/rollout.rs` reads a Codex rollout JSONL (`response_item` messages and
+  paired tool calls via `call_id`); `src/bin/acp-fold-demo.rs` runs the whole
+  loop and prints machine-checkable `OK` / `FAIL` lines:
+
+```
+cargo run --offline --bin acp-fold-demo -- \
+  --transcript demo/codex-rollout-sample.jsonl \
+  --summary demo/summary.txt \
+  --append "Thanks - now summarize the tool output briefly."
+```
+
+`demo/codex-rollout-sample.jsonl` is a short synthetic fixture in the real
+schema, so the demo runs without an out-of-tree transcript.
+
 ## Layout
 
 ```
 src/lib.rs        opaque identity newtypes
 src/history.rs    authoritative host history: append, grouped append, rewrite
 src/kernel.rs     views, references, binding, prepare/accept/reconcile, accounting
+src/kernel/fold.rs  explicit-range folding and the model-visible rendering
+src/rollout.rs    Codex rollout JSONL reader (JSON values, records, grouping)
+src/bin/acp-fold-demo.rs  end-to-end fold/commit/render/continuation driver
 src/journal.rs    typed log, recovery, Host (durable commit boundary)
 tests/conformance.rs
+tests/slice.rs    compression slice: range rules, accounting, render, continuation
+demo/codex-rollout-sample.jsonl  demo/summary.txt
 mutants.sh
-docs/contract.md  docs/assessment.md
+docs/contract.md  docs/assessment.md  docs/compression-slice.md
 ```
 
 ## Provenance

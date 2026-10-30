@@ -20,6 +20,7 @@
 pub mod history;
 pub mod journal;
 pub mod kernel;
+pub mod rollout;
 
 macro_rules! opaque_id {
     ($($name:ident),* $(,)?) => {

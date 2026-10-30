@@ -1,0 +1,536 @@
+//! Compression slice: explicit-range folding, complete accounting at
+//! acceptance, model-visible rendering, continuation, and the rollout loader.
+//!
+//! One file, one binary, no filesystem access. Every test names the behaviour it
+//! discriminates in the comment above it, so a red test points at one rule.
+
+use acp_txn::history::{Authored, History};
+use acp_txn::journal::Host;
+use acp_txn::kernel::{
+    AcceptOutcome, CommitError, Disposition, Fault, FoldRange, Kernel, Op, Prepared, ProjectionError,
+    ProposalDef, RangeError, Reconciliation, Rendered,
+};
+use acp_txn::rollout::{build, parse_rollout};
+use acp_txn::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn hist(n: usize) -> History {
+    let mut h = History::new();
+    for i in 0..n {
+        h.append(format!("message {}", i + 1));
+    }
+    h
+}
+
+/// Messages 3 and 4 declared as one group, everything else plain.
+fn hist_with_pair(n: usize) -> History {
+    let mut h = History::new();
+    h.append("message 1".to_string());
+    h.append("message 2".to_string());
+    let g = GroupId(1);
+    h.append_grouped(vec![("message 3".to_string(), Some(g)), ("message 4".to_string(), Some(g))])
+        .expect("group");
+    for i in 5..=n {
+        h.append(format!("message {}", i));
+    }
+    h
+}
+
+/// Retain everything except `covered`, which is covered by op 0.
+fn cover_with(h: &History, covered: &[MsgId]) -> Vec<Disposition> {
+    h.items()
+        .iter()
+        .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+        .collect()
+}
+
+fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
+    ProposalDef { id: ProposalId(id), base_view: base, ops, dispositions }
+}
+
+/// A range fold over the inclusive 0-based view span `start..=end`.
+fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
+    Op::FoldRange {
+        range: FoldRange {
+            start: view.msg_ref_at(start).expect("start ref"),
+            end: view.msg_ref_at(end).expect("end ref"),
+        },
+        children: vec![],
+        summary: summary.to_string(),
+        tier: 1,
+    }
+}
+
+/// Prepare a range fold over a fresh view without accepting it.
+fn prepare_range(
+    host: &mut Host,
+    h: &History,
+    proposal: u64,
+    start: usize,
+    end: usize,
+    summary: &str,
+    dispositions: Vec<Disposition>,
+) -> Result<Prepared, Fault> {
+    let v = host.kernel.issue_view(h).expect("view");
+    let ops = vec![range_op(host.kernel.view(v).expect("view"), start, end, summary)];
+    host.kernel.prepare(h, def(proposal, v, ops, dispositions))
+}
+
+/// Commit one range fold over the inclusive view span `start..=end` and return
+/// the block id it allocated.
+fn commit_range(
+    host: &mut Host,
+    h: &History,
+    proposal: u64,
+    start: usize,
+    end: usize,
+    summary: &str,
+) -> BlockId {
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let p = prepare_range(host, h, proposal, start, end, summary, cover_with(h, &covered)).expect("prepared");
+    match host.kernel.accept(h, &p).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fold: range rules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fold_rejects_a_range_that_splits_a_group() {
+    // Discriminates: a range whose head is not its group's first member (or whose
+    // tail is not its last) is rejected by name instead of being silently widened
+    // to a legal boundary — no implicit expansion, no neighbour snapping.
+    for (start, end, covered, at) in
+        [(3usize, 4usize, vec![MsgId(4)], MsgId(4)), (1usize, 2usize, vec![MsgId(2), MsgId(3)], MsgId(3))]
+    {
+        let h = hist_with_pair(6);
+        let mut host = Host::bootstrap(h.clone()).unwrap();
+        let err = prepare_range(&mut host, &h, 1, start, end, "one message", cover_with(&h, &covered)).unwrap_err();
+        assert_eq!(err, Fault::Range { op: 0, err: RangeError::BoundarySplitsGroup { at, group: GroupId(1) } });
+    }
+}
+
+#[test]
+fn fold_rejects_a_non_contiguous_span() {
+    // Discriminates: a message falling inside the span that the proposal does not
+    // cover is named, so a range can never claim to fold more than it lists.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let dispositions = h
+        .items()
+        .iter()
+        .map(|m| if m.id == MsgId(2) || m.id == MsgId(4) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+        .collect();
+    let err = prepare_range(&mut host, &h, 1, 1, 3, "two of three", dispositions).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::NotContiguous { at: MsgId(3) } });
+}
+
+#[test]
+fn fold_rejects_an_overlapping_range() {
+    // Discriminates: a message already represented by a committed block cannot be
+    // folded a second time; the rejecting variant names the block that owns it.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let first = commit_range(&mut host, &h, 1, 1, 2, "first sum");
+    let err = prepare_range(&mut host, &h, 2, 2, 3, "second sum", cover_with(&h, &[MsgId(3), MsgId(4)])).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::OverlapsCommitted { at: MsgId(3), block: first } });
+}
+
+#[test]
+fn fold_rejects_a_reversed_range() {
+    // Discriminates: start after end is a caller mistake, not an empty fold.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let err = prepare_range(&mut host, &h, 1, 4, 1, "backwards", cover_with(&h, &[MsgId(2), MsgId(5)])).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::Reversed { start: Seq(5), end: Seq(2) } });
+}
+
+#[test]
+fn fold_rejects_a_summary_that_is_the_source_text() {
+    // Discriminates: a "summary" that only repeats the concatenated sources is not
+    // a compression and must not be committed as one.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let source = format!("{}{}", h.items()[1].content, h.items()[2].content);
+    let err = prepare_range(&mut host, &h, 1, 1, 2, &source, cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::SummaryIsSourceText });
+}
+
+#[test]
+fn fold_rejects_an_empty_summary() {
+    // Discriminates: whitespace is not a summary, so the range cannot dissolve
+    // into nothing without the caller saying so through an omit reason.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let err = prepare_range(&mut host, &h, 1, 1, 2, "   \n\t ", cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::EmptySummary });
+}
+
+// ---------------------------------------------------------------------------
+// accept: complete source accounting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_rejects_a_proposal_that_forgets_a_bound_message() {
+    // Discriminates: the lost-content hole — a candidate that names every block
+    // source but drops a disposition must be refused by acceptance itself, before
+    // any state mutation, rather than committing a state only a later projection
+    // notices is incomplete.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let sources: Vec<_> = [MsgId(2), MsgId(3)].iter().map(|i| host.kernel.view(v).unwrap().msg_ref(*i).unwrap()).collect();
+    let ops = vec![Op::Fold { sources, children: vec![], summary: "summary".to_string(), tier: 1 }];
+    let mut p = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &[MsgId(2), MsgId(3)]))).unwrap();
+    p.proposal.dispositions.retain(|d| d.msg != MsgId(2));
+    let before = host.kernel.state().clone();
+    let err = host.kernel.accept(&h, &p).unwrap_err();
+    assert_eq!(err, Fault::Commit(CommitError::UnaccountedSource(MsgId(2))));
+    assert_eq!(host.kernel.state(), &before, "a rejected acceptance must not mutate state");
+    assert_eq!(host.kernel.state().commit_rev.0, 0);
+}
+
+/// Prepare a legal fold over messages 2..3 on a four-message history, append one
+/// extra disposition, and accept it; returns the rejection the transaction raised.
+fn accept_with_extra(extra: Disposition) -> Fault {
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mut p = prepare_range(&mut host, &h, 1, 1, 2, "summary", cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap();
+    p.proposal.dispositions.push(extra);
+    let before = host.kernel.state().clone();
+    let err = host.kernel.accept(&h, &p).unwrap_err();
+    assert_eq!(host.kernel.state(), &before, "a rejected acceptance must not mutate state");
+    err
+}
+
+#[test]
+fn accept_rejects_a_disposition_for_a_message_outside_the_binding() {
+    // Discriminates: accounting is about the bound history only; a disposition
+    // naming an unbound id is a foreign claim, not an ignorable extra.
+    assert_eq!(
+        accept_with_extra(Disposition::retain(MsgId(99))),
+        Fault::Commit(CommitError::ForeignDisposition(MsgId(99)))
+    );
+}
+
+#[test]
+fn accept_rejects_a_duplicate_disposition() {
+    // Discriminates: exactly one disposition per bound message — a second entry
+    // for the same id would make the committed accounting ambiguous.
+    assert_eq!(
+        accept_with_extra(Disposition::retain(MsgId(4))),
+        Fault::Commit(CommitError::DuplicateDisposition(MsgId(4)))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// render: the model-visible projection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn render_replaces_the_range_with_one_summary_at_the_first_covered_position() {
+    // Discriminates: the folded span collapses to exactly one summary entry,
+    // anchored at its earliest covered message, with the tail intact.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 1, 3, "sum of two and three");
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() },
+            Rendered::Summary {
+                block,
+                summary: "sum of two and three".to_string(),
+                covers: vec![MsgId(2), MsgId(3), MsgId(4)],
+                first_seq: Seq(2),
+            },
+            Rendered::Message { msg: MsgId(5), seq: Seq(5), content: "message 5".to_string() },
+        ]
+    );
+}
+
+#[test]
+fn render_keeps_a_retained_message_that_is_also_covered() {
+    // Discriminates: pinned material survives the fold verbatim even though a
+    // summary also represents it — retain and cover are not exclusive.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .map(|m| match m.id.0 {
+            2 | 4 => Disposition::cover(m.id, 0),
+            3 => Disposition::pinned_cover(m.id, 0),
+            _ => Disposition::retain(m.id),
+        })
+        .collect();
+    let ops = vec![range_op(host.kernel.view(v).unwrap(), 1, 3, "sum")];
+    let p = host.kernel.prepare(&h, def(1, v, ops, dispositions)).unwrap();
+    host.kernel.accept(&h, &p).unwrap();
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[1], Rendered::Summary { block: BlockId(1), summary: "sum".to_string(), covers: vec![MsgId(2), MsgId(3), MsgId(4)], first_seq: Seq(2) });
+    assert_eq!(out[2], Rendered::Message { msg: MsgId(3), seq: Seq(3), content: "message 3".to_string() });
+}
+
+#[test]
+fn render_skips_an_omitted_message_but_keeps_its_reason() {
+    // Discriminates: omitting is explicit and silent in the projection while the
+    // accounting still records why — nothing is dropped without a reason on record.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let dispositions = vec![
+        Disposition::retain(MsgId(1)),
+        Disposition::omit(MsgId(2), acp_txn::kernel::OmitReason::PolicyBudget),
+        Disposition::retain(MsgId(3)),
+        Disposition::retain(MsgId(4)),
+    ];
+    let v = host.kernel.issue_view(&h).unwrap();
+    let p = host.kernel.prepare(&h, def(1, v, vec![], dispositions)).unwrap();
+    host.kernel.accept(&h, &p).unwrap();
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|r| !matches!(r, Rendered::Message { msg, .. } if *msg == MsgId(2))));
+    assert_eq!(host.kernel.state().accounting[&MsgId(2)].omit, Some(acp_txn::kernel::OmitReason::PolicyBudget));
+}
+
+#[test]
+fn render_fails_closed_on_unaccounted_state() {
+    // Discriminates: a durable record missing an entry for a bound message is
+    // damage, not a gap to skip silently — render reports it by name.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    commit_range(&mut host, &h, 1, 1, 2, "sum");
+    let mut state = host.kernel.state().clone();
+    state.accounting.remove(&MsgId(2));
+    let damaged = Kernel::from_state(state).expect("a gap is not a structural corruption");
+    assert_eq!(damaged.render(&h).unwrap_err(), ProjectionError::Unaccounted(MsgId(2)));
+    assert_eq!(damaged.projection().unwrap_err(), ProjectionError::Unaccounted(MsgId(2)));
+}
+
+#[test]
+fn render_fails_closed_on_a_dangling_cover() {
+    // Discriminates: a cover naming a block that does not exist in this epoch is
+    // reported by name rather than rendered as an orphaned summary — the load
+    // gate refuses the damaged record before it can be rendered at all.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    commit_range(&mut host, &h, 1, 1, 2, "sum");
+    let mut state = host.kernel.state().clone();
+    state.blocks.clear();
+    match Kernel::from_state(state) {
+        Err(Fault::Projection(ProjectionError::DanglingCover { msg, block })) => {
+            assert_eq!((msg, block), (MsgId(2), BlockId(1)));
+        }
+        other => panic!("expected a load-time DanglingCover rejection, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// continuation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn continuation_after_fold_keeps_refs_and_shows_the_new_turn() {
+    // Discriminates: folding must not invalidate the surviving refs, and a later
+    // append renders verbatim after the summary without disturbing it.
+    let mut h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let refs: Vec<_> = [1u64, 4, 5, 6].iter().map(|i| host.kernel.view(v).unwrap().msg_ref(MsgId(*i)).unwrap()).collect();
+    let p = prepare_range(&mut host, &h, 1, 1, 2, "sum of two and three", cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap();
+    host.kernel.accept(&h, &p).unwrap();
+
+    h.append("turn two".to_string());
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(out.len(), 6, "summary + four survivors + the new turn");
+    assert!(matches!(out[1], Rendered::Summary { .. }));
+    assert_eq!(out.last(), Some(&Rendered::Message { msg: MsgId(7), seq: Seq(7), content: "turn two".to_string() }));
+    for r in &refs {
+        host.kernel.validate_ref(&h, r).expect("surviving ref still resolves");
+    }
+}
+
+#[test]
+fn a_fold_prepared_before_an_append_is_rejected_and_changes_nothing() {
+    // Discriminates: a candidate planned against an older revision cannot be
+    // applied to a longer history, and the rejection leaves the commit untouched.
+    let mut h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let p = prepare_range(&mut host, &h, 1, 1, 2, "sum", cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap();
+    let before = host.kernel.state().clone();
+    h.append("late turn".to_string());
+    match host.kernel.accept(&h, &p).unwrap_err() {
+        Fault::StaleHistory { expected, found } => {
+            assert_eq!(expected, before.history_rev);
+            assert_eq!(found, h.rev());
+        }
+        other => panic!("expected StaleHistory, got {other:?}"),
+    }
+    assert_eq!(host.kernel.state(), &before);
+    assert_eq!(host.kernel.render(&h).unwrap().len(), 6, "no summary was committed and nothing was lost");
+}
+
+// ---------------------------------------------------------------------------
+// rollout loader
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rollout_parser_decodes_surrogate_pairs_and_replaces_lone_surrogates() {
+    // Discriminates: escapes decode through a real JSON reader — a surrogate pair
+    // becomes one scalar, and a lone surrogate becomes U+FFFD instead of failing
+    // (Rust strings cannot hold a lone surrogate).
+    let text = concat!(
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pair \uD83D\uDE00 lone \uD83D end"}]}}"#,
+        "\n",
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"caf\u00e9 \u0041 \"q\" \\ \/"}]}}"#,
+    );
+    let r = parse_rollout(text);
+    assert_eq!(r.items.len(), 2);
+    assert_eq!(r.items[0].text(), "pair 😀 lone \u{FFFD} end");
+    assert_eq!(r.items[1].text(), "café A \"q\" \\ /");
+}
+
+#[test]
+fn rollout_parser_skips_unknown_records() {
+    // Discriminates: every unmodelled record or payload shape is skipped without
+    // aborting the load, so a schema addition cannot crash the demo.
+    let text = concat!(
+        r#"{"type":"session_meta","payload":{"id":"x"}}"#,
+        "\n",
+        r#"{"type":"world_state","payload":{"full":true}}"#,
+        "\n",
+        r#"{"type":"response_item","payload":{"type":"reasoning","summary":[]}}"#,
+        "\n",
+        r#"{"type":"event_msg","payload":{"type":"token_count"}}"#,
+        "\n",
+        "not json at all\n",
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"kept"}]}}"#,
+    );
+    let r = parse_rollout(text);
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(r.items[0].text(), "kept");
+    assert!(r.skipped >= 3, "skipped {}", r.skipped);
+}
+
+#[test]
+fn rollout_parser_pairs_custom_tool_calls_into_groups() {
+    // Discriminates: Codex's `custom_tool_call*` shape is a real tool exchange —
+    // pairing by call_id yields one group per exchange, and an unpaired custom
+    // call becomes a group of one rather than being silently dropped.
+    let text = concat!(
+        r#"{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":{"patch":"p"}}}"#,
+        "\n",
+        r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"applied"}}"#,
+        "\n",
+        r#"{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c2","name":"shell","input":"ls"}}"#,
+        "\n",
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#,
+    );
+    let r = parse_rollout(text);
+    let built = build(&r.items);
+    assert_eq!(built.history.len(), 4, "no item was dropped");
+    let items = built.history.items();
+    assert!(items[0].group.is_some());
+    assert_eq!(items[0].group, items[1].group, "call and output share one group");
+    assert!(items[2].group.is_some(), "an unpaired custom call is still grouped");
+    assert_ne!(items[2].group, items[0].group);
+    assert!(items[3].group.is_none(), "a plain message is not grouped");
+    assert_eq!(built.ungrouped, vec!["c2".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// history changes: rewrites and reconciliation
+// ---------------------------------------------------------------------------
+
+/// Rewrite that keeps identities but changes a folded message.
+fn rewrite_message(h: &mut History, index: usize, content: &str) {
+    let mut authored: Vec<Authored> = h.carry_all();
+    authored[index] = Authored { carry: authored[index].carry, content: content.to_string(), group: authored[index].group };
+    h.rewrite(&authored).unwrap();
+}
+
+#[test]
+fn render_refuses_a_history_from_a_later_epoch() {
+    // Discriminates: an unreconciled rewrite changes the bytes inside a folded
+    // span. The kernel refuses to render rather than print a summary that no
+    // longer stands for its sources, so a host cannot forget `reconcile` and get
+    // a plausible-looking projection.
+    let mut h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    commit_range(&mut host, &h, 1, 1, 3, "the first three");
+    rewrite_message(&mut h, 2, "message 3, corrected");
+    assert_eq!(
+        host.kernel.render(&h).unwrap_err(),
+        ProjectionError::StaleEpoch { expected: acp_txn::Epoch(1), found: h.epoch() }
+    );
+}
+
+#[test]
+fn an_invalidating_rewrite_withdraws_the_summary_until_the_host_reprojects() {
+    // Discriminates: a block whose sources changed is invalidated, not rendered
+    // anyway. Its covered messages then have no accepted disposition, so the
+    // projection is refused until the host says what the model should see — no
+    // message silently disappears and no stale summary is printed.
+    let mut h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 1, 3, "the first three");
+    rewrite_message(&mut h, 2, "message 3, corrected");
+    match host.kernel.reconcile(&h) {
+        Reconciliation::Reconciled { invalidated, .. } => assert_eq!(invalidated, vec![block]),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    }
+    assert_eq!(host.kernel.render(&h).unwrap_err(), ProjectionError::Unaccounted(MsgId(2)));
+    // Re-projection: the caller folds the corrected span again, and only then does
+    // the projection exist again — with every surviving message verbatim.
+    let covered: Vec<MsgId> = h.items()[1..=3].iter().map(|m| m.id).collect();
+    let p = prepare_range(&mut host, &h, 2, 1, 3, "the corrected first three", cover_with(&h, &covered)).unwrap();
+    let fresh = match host.kernel.accept(&h, &p).unwrap() {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() },
+            Rendered::Summary {
+                block: fresh,
+                summary: "the corrected first three".to_string(),
+                covers: covered.clone(),
+                first_seq: Seq(2),
+            },
+            Rendered::Message { msg: MsgId(5), seq: Seq(5), content: "message 5".to_string() },
+            Rendered::Message { msg: MsgId(6), seq: Seq(6), content: "message 6".to_string() },
+        ]
+    );
+}
+
+#[test]
+fn a_rewrite_outside_the_folded_span_keeps_the_summary() {
+    // Discriminates: reconciliation is structural, not a blanket invalidation. A
+    // rewrite that leaves the sources untouched keeps the block, and the summary
+    // still renders at its own position in the new epoch.
+    let mut h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let block = commit_range(&mut host, &h, 1, 1, 3, "the first three");
+    rewrite_message(&mut h, 5, "message 6, corrected");
+    match host.kernel.reconcile(&h) {
+        Reconciliation::Reconciled { kept, invalidated, .. } => {
+            assert_eq!(kept, vec![block]);
+            assert!(invalidated.is_empty());
+        }
+        other => panic!("expected a reconciliation, got {other:?}"),
+    }
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(out.iter().filter(|r| matches!(r, Rendered::Summary { .. })).count(), 1);
+    assert!(out.iter().any(|r| matches!(r, Rendered::Message { content, .. } if content == "message 6, corrected")));
+}

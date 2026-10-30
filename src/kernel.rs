@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::history::{History, Message};
 use crate::{BlockId, CommitRev, Epoch, GroupId, HistoryRev, KernelRev, MsgId, ProposalId, Seq, ViewId};
 
+mod fold;
+
+pub use fold::{FoldRange, RangeError, Rendered};
+
 // ---------------------------------------------------------------------------
 // Presented views and references
 // ---------------------------------------------------------------------------
@@ -19,7 +23,7 @@ pub struct ViewItem {
 }
 
 impl ViewItem {
-    fn of(m: &Message) -> ViewItem {
+    pub(crate) fn of(m: &Message) -> ViewItem {
         ViewItem { id: m.id, seq: m.seq, content: m.content.clone(), group: m.group }
     }
 }
@@ -132,6 +136,11 @@ impl Disposition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Fold { sources: Vec<MsgRef>, children: Vec<BlockId>, summary: String, tier: u8 },
+    /// The same fold selected by explicit range endpoints. The kernel derives the
+    /// source set from the history span between them and re-checks the range-specific
+    /// rules (contiguity, group boundaries, committed overlap, summary) in the
+    /// `fold` submodule. `Op::Fold` keeps its original meaning: an explicit source list.
+    FoldRange { range: FoldRange, children: Vec<BlockId>, summary: String, tier: u8 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,8 +236,15 @@ pub enum ProjectionError {
     /// The accepted projection carries a disposition for a message outside the
     /// committed binding.
     UnboundAccounting { msg: MsgId },
+    /// Two blocks claim the same render position, so two summaries would replace
+    /// the same span.
+    DuplicateBlockPosition { first: BlockId, second: BlockId },
     /// The accepted projection is internally contradictory.
     Contradictory(MsgId),
+    /// The supplied history belongs to a later epoch than the accepted
+    /// projection, so a rewrite has not been reconciled yet. Rendering it would
+    /// print a summary for text the kernel has not re-examined.
+    StaleEpoch { expected: Epoch, found: Epoch },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,9 +305,27 @@ pub enum Fault {
     StaleHistory { expected: HistoryRev, found: HistoryRev },
     StaleKernel { expected: KernelRev, found: KernelRev },
     Ref { op: usize, index: usize, err: RefError },
+    /// A range-selected fold failed its range-specific rules.
+    Range { op: usize, err: RangeError },
     Defect(Defect),
+    /// Acceptance could not produce a complete accounting of the binding.
+    Commit(CommitError),
     Projection(ProjectionError),
     TokenReused(ProposalId),
+}
+
+/// Why a candidate cannot be committed even though its blocks resolved: the
+/// accepted projection must name every bound message exactly once. These are
+/// acceptance-stage rejections, not planning defects, and they are raised before
+/// the first state mutation so the transaction stays all-or-nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitError {
+    /// A message in the committed binding has no disposition at all.
+    UnaccountedSource(MsgId),
+    /// A disposition names a message the commit does not bind.
+    ForeignDisposition(MsgId),
+    /// Two dispositions name the same message.
+    DuplicateDisposition(MsgId),
 }
 
 /// A view can only be published over an explicit, resolvable, ascending
@@ -614,6 +648,11 @@ impl Kernel {
             return Err(Fault::StaleHistory { expected: p.history_rev, found: history.rev() });
         }
         self.check_binding(history).map_err(Fault::Bind)?;
+        // Acceptance owns the completeness of the accounting it will write. Doing
+        // this here, before `resolve` and before any mutation, means a candidate
+        // that forgets a bound message, names a foreign one or names it twice is
+        // rejected by the transaction itself and never reaches state.
+        self.check_dispositions(history, &p.dispositions)?;
 
         // Revalidate the candidate against the history as it is *now*.
         let blocks = self.resolve(history, p.base_view, &p.ops, &p.dispositions)?;
@@ -625,15 +664,16 @@ impl Kernel {
         }
 
         let mut next = self.state.next_block;
-        let mut ids = Vec::with_capacity(blocks.len());
-        for b in &blocks {
-            let id = BlockId(next);
+        let ids: Vec<BlockId> = (0..blocks.len() as u64).map(|i| BlockId(next + i)).collect();
+        // Build the accounting the commit will record *before* touching state, so a
+        // rejection here cannot leave a half-applied commit behind.
+        let accounting = self.account_commit(history, &p.dispositions, &ids);
+        for (b, id) in blocks.iter().zip(ids.iter()) {
             next += 1;
             self.state.blocks.insert(
-                id,
-                Block { id, epoch: b.epoch, tier: b.tier, summary: b.summary.clone(), sources: b.sources.clone(), children: b.children.clone() },
+                *id,
+                Block { id: *id, epoch: b.epoch, tier: b.tier, summary: b.summary.clone(), sources: b.sources.clone(), children: b.children.clone() },
             );
-            ids.push(id);
         }
         self.state.next_block = next;
         self.state.kernel_rev = self.state.kernel_rev.next();
@@ -643,17 +683,6 @@ impl Kernel {
         // Record the accepted disposition of every bound message, so the current
         // projection is explicit state rather than something a reader has to
         // infer from the proposal history.
-        let mut accounting: BTreeMap<MsgId, Accounted> = BTreeMap::new();
-        for d in &p.dispositions {
-            accounting.insert(
-                d.msg,
-                Accounted {
-                    retain: d.retain,
-                    cover: d.cover.and_then(|index| ids.get(index).copied()),
-                    omit: d.omit,
-                },
-            );
-        }
         self.state.accounting = accounting;
         self.state.applied.insert(p.id, Applied { commit_rev: self.state.commit_rev, proposal: p.clone() });
         debug_assert!(self.state.validate_provenance().is_ok());
@@ -664,6 +693,42 @@ impl Kernel {
             commit_rev: self.state.commit_rev,
             blocks: ids,
         })
+    }
+
+    /// Every bound message has exactly one disposition, and no disposition names a
+    /// message outside the binding. Declared as a set condition so it can run
+    /// before block ids exist, and therefore before `resolve` allocates anything.
+    fn check_dispositions(&self, history: &History, dispositions: &[Disposition]) -> Result<(), Fault> {
+        let bound: BTreeSet<MsgId> = history.items().iter().map(|m| m.id).collect();
+        let mut seen: BTreeSet<MsgId> = BTreeSet::new();
+        for d in dispositions {
+            if !bound.contains(&d.msg) {
+                return Err(Fault::Commit(CommitError::ForeignDisposition(d.msg)));
+            }
+            if !seen.insert(d.msg) {
+                return Err(Fault::Commit(CommitError::DuplicateDisposition(d.msg)));
+            }
+        }
+        for m in history.items() {
+            if !seen.contains(&m.id) {
+                return Err(Fault::Commit(CommitError::UnaccountedSource(m.id)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Turn validated dispositions into the accounting the commit records. Cover
+    /// indices are checked against `ids` rather than ignored: a cover that names no
+    /// block of this commit must not silently become an uncovered message.
+    fn account_commit(&self, history: &History, dispositions: &[Disposition], ids: &[BlockId]) -> BTreeMap<MsgId, Accounted> {
+        let mut accounting: BTreeMap<MsgId, Accounted> = BTreeMap::new();
+        for d in dispositions {
+            let cover = d.cover.and_then(|index| ids.get(index).copied());
+            debug_assert!(d.cover.is_none() || cover.is_some(), "cover index out of range survived validation");
+            accounting.insert(d.msg, Accounted { retain: d.retain, cover, omit: d.omit });
+        }
+        debug_assert_eq!(accounting.len(), history.items().len(), "commit accounting is not one-to-one with the binding");
+        accounting
     }
 
     /// Explicit rewrite reconciliation. A block survives only if every source
@@ -785,54 +850,75 @@ impl Kernel {
             return Err(Fault::Defect(Defect::BaseViewEpoch { view: view.epoch, history: history.epoch() }));
         }
 
-        let mut pending: Vec<PendingBlock> = Vec::new();
+        let mut pending: Vec<PendingBlock> = Vec::with_capacity(ops.len());
         for (oi, op) in ops.iter().enumerate() {
-            let Op::Fold { sources, children, summary, tier } = op;
-            if sources.is_empty() {
-                return Err(Fault::Defect(Defect::EmptySources { op: oi }));
-            }
-            let mut items: Vec<ViewItem> = Vec::with_capacity(sources.len());
-            for (ri, r) in sources.iter().enumerate() {
-                self.validate_ref(history, r).map_err(|err| Fault::Ref { op: oi, index: ri, err })?;
-                let m = match history.get(r.id) {
-                    Some(m) => m,
-                    None => return Err(Fault::Ref { op: oi, index: ri, err: RefError::UnknownIdentity(r.id) }),
-                };
-                if items.last().map(|p: &ViewItem| p.seq >= m.seq).unwrap_or(false) {
-                    return Err(Fault::Defect(Defect::SourceOrder { op: oi }));
+            pending.push(match op {
+                Op::Fold { sources, children, summary, tier } => {
+                    self.resolve_fold(history, oi, sources, children, summary, *tier)?
                 }
-                items.push(ViewItem::of(m));
-            }
-            for c in children {
-                match self.state.blocks.get(c) {
-                    Some(b) if b.epoch == history.epoch() => {}
-                    Some(b) => {
-                        return Err(Fault::Defect(Defect::ForeignDependency { op: oi, dependency: *c, epoch: b.epoch }))
-                    }
-                    None => return Err(Fault::Defect(Defect::MissingDependency { op: oi, missing: *c })),
+                Op::FoldRange { range, children, summary, tier } => {
+                    self.expand_range(history, oi, range, children, summary, *tier, dispositions)?
                 }
-            }
-            let covered: BTreeSet<MsgId> = items.iter().map(|i| i.id).collect();
-            for s in &items {
-                if let Some(g) = s.group {
-                    for m in history.members(g) {
-                        if !covered.contains(&m.id) {
-                            return Err(Fault::Defect(Defect::GroupSplit { op: oi, group: g, missing: m.id }));
-                        }
-                    }
-                }
-            }
-            pending.push(PendingBlock {
-                epoch: history.epoch(),
-                tier: *tier,
-                summary: summary.clone(),
-                sources: items,
-                children: children.clone(),
             });
         }
 
         self.check_accounting(history, &pending, dispositions).map_err(Fault::Defect)?;
         Ok(pending)
+    }
+
+    /// One explicit-source fold: exact refs, ascending order, whole groups, and
+    /// dependencies that resolve in this epoch.
+    fn resolve_fold(
+        &self,
+        history: &History,
+        oi: usize,
+        sources: &[MsgRef],
+        children: &[BlockId],
+        summary: &str,
+        tier: u8,
+    ) -> Result<PendingBlock, Fault> {
+        if sources.is_empty() {
+            return Err(Fault::Defect(Defect::EmptySources { op: oi }));
+        }
+        let mut items: Vec<ViewItem> = Vec::with_capacity(sources.len());
+        for (ri, r) in sources.iter().enumerate() {
+            self.validate_ref(history, r).map_err(|err| Fault::Ref { op: oi, index: ri, err })?;
+            let m = match history.get(r.id) {
+                Some(m) => m,
+                None => return Err(Fault::Ref { op: oi, index: ri, err: RefError::UnknownIdentity(r.id) }),
+            };
+            if items.last().map(|p: &ViewItem| p.seq >= m.seq).unwrap_or(false) {
+                return Err(Fault::Defect(Defect::SourceOrder { op: oi }));
+            }
+            items.push(ViewItem::of(m));
+        }
+        self.check_children(history, oi, children)?;
+        let covered: BTreeSet<MsgId> = items.iter().map(|i| i.id).collect();
+        for s in &items {
+            if let Some(g) = s.group {
+                for m in history.members(g) {
+                    if !covered.contains(&m.id) {
+                        return Err(Fault::Defect(Defect::GroupSplit { op: oi, group: g, missing: m.id }));
+                    }
+                }
+            }
+        }
+        Ok(PendingBlock { epoch: history.epoch(), tier, summary: summary.to_string(), sources: items, children: children.to_vec() })
+    }
+
+    /// Consumed blocks must exist in this epoch: provenance never crosses an epoch
+    /// boundary implicitly.
+    fn check_children(&self, history: &History, oi: usize, children: &[BlockId]) -> Result<(), Fault> {
+        for c in children {
+            match self.state.blocks.get(c) {
+                Some(b) if b.epoch == history.epoch() => {}
+                Some(b) => {
+                    return Err(Fault::Defect(Defect::ForeignDependency { op: oi, dependency: *c, epoch: b.epoch }))
+                }
+                None => return Err(Fault::Defect(Defect::MissingDependency { op: oi, missing: *c })),
+            }
+        }
+        Ok(())
     }
 
     fn check_accounting(

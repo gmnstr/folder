@@ -36,7 +36,7 @@ run_mutant() { # name file marker replacement
   esc=${esc//&/\\&}
   sed -i "${line}s|.*|${esc}|" "src/${file}"
   local out
-  out=$(cargo test --test conformance 2>&1)
+  out=$(cargo test --test conformance --test slice 2>&1)
   if echo "$out" | grep -q "could not compile\|^error\[E"; then
     echo "MUTANT $name: did not compile"
     echo "$out" | grep -E "^error" | head -3
@@ -84,7 +84,8 @@ run_mutant "M15-load-accepts-dangling-cover" kernel.rs \
 run_mutant "M20-reconcile-forgets-accounting" kernel.rs \
   'if !next.retain && next.cover.is_none() && next.omit.is_none() {' '            if true {'
 run_mutant "M21-accept-drops-coverage-accounting" kernel.rs \
-  'cover: d.cover.and_then(|index| ids.get(index).copied()),' '                    cover: None,'
+  '            accounting.insert(d.msg, Accounted { retain: d.retain, cover, omit: d.omit });' \
+  '            accounting.insert(d.msg, Accounted { retain: d.retain, cover: None, omit: d.omit });'
 
 # --- journal.rs: durability, crash recovery ----------------------------------
 run_mutant "M10-payload-commit-mismatch-ok" journal.rs \
@@ -112,6 +113,21 @@ run_mutant "M26-recover-skips-binding-check" journal.rs \
   'kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
   '        let _ = &history;'
 
+# --- kernel/fold.rs + acceptance: range rules, accounting, epochs -------------
+run_mutant "M27-ignore-range-coverage" kernel/fold.rs \
+  '        if !named {' '        if false {'
+run_mutant "M28-ignore-range-groups" kernel/fold.rs \
+  '                if inside.contains(&member.id) {' '                if true {'
+run_mutant "M29-ignore-summary-is-source" kernel/fold.rs \
+  '    if summary == joined {' '    if false {'
+run_mutant "M30-ignore-range-overlap" kernel/fold.rs \
+  '            if let Some(block) = self.state.accounting.get(&m.id).and_then(|a| a.cover) {' \
+  '            if let Some(block) = None::<BlockId> {'
+run_mutant "M31-ignore-stale-epoch" kernel/fold.rs \
+  '        if history.epoch() != self.state.epoch {' '        if false {'
+run_mutant "M32-commit-skips-dispositions" kernel.rs \
+  '        self.check_dispositions(history, &p.dispositions)?;' '        // mutant: dispositions are not checked'
+
 restore
 echo "--- restored ---"
-cargo test --test conformance 2>&1 | grep -E "^test result:"
+cargo test --test conformance --test slice 2>&1 | grep -E "^test result:"
