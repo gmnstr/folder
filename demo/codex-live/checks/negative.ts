@@ -168,6 +168,14 @@ async function startStack(name: string, opts: StackOpts): Promise<Stack> {
   });
   children.push(proxy);
   const stack: Stack = { dir, mockRecords, mockPort, proxyPort, children };
+  // Wait for the upstream before the proxy: the proxy binds its own port in a
+  // few milliseconds and would happily answer /healthz while a request to the
+  // mock is still a connection refusal — which surfaces as a header-less 500
+  // and looks exactly like a proxy defect.
+  if (!(await waitHealthy(mockPort))) {
+    stop(stack);
+    throw new Error(`stack ${name}: the mock upstream did not come up on ${mockPort}`);
+  }
   if (!(await waitHealthy(proxyPort))) {
     const why = await new Response(proxy.stderr as ReadableStream).text();
     stop(stack);
@@ -188,6 +196,17 @@ async function post(port: number, body: any, headers: Record<string, string> = {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
+  });
+  return { status: res.status, header: res.headers.get("x-acp-projection"), text: await res.text() };
+}
+
+// The same POST with bytes the proxy cannot parse — a truncated JSON object is
+// what a client sees when its own serialisation breaks mid-write.
+async function postRaw(port: number, body: string): Promise<Reply> {
+  const res = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
   });
   return { status: res.status, header: res.headers.get("x-acp-projection"), text: await res.text() };
 }
@@ -473,10 +492,83 @@ async function case11(): Promise<void> {
   }
 }
 
+// -------------------------------------------------------------------- case 12/14
+// Once a projection is committed, a body the proxy cannot project would drop it
+// on the floor, so the only safe answer is a labelled 502 and no upstream
+// request. Both unsupported kinds have that shape; only the body and the reason
+// recorded in the meta differ, so they share one driver.
+async function unsupportedAfterCommit(tag: string, name: string, reason: string, send: (port: number) => Promise<Reply>): Promise<void> {
+  const stack = await startStack(name, { steps: [projection2()], control: { rules: [FOLD_RULE] }, onError: "passthrough" });
+  try {
+    const first = await post(stack.proxyPort, turnBody(["purple-lantern-77 first question", "second question"]));
+    check(first.status === 200 && first.header === "ok:1:2", `${tag}: the fold committed first (${first.status} ${first.header})`);
+    const reply = await send(stack.proxyPort);
+    const meta = metaAt(stack.dir, 2);
+    check(reply.status === 502, `${tag}: HTTP 502 (${reply.status})`);
+    check(reply.header === "failed:unsupported_body", `${tag}: header failed:unsupported_body (${reply.header})`);
+    check(meta?.reason === reason, `${tag}: meta reason ${reason} (${meta?.reason})`);
+    check(meta?.path === "fail-closed", `${tag}: meta path fail-closed (${meta?.path})`);
+    check(mockCount(stack) === 1, `${tag}: the model was not asked again (${mockCount(stack)})`);
+    check(existsSync(join(stack.dir, "requests", "002-before.json")), `${tag}: the raw body is still recorded`);
+  } finally {
+    stop(stack);
+  }
+}
+
+function case12(): Promise<void> {
+  return unsupportedAfterCommit("case12 no input[] after a commit fails closed", "c12", "no_input", (port) =>
+    post(port, { model: "mock-model", stream: false }),
+  );
+}
+
+function case14(): Promise<void> {
+  return unsupportedAfterCommit("case14 a non-JSON body after a commit fails closed", "c14", "not_json", (port) => postRaw(port, "{"));
+}
+
+// The control that pins the pre-commit path: nothing is committed, so an
+// unprojectable body is forwarded unchanged — but loudly labelled, recorded, and
+// with the same verdict, so a client can tell "your body was not projected" from
+// "your body was projected".
+async function case13(): Promise<void> {
+  const tag = "case13 an unsupported body before any commit is a labelled passthrough";
+  const body = { model: "mock-model", stream: false };
+  const stack = await startStack("c13", { steps: [], control: { rules: [] }, onError: "passthrough" });
+  try {
+    const reply = await post(stack.proxyPort, body);
+    const meta = metaAt(stack.dir, 1);
+    check(reply.status === 200, `${tag}: HTTP 200 (${reply.status})`);
+    check(reply.header === "failed:unsupported_body", `${tag}: header failed:unsupported_body (${reply.header})`);
+    check(meta?.path === "passthrough" && meta?.reason === "no_input", `${tag}: meta passthrough/no_input (${meta?.path}/${meta?.reason})`);
+    check(Bun.deepEquals(mockRecord(stack, 1), body), `${tag}: the upstream got the body unchanged`);
+    check(mockCount(stack) === 1, `${tag}: the model was asked once (${mockCount(stack)})`);
+  } finally {
+    stop(stack);
+  }
+}
+
+// `ON_ERROR=fail` promises the caller's raw log never reaches the model. An
+// unprojectable body is exactly that log, so the switch has to hold before any
+// commit too — otherwise case13's passthrough would be an unconditional bypass
+// that only `passthrough` mode should ever grant.
+async function case15(): Promise<void> {
+  const tag = "case15 ON_ERROR=fail refuses an unprojectable body before a commit";
+  const stack = await startStack("c15", { steps: [], control: { rules: [] }, onError: "fail" });
+  try {
+    const reply = await post(stack.proxyPort, { model: "mock-model", stream: false });
+    const meta = metaAt(stack.dir, 1);
+    check(reply.status === 502, `${tag}: HTTP 502 (${reply.status})`);
+    check(reply.header === "failed:unsupported_body", `${tag}: header failed:unsupported_body (${reply.header})`);
+    check(meta?.path === "fail-closed" && meta?.reason === "no_input", `${tag}: meta fail-closed/no_input (${meta?.path}/${meta?.reason})`);
+    check(mockCount(stack) === 0, `${tag}: the model was not asked (${mockCount(stack)})`);
+  } finally {
+    stop(stack);
+  }
+}
+
 // --------------------------------------------------------------------- main
 async function main(): Promise<void> {
   mkdirSync(BASE, { recursive: true });
-  const cases = [case1, case2, case3, case4, case5, case6, case7, case8, case9, case10, case11];
+  const cases = [case1, case2, case3, case4, case5, case6, case7, case8, case9, case10, case11, case12, case13, case14, case15];
   for (const c of cases) {
     try {
       await c();

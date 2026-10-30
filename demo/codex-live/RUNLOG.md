@@ -544,3 +544,125 @@ Getting there took three harness fixes, none of them in the kernel:
 
 The refusal path in those two aborted attempts is the same code the negative suite pins: the
 proxy did not fall back to an unprojected body, and it said which class of failure it was.
+
+## 13. The body it could not read, and the sandbox the model gets
+
+Two holes left by `51c59be`. Neither is in the kernel; the kernel was not touched.
+
+**The body it could not read.** `parseRequestBody` returned the caller's bytes untouched when
+the body was not JSON or carried no `input[]`, and `handleResponses` forwarded that result with
+no header and no thought for `kernelMayHoldProjection`. Before a fold that is defensible —
+nothing is committed, so there is no projection to drop, and `passthrough` mode forwards it
+with a label. After one it is the same mistake the proxy already refuses for service failures:
+the committed projection is silently discarded and the model is handed the raw log the kernel
+had replaced, with nothing on the wire to say so.
+The mock cannot show the damage (`ack <word>` either way), which is why this survived.
+
+The fix adds a fourth failure-shaped verdict, `failed:unsupported_body`, with
+`path` and a `reason` of `not_json` or `no_input` in the meta record:
+
+```sh
+$ bun checks/negative.ts                       # current tree
+PASS case12 no input[] after a commit fails closed: HTTP 502 (502)
+PASS case12 no input[] after a commit fails closed: the model was not asked again (1)
+PASS case13 an unsupported body before any commit is a labelled passthrough: HTTP 200 (200)
+PASS case14 a non-JSON body after a commit fails closed: meta reason not_json (not_json)
+PASS case15 ON_ERROR=fail refuses an unprojectable body before a commit: HTTP 502 (502)
+… 73 PASS, 0 FAIL, exit 0
+
+$ PROXY_TS=/tmp/work/proxy-before.ts bun checks/negative.ts     # proxy.ts as of 51c59be
+FAIL case12 no input[] after a commit fails closed: HTTP 502 (200)
+FAIL case12 no input[] after a commit fails closed: header failed:unsupported_body (null)
+FAIL case12 no input[] after a commit fails closed: the model was not asked again (2)
+FAIL case14 a non-JSON body after a commit fails closed: HTTP 502 (200)
+FAIL case15 ON_ERROR=fail refuses an unprojectable body before a commit: HTTP 502 (200)
+… 16 FAIL, exit 1
+```
+
+`(2)` is the hole in one number: the old proxy asked the model a second time, through a body
+the kernel had already replaced. `case13` is the control that keeps the surgery honest — the
+pre-commit path still forwards in `passthrough` mode, `case13`'s status and mock count pass on
+both proxies; only its two labelling assertions fail on the old one, because the label did not
+exist yet. `case15` pins that the forwarding is a `passthrough`-mode concession and not an
+unconditional one: under `PROXY_ON_ERROR=fail` the same body is refused before any commit,
+because `fail` means the caller's raw log never reaches the model.
+
+**The sandbox the model gets.** `run.sh` wrote `sandbox_mode = "danger-full-access"` and
+`approval_policy = "never"` unconditionally. With `REAL_MODEL` set, that is a real provider's
+model running arbitrary commands with this process's environment — which holds
+`REAL_UPSTREAM_KEY` / `OPENROUTER_API_KEY` — in reach. Real mode now writes
+`sandbox_mode = "read-only"`, keeps `approval_policy = "never"` (a non-interactive run cannot
+answer a prompt, so the sandbox is the boundary), and adds
+`[shell_environment_policy] inherit = "none"`. Mock mode is unchanged on purpose: the
+`tool`/`tool-fold`/`tool-split` scenarios execute a scripted `exec_command`, and
+`20261030-194856-tool-fold/logs/turn2.out` (`6-7`, made with this tree) still shows it —
+`"command":"/bin/bash -lc 'echo mock-tool-ok'"`, `"aggregated_output":"mock-tool-ok\n"`,
+`exit_code:0`.
+
+The seam that makes this testable is `ACP_PRINT_CODEX_CONFIG=1`: `run.sh` prints the config it
+would write and exits before the codex check, the cargo build and the run directory, so the
+assertion needs neither codex nor cargo:
+
+```sh
+$ bun checks/modes.ts
+PASS real mode: sandbox_mode is read-only
+PASS real mode: spawned commands inherit no environment
+PASS mock mode: sandbox_mode is unchanged at danger-full-access
+PASS config seam: printing the config creates no run directory (9 -> 9)
+… 12 PASS, exit 0
+
+$ RUN_SH=/tmp/work/run-before.sh bun checks/modes.ts      # run.sh as of 51c59be
+FAIL real mode: run.sh prints the config and exits 0 (1)
+…
+exit 1
+```
+
+**The real run, after the restriction.**
+
+```sh
+$ cd /tmp/work/acp-mock/demo/codex-live         # full-repo relocation; a lone demo/ breaks the cargo path dep
+$ REAL_MODEL=openai/gpt-4o-mini SCENARIO=folds bash run.sh
+== run 20261030-193748-folds ==
+turn turn1 exit=0 … turn turn5-after-refusal exit=0
+== RUN OK: 20261030-193748-folds ==
+```
+
+5 requests, 19/19 assertions, verdicts `ok, ok, ok, warned:fold_refused, ok`, and
+`codex-home/config.toml` in that run says `sandbox_mode = "read-only"` with
+`[shell_environment_policy] inherit = "none"`. Turns 3, 4 and 5 — after the fold committed,
+through the refused fold, after the refusal — were each answered by the model. The answers are
+vague: *"I need a bit more context to assist you effectively…"*. That is the honest reading of
+this run rather than a defect: turn 1 asked the model to remember `purple-lantern-77`, that
+phrase sits in the folded block, and the fold replaces the block's text with a summary of what
+was folded. What the run shows is that a *conversation* continues through the committed
+projection; not that a folded detail is recoverable.
+
+**The evidence, sanitized.** `evidence/20261030-193748-folds/` is a copy of that run's
+`control.json`, `requests/`, `logs/` and `retry/` — 600 KB, 38 files. `codex-home/` (130 MB in
+the source run, and the one file that names the provider key) and `bin/` are not staged. The
+directory has its own `README.md` saying which files show the post-fold continuation, the
+model's answer text, and that the key was never recorded. `bun checks/sanitize.ts` walks every
+staged file and fails on the API-key prefix, a credential scheme, an authorization header, the
+three upstream-key variables, `env_key`, and base64-shaped runs of 32+ characters:
+
+```sh
+$ bun checks/sanitize.ts
+PASS 20261030-193748-folds: 38 file(s) scanned, 0 finding(s)
+PASS 20261030-194856-tool-fold: 41 file(s) scanned, 0 finding(s)
+… all 9 run directories PASS, exit 0
+```
+
+Two things about that scan are deliberate. It never compares against the live key — reading the
+secret to search for it is the mistake it exists to catch — so it is a shape guard, not a
+proof: a lowercase-only hex secret would pass. And the long-run rule counts only unbroken
+base64-alphabet runs that mix case with digits; Codex's ids carry `-` or `_` and its paths `/`,
+so a naive 32-character regex does not fire on the 246 legitimate tokens in a single real
+request body, which is what it did on the first attempt.
+
+**What this does not prove.** The sandbox is a Codex setting in a generated file, not a
+property of the proxy: the proxy inspects conversations, not capabilities. A caller who does
+not run through `run.sh`'s config keeps whatever posture it was given. The `tool` scenarios
+therefore still exercise `danger-full-access` by design, and the real-mode run exercises a
+model that answers text — no evidence here shows a real model *attempting* a tool call under
+the read-only sandbox, because `openai/gpt-4o-mini` did not attempt one.
+

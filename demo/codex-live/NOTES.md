@@ -21,22 +21,25 @@ mock:18002  (Bun)  ── valid Responses SSE, "ack N"
 | file | LOC | what it is |
 |---|---|---|
 | `project/src/main.rs` | 548 | `acp-project`: long-lived NDJSON service over the kernel (`Host` + `History` in memory across turns) |
-| `proxy/proxy.ts` | 515 | Bun HTTP shim on `POST /v1/responses`; owns the item mapping, the caller's fold rules and the verdict taxonomy |
+| `proxy/proxy.ts` | 540 | Bun HTTP shim on `POST /v1/responses`; owns the item mapping, the caller's fold rules and the verdict taxonomy |
 | `mock/mock.ts` | 141 | Bun SSE upstream; answers per request ordinal, optional tool call |
-| `run.sh` | 219 | builds, boots the stack, runs five `codex exec` turns, asserts the scenario, exits nonzero on any failure |
+| `run.sh` | 310 | builds, boots the stack, runs five `codex exec` turns, asserts the scenario, exits nonzero on any failure |
 | `retry-check.sh` | 41 | retry determinism, without codex or the proxy; self-locating, exits on the assertion result |
 | `checks/verify.ts` | 233 | the assertions themselves: `retry <dir>` and `scenario <runDir> <scenario>` |
-| `checks/negative.ts` | 391 | the failure taxonomy, real proxy + real mock against a scripted kernel |
+| `checks/negative.ts` | 563 | the failure taxonomy, real proxy + real mock against a scripted kernel |
+| `checks/modes.ts` | 106 | the Codex config `run.sh` writes, printed per mode and asserted without codex or cargo |
+| `checks/sanitize.ts` | 145 | staged evidence, walked and failed on credential shapes |
 | `checks/fake-project.sh` | 27 | that scripted NDJSON kernel, one step file per request |
 
-**2115 LOC total**, of which ~40 % is comments and evidence plumbing. The line counts grew when
+**2654 LOC total**, of which ~40 % is comments and evidence plumbing. The line counts grew when
 each of the two big functions was split into named steps of one job each — `main.rs` now reads
 `turn_inner` (receive → reconcile → plan → project → answer) over `reconcile`, `check_prefix`,
 `append_remainder`, `fold_from_request`, `render_projected` and `apply_fold`/`record_fold`, and
 `proxy.ts` reads `fetch` → `handleResponses` over `matchFold`, `projectTurn`, `alignmentReason`
-/`alignIds`, `rebuildItems`, `spliceProjection` and `finishProjection`, with the two failure
-paths in `failProjection` and `mismatchProjection`. No behaviour changed; the re-run
-numbers below are the pre-split ones. The kernel itself is
+/`alignIds`, `rebuildItems`, `spliceProjection` and `finishProjection`, with the three failure
+paths in `failProjection`, `mismatchProjection` and `unsupportedBody`. No behaviour changed; the
+re-run numbers below are the pre-split ones, and the counts that moved since are the ones this
+change touched. The kernel itself is
 consumed as a path dependency (`vendor/acp-kernel`, a copy of `acp-rust` @ `e09f53d`) and was
 not modified.
 
@@ -183,7 +186,7 @@ projection unchanged`, `003-after.json` is byte-identical to `003-before.json`, 
 never a failed turn. This is the group rule doing real work: without the declared group the same
 span would have folded a call away from its own result.
 
-### Failure classes are three, not one
+### Failure classes are four, not one
 
 Both negative runs above end in the same shape — a `warning` on a projection the kernel still
 stands behind — and it took a second look to notice that the proxy had been treating three
@@ -208,7 +211,26 @@ survives the failed request, the client's retry is answered from the committed p
 projection exists there is no committed state to lose, so `PROXY_ON_ERROR=passthrough` may
 forward the raw body — but the header still reads `failed:service_call_failed`, the meta carries
 `path:"passthrough"`, and the proxy logs a `DEGRADED` line instead of pretending it projected
-(case 6). That is the single remaining unlabelled-by-omission path, and it is now labelled.
+(case 6). That is a labelled degradation, not an unlabelled one.
+
+**A body the proxy cannot read is the fourth class, and it was the one unguarded.** Not JSON, or
+no `input[]`: there is nothing to project, so `parseRequestBody` hands the caller's bytes back —
+and until now `handleResponses` forwarded them with no header and no look at
+`kernelMayHoldProjection`. After a committed fold that silently drops the projection and
+restores the raw log the kernel had replaced, which is the same defect the service-failure path
+already refuses. The verdict is one name for both shapes, `failed:unsupported_body`, with
+`reason` `not_json` or `no_input`: 502 and `path:"fail-closed"` once a projection may be
+committed (cases 12, 14 — the mock is not asked again), a labelled 200 with
+`path:"passthrough"` before it (case 13, and only under `PROXY_ON_ERROR=passthrough`: `fail`
+refuses the unprojectable body before any commit too, case 15). The case that discriminates is not the 502 — it is the
+mock count: the old proxy answered 200 and asked the model a second time through a body the
+kernel had already replaced.
+
+**The sandbox is not part of this taxonomy.** The proxy sees conversations; what the model may
+*do* is Codex's `sandbox_mode`. In `REAL_MODEL` mode `run.sh` now writes `read-only` with
+`[shell_environment_policy] inherit = "none"`, because the environment it would otherwise
+inherit holds the upstream key; mock mode keeps `danger-full-access` for the scripted
+`exec_command` in the tool scenarios (`checks/modes.ts` asserts both).
 
 One limit stays, and it is a property of the seam rather than of this proxy: alignment binds ids
 to *positions*, not to content. A kernel that renumbered consistently — `[100,101]` naming the
@@ -288,9 +310,10 @@ The four ignored frames can be dropped: a stream of `response.created` + `output
   automatic policy, no tiers, no nudges. That is the brief, and it is all the service implements.
 - **The negative cases do not all end the same way.** A fold refusal arrives as a `warning` on a
   valid projection and the committed projection is forwarded unchanged; once anything may have
-  been committed, a service failure or an alignment mismatch is a 502 and the raw log is never
-  forwarded. Only a first request that carries no fold may be passed through — and it is still
-  labelled `failed:<kind>`. See "Failure classes are three, not one".
+  been committed, a service failure, an alignment mismatch or a body the proxy cannot project is
+  a 502 and the raw log is never forwarded. Only a request that arrives while nothing is
+  committed may be passed through — and it is still labelled `failed:<kind>`. See "Failure
+  classes are four, not one".
 - **Ports 18001/18002 and `CODEX_HOME=/tmp/acp-live/codex-home`** are fixed; a crashed run leaves
   them held unless `run.sh` reclaims them (it does, via `ss -ltnp`, because `fuser` is absent).
 

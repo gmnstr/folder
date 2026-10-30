@@ -1,0 +1,19 @@
+PASS exits.log records 5 codex turns (5)
+PASS every codex turn exited 0
+PASS folds sent 5 requests (5)
+PASS request 1 verdict ok (ok)
+PASS request 2 verdict ok (ok)
+PASS request 3 verdict ok (ok)
+PASS request 4 verdict warned:fold_refused (warned:fold_refused)
+PASS request 5 verdict ok (ok)
+PASS turn 1 carries no fold and no block
+PASS turn 2 carries the fold and no warning
+PASS turn 2 has block [1] ([1])
+PASS turn 2 projection is shorter than the conversation
+PASS 002-after carries the block-1 summary
+PASS 002-after has no folded text (purple-lantern-77)
+PASS turns 3 and 5 keep block [1] and stay ok
+PASS turn 4 asked for a fold and was refused
+PASS turn 4 verdict warned:fold_refused (warned:fold_refused)
+PASS 004-after still carries the committed summary
+PASS 004-after is shorter than 004-before

@@ -27,20 +27,32 @@ codex exec ──POST /v1/responses──▶ proxy (Bun) ──NDJSON──▶ a
 | `mock/` | A local Responses-API server emitting valid SSE. It produces canned acknowledgements: this demonstrates the *projection*, not model behaviour. |
 | `run.sh` | Starts the stack, runs five turns in one session, collects evidence, and exits nonzero if any turn, the retry check or the scenario assertions failed. Scenarios: `folds` (default), `tool-fold`, `tool-split`, `tool`. |
 | `retry-check.sh` | Re-POSTs an identical body to prove the fold decision is content-deterministic. Self-locating: it drives `$ROOT/bin/acp-project` (where `run.sh` installs it, defeat with `ACP_PROJECT_BIN`) and exits nonzero when an assertion fails. |
-| `checks/` | The assertions, in Bun. `verify.ts` answers one question per subcommand — `retry` and `scenario <runDir> <scenario>`; `fake-project.sh` is a scripted NDJSON kernel; `negative.ts` drives the real proxy and mock against it to separate the three failure classes. |
+| `checks/` | The assertions, in Bun. `verify.ts` answers one question per subcommand — `retry` and `scenario <runDir> <scenario>`; `fake-project.sh` is a scripted NDJSON kernel; `negative.ts` drives the real proxy and mock against it to separate the failure classes; `modes.ts` prints the Codex config `run.sh` would write and asserts what the sandbox is per mode; `sanitize.ts` walks staged evidence and fails on credential shapes. |
 | `NOTES.md` | What the machinery actually needed, protocol facts, and the limits. |
 | `RUNLOG.md` | The commands as they were run, failures included. |
-| `evidence/` | Recorded request bodies and logs from four runs; see `evidence/README.md`. |
+| `evidence/` | Recorded request bodies and logs; see `evidence/README.md`. |
 
-## Three verdicts, one header
+## Five header shapes, three of them failure-shaped
 
-Every `/v1/responses` rewrite says what happened in `x-acp-projection`: `ok:<blocks>:<len>`
-means the projection was applied, `warned:fold_refused:<blocks>:<len>` means the kernel
-refused the fold and the projection it still stands behind was forwarded anyway, and
-`failed:<kind>` / `mismatch:alignment` mean the kernel produced nothing usable. The last
-two fail closed with a 502: once a projection may be committed, forwarding the caller's
-raw log would hand the model a conversation the kernel has already replaced, so the only
-labelled passthrough left is a service failure on a first request that carries no fold.
+Every `/v1/responses` rewrite says what happened in `x-acp-projection`:
+
+| header | meaning |
+|---|---|
+| `ok:<blocks>:<len>` | the projection was applied |
+| `warned:fold_refused:<blocks>:<len>` | the kernel refused the fold; the projection it still stands behind was forwarded |
+| `failed:<kind>` | the kernel produced nothing usable (a service failure, a dead transport) |
+| `failed:unsupported_body` | the body was not JSON, or carried no `input[]`, so there was nothing to project |
+| `mismatch:alignment` | the projection did not align with the conversation that was sent |
+
+Once a projection may be committed, forwarding the caller's raw log would hand the model a
+conversation the kernel has already replaced, so `mismatch:alignment` always fails closed
+(502, nothing forwarded) and the two `failed:` families fail closed from that point on. What
+can still pass through is narrow and loud: a `failed:<kind>` service failure, or a
+`failed:unsupported_body`, on a request that arrives while no projection is committed — and
+only in `PROXY_ON_ERROR=passthrough` mode (the default). Both answer 200 with the header set, a
+meta record whose `path` is `"passthrough"`, and the raw body on disk; under `fail`, both are
+refused with 502 and `path:"fail-closed"`. After a commit, the same two families answer 502 with
+`path:"fail-closed"` and no upstream request at all.
 
 ## What the recorded runs show
 
@@ -64,7 +76,16 @@ labelled passthrough left is a service failure on a first request that carries n
   same 5 requests, same verdicts (`ok, ok, ok, warned:fold_refused, ok`), 19/19 assertions, and
   turn 1's assistant text is the model's own — *"Got it! I've noted the phrase
   \"purple-lantern-77.\" What would you like to do next?"* The proxy's `authorization` is
-  replaced by `PROXY_UPSTREAM_KEY` on the way out and never recorded.
+  replaced by `PROXY_UPSTREAM_KEY` on the way out and never recorded. That run predates the
+  read-only sandbox below.
+- **A real model continued through the committed projection.**
+  `evidence/20261030-193748-folds` repeats it after the sandbox restriction with
+  `sandbox_mode = "read-only"`: turns 3, 4 and 5 — after the fold committed, through the
+  refused fold, and after it — were each answered by the model, from the projected body
+  rather than the raw log. Its answers there are vague ("I need a bit more context…"), which
+  is the honest reading: the phrase it was asked to remember sits inside the folded block, and
+  the fold replaces the text with a summary of what was folded. The evidence directory says
+  which files show the continuation and that the key was never recorded.
 
 ## What it does not show
 
@@ -82,6 +103,10 @@ labelled passthrough left is a service failure on a first request that carries n
   adjacent, so the shim pairs them that way; a non-adjacent pair would stay ungrouped and
   be foldable separately. Hosting owns grouping, so this is a shim limit, not a kernel one.
 - **Untested item kinds:** `reasoning`, `custom_tool_call`, images, multi-session.
+- **The sandbox is a Codex setting, not a proxy guarantee.** In `REAL_MODEL` mode the run
+  writes `read-only` and an uninherited environment, and that is what the evidence run ran
+  under; but the proxy inspects conversations, not capabilities, so anything that does not go
+  through `run.sh`'s generated config keeps whatever posture it was given.
 
 ## Running it
 
@@ -97,6 +122,8 @@ SCENARIO=tool-split ./run.sh     # fold that would split a pair — refused
 CODEX_BIN=/path/to/codex ./run.sh
 REAL_MODEL=openai/gpt-4o-mini ./run.sh   # same traffic, a real Responses-API model
 bun checks/negative.ts            # the failure taxonomy, against the real proxy
+bun checks/modes.ts               # the Codex sandbox, per mode, without codex or cargo
+bun checks/sanitize.ts            # staged evidence carries no credential
 ```
 
 `REAL_MODEL` replaces the mock as the proxy's upstream; `REAL_UPSTREAM` (default
@@ -106,10 +133,23 @@ evidence — the run records the provider and model, not the credential. The def
 OpenRouter's only for convenience: for another provider set both `REAL_UPSTREAM` and
 `REAL_UPSTREAM_KEY`, since the default key name is OpenRouter's.
 
+**In `REAL_MODEL` mode a real model decides what Codex does, so the sandbox is part of this
+demo's posture.** The generated `codex-home/config.toml` then says `sandbox_mode = "read-only"`
+and adds `[shell_environment_policy] inherit = "none"`: the model cannot write files, cannot
+run a command that reaches the network, and a command it did run would inherit none of this
+process's environment — which is where `REAL_UPSTREAM_KEY` / `OPENROUTER_API_KEY` live.
+`approval_policy = "never"` stays in both modes: a non-interactive run cannot answer an
+approval prompt, so the sandbox, not the prompt, is the boundary. Mock mode keeps
+`danger-full-access` because the `tool`/`tool-fold`/`tool-split` scenarios execute a scripted
+`exec_command` and the upstream is a fixture no model can influence. `ACP_PRINT_CODEX_CONFIG=1`
+prints the config and exits before building anything, which is what `checks/modes.ts` asserts
+on — run the same variable by hand to see the difference between modes.
+
 `checks/negative.ts` needs neither codex nor cargo: it starts the real mock and the real
 proxy against a scripted kernel, so it runs anywhere `bun` does. `PROXY_TS=<other proxy>`
 points the same cases at a different proxy — useful for showing that they fail on an older
-one.
+one. `bun checks/sanitize.ts` takes no arguments to scan every directory under `evidence/`, or
+a list of directories to scan just those.
 
 Everything a run produces lands under `evidence/<timestamp>-<scenario>/`; nothing outside
 that directory is touched. The run needs `ss` for port reclamation and kills its own stack

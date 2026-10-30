@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a18e1a-a2ee-7b23-ad32-1545b86d43e5"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Codex is ignoring 2 unrecognized configuration settings. Check for typos or deprecated settings.\n  user (/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/codex-home/config.toml): `acp` is ignored.\n  user (/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/codex-home/config.toml): `model_max_output_tokens` is ignored."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"Codex is ignoring 2 unrecognized configuration settings. Check for typos or deprecated settings.\n  user (/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/codex-home/config.toml): `acp` is ignored.\n  user (/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/codex-home/config.toml): `model_max_output_tokens` is ignored."}}
+{"type":"item.completed","item":{"id":"item_2","type":"error","message":"Model metadata for `openai/gpt-4o-mini` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"I still need more context to continue effectively. Please provide specific details or questions, and I'll do my best to assist you!"}}
+{"type":"turn.completed","usage":{"input_tokens":30048,"cached_input_tokens":22144,"cache_write_input_tokens":0,"output_tokens":114,"reasoning_output_tokens":0}}

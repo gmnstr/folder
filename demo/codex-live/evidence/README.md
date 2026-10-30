@@ -1,7 +1,9 @@
 # Evidence — recorded request bodies from the live Codex runs
 
 Four runs, captured by the proxy on 2026-10-30 against `codex-cli 0.165.0-alpha.1.2`, plus three
-post-split re-runs of the same scenarios (see "The regression re-runs"). Each run directory holds:
+post-split re-runs of the same scenarios (see "The regression re-runs"), one real-model run
+("The real-model run") and one mock tool run made with the restricted tree ("The mock run made
+with the restricted tree"). Each run directory holds:
 
 | File | What it is |
 |---|---|
@@ -44,8 +46,42 @@ the same six checks, and both of its output files are byte-identical to the pre-
 it reports `FAIL 4 responses (0)` because no binary exists at that path. The `retry/` files above
 were produced by the same script with `ROOT` pointed at the deployed tree.
 
+## The real-model run
+
+`20261030-193748-folds` is the odd one out: `REAL_MODEL=openai/gpt-4o-mini` replaced the mock
+with a real Responses-API provider, so the assistant text in its `logs/` is a model's, not a
+fixture's. It is the run that shows the committed projection surviving against a model that
+actually answers — turns 3, 4 and 5 (after the fold, through the refused fold, and after the
+refusal) were each answered from the projected body. Codex ran under
+`sandbox_mode = "read-only"` with `[shell_environment_policy] inherit = "none"`.
+
+Its curation differs in one way: `requests/` is complete (all five turns, before/after/meta)
+rather than trimmed to the turns that matter, because the post-fold bodies are the point of
+the run. Its own `README.md` names the files that carry the continuation, quotes the model's
+answers, and states that the upstream key was never recorded.
+
+## The mock run made with the restricted tree
+
+`20261030-194856-tool-fold` is the counterpart to the real-model run: mock mode, but the
+working tree this change produces, so it shows the sandbox split did not disarm the scenarios
+that need a tool call. Turn 2's `command_execution` item still executes
+`/bin/bash -lc 'echo mock-tool-ok'` and gets `aggregated_output: "mock-tool-ok\n"`,
+`exit_code: 0`; the fold applies at request 3 (`6 -> 5 items`, `blocks=[1]`), 13/13 assertions
+pass, and all five turns exit 0. The config that run used is pinned without codex by
+`checks/modes.ts`: mock mode stays `danger-full-access` with no `[shell_environment_policy]`,
+real mode is `read-only` with `inherit = "none"`.
+
 ## What is deliberately not here
 
-Codex's per-run `CODEX_HOME`, stdout of the mock, and the workspace scratch are omitted:
-they are host scratch, not evidence. The recorded bodies contain the tester's prompt text
-and the mock's canned acknowledgements only — no credentials, no provider traffic.
+Codex's per-run `CODEX_HOME`, the built binaries, stdout of the mock, and the workspace scratch
+are omitted: they are host scratch, not evidence. The mock runs' recorded bodies contain the
+tester's prompt text and the mock's canned acknowledgements only — no credentials, no provider
+traffic; the real-model run's bodies carry the same conversation through a provider, and its key
+went to the proxy process only.
+
+`bun checks/sanitize.ts` is the standing guard on that claim: it walks every directory here and
+fails on the API-key prefix, a credential scheme, an authorization header, the three
+upstream-key variables, `env_key`, and base64-shaped runs of 32+ characters. It also fails a run
+directory that contains anything besides `control.json`, `logs/`, `requests/`, `retry/` and a
+`README.md` — a stray `codex-home/` is exactly what must not appear. It is a shape guard rather
+than a proof: it never compares against the live key.

@@ -16,13 +16,21 @@
 // A fold is never decided here: control.json maps a request ordinal to the
 // caller-supplied fold (or to nothing).
 //
-// Three outcomes are distinct on the wire, and the header names which one:
+// Five outcomes are distinct on the wire, and the header names which one; the
+// three failure-shaped ones follow one rule, stated below:
 //   ok:<blocks>:<len>                    the projection was applied
 //   warned:fold_refused:<blocks>:<len>   the fold was refused, the CURRENT
 //                                        committed projection is still forwarded
-//   failed:<kind> / mismatch:alignment   the kernel produced nothing usable;
+//   failed:<kind>                        the kernel produced nothing usable;
 //                                        fail closed with 502 unless it provably
 //                                        holds no projection (see below)
+//   failed:unsupported_body              the body cannot be projected at all
+//                                        (not JSON, no `input[]`); under the same
+//                                        rule: 502 once a projection may exist,
+//                                        a labelled passthrough before that
+//   mismatch:alignment                   the projection does not align with the
+//                                        conversation that was sent; always fails
+//                                        closed
 //
 // One request is handled as a sequence of named steps, each in its own function:
 // forward (non-Responses traffic) → parse → split → project → check alignment →
@@ -242,23 +250,42 @@ let kernelMayHoldProjection = false;
 
 type ParsedBody =
   | { ok: true; body: any }
-  | { ok: false; record: Buffer | string; forwardBody: Buffer | string };
+  | { ok: false; reason: "not_json" | "no_input"; record: Buffer | string; forwardBody: Buffer | string };
 
-// A body that is not JSON, or has no `input[]`, is not ours to rewrite: it is
-// recorded for the audit trail and forwarded unchanged.
+// A body that is not JSON, or has no `input[]`, is not ours to rewrite. Which
+// of the two it is matters for the record, not for the decision: neither was
+// ever projected, so before a commit the body is forwarded unchanged.
 function parseRequestBody(rawBody: Buffer, encoding: string, n: number): ParsedBody {
   let body: any;
   try {
     body = JSON.parse(decode(rawBody, encoding));
   } catch (e) {
-    console.error(`proxy: request ${n} not JSON (${(e as Error).message}); forwarding unchanged`);
-    return { ok: false, record: rawBody, forwardBody: rawBody };
+    console.error(`proxy: request ${n} not JSON (${(e as Error).message})`);
+    return { ok: false, reason: "not_json", record: rawBody, forwardBody: rawBody };
   }
   if (!Array.isArray(body?.input)) {
-    console.error(`proxy: request ${n} has no input[]; forwarding unchanged`);
-    return { ok: false, record: JSON.stringify(body, null, 2), forwardBody: JSON.stringify(body) };
+    console.error(`proxy: request ${n} has no input[]`);
+    return { ok: false, reason: "no_input", record: JSON.stringify(body, null, 2), forwardBody: JSON.stringify(body) };
   }
   return { ok: true, body };
+}
+
+// The same rule the kernel's own failures obey, applied before the kernel is
+// even asked: forwarding a body we cannot project discards whatever projection
+// is committed, so once the kernel may hold one this fails closed with no
+// upstream request. Before that, it is the same labelled degradation as a
+// service failure: only `PROXY_ON_ERROR=passthrough` may forward the raw body,
+// because `fail` means "never hand the caller's unprojected log upstream".
+// The raw body is recorded on both paths, so the audit trail has the exact bytes.
+function unsupportedBody(ctx: Ctx, n: number, tag: string, parsed: Extract<ParsedBody, { ok: false }>): Promise<Response> | Response {
+  const verdict = "failed:unsupported_body";
+  writeFileSync(join(RECORDS, `${tag}-before.json`), parsed.record);
+  const degraded = !kernelMayHoldProjection && ON_ERROR === "passthrough";
+  writeRecord(tag, "meta", { ordinal: n, kind: "unsupported_body", reason: parsed.reason, verdict, path: degraded ? "passthrough" : "fail-closed" });
+  console.error(`proxy: request ${n} UNSUPPORTED BODY (${parsed.reason}): ${degraded ? "kernel holds no projection, forwarding unchanged" : "failing closed (a projection may be committed, or ON_ERROR=fail)"} (${verdict})`);
+  return degraded
+    ? forward(ctx, parsed.forwardBody, { "x-acp-projection": verdict })
+    : failClosed({ type: "acp_unsupported_body", reason: parsed.reason }, verdict);
 }
 
 // An unknown item type is refused loudly (PROXY_ON_UNKNOWN=fail) rather than
@@ -479,10 +506,7 @@ async function handleResponses(ctx: Ctx, rawBody: Buffer, encoding: string): Pro
   const n = ++ordinal;
   const tag = String(n).padStart(3, "0");
   const parsed = parseRequestBody(rawBody, encoding, n);
-  if (!parsed.ok) {
-    writeFileSync(join(RECORDS, `${tag}-before.json`), parsed.record);
-    return forward(ctx, parsed.forwardBody);
-  }
+  if (!parsed.ok) return unsupportedBody(ctx, n, tag, parsed);
   const body = parsed.body;
   writeRecord(tag, "before", body);
   const split = splitInput(body.input);

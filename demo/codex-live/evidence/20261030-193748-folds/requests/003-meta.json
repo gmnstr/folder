@@ -1,0 +1,59 @@
+{
+  "ordinal": 3,
+  "fold": null,
+  "stats": {
+    "appended": 2,
+    "blocks": [
+      1
+    ],
+    "commit_rev": 1,
+    "epoch": 1,
+    "history_chars": 915,
+    "history_len": 6,
+    "history_rev": 4,
+    "input_chars": 915,
+    "input_len": 6,
+    "kernel_rev": 1,
+    "projection_chars": 390,
+    "projection_len": 4,
+    "refs_failed": 0,
+    "refs_validated": 4,
+    "summary_items": 1,
+    "turn": 3
+  },
+  "policy_items": 2,
+  "non_text_messages": 0,
+  "conversation_items": 6,
+  "rebuilt_reused": 3,
+  "rebuilt_synthesised": 1,
+  "unknown_types": [],
+  "warning": null,
+  "verdict": "ok",
+  "path": "projected",
+  "messages": [
+    {
+      "role": "user",
+      "msg": null,
+      "summary": true,
+      "text": "[acp projected summary block 1] Earlier context, caller-folded: the environment preamble and the first exchange were folded into this line."
+    },
+    {
+      "role": "user",
+      "msg": 4,
+      "summary": false,
+      "text": "Turn two: what came before this message?"
+    },
+    {
+      "role": "assistant",
+      "msg": 5,
+      "summary": false,
+      "text": "I'm unable to provide the previous messages directly. However, I can assist you with any questions or topics you’d like to discuss from the previous conversation! Let me know how I can help."
+    },
+    {
+      "role": "user",
+      "msg": 6,
+      "summary": false,
+      "text": "Turn three: continue."
+    }
+  ]
+}

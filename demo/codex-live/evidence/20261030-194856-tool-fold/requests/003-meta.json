@@ -1,0 +1,69 @@
+{
+  "ordinal": 3,
+  "fold": {
+    "first_n": 2,
+    "summary": "Earlier context, caller-folded: the environment preamble and the first question were folded into this line; the tool exchange that follows is untouched.",
+    "at_conv_len": 6
+  },
+  "stats": {
+    "appended": 2,
+    "blocks": [
+      1
+    ],
+    "commit_rev": 1,
+    "epoch": 1,
+    "history_chars": 961,
+    "history_len": 6,
+    "history_rev": 6,
+    "input_chars": 961,
+    "input_len": 6,
+    "kernel_rev": 1,
+    "projection_chars": 586,
+    "projection_len": 5,
+    "refs_failed": 0,
+    "refs_validated": 6,
+    "summary_items": 1,
+    "turn": 3
+  },
+  "policy_items": 2,
+  "non_text_messages": 0,
+  "conversation_items": 6,
+  "rebuilt_reused": 4,
+  "rebuilt_synthesised": 1,
+  "unknown_types": [],
+  "warning": null,
+  "verdict": "ok",
+  "path": "projected",
+  "messages": [
+    {
+      "role": "user",
+      "msg": null,
+      "summary": true,
+      "text": "[acp projected summary block 1] Earlier context, caller-folded: the environment preamble and the first question were folded into this line; the tool exchange that follows is untouched."
+    },
+    {
+      "role": "assistant",
+      "msg": 3,
+      "summary": false,
+      "text": "ack one"
+    },
+    {
+      "role": "user",
+      "msg": 4,
+      "summary": false,
+      "text": "Turn two: what came before this message?"
+    },
+    {
+      "role": "raw",
+      "msg": 5,
+      "summary": false,
+      "text": "{\"arguments\":\"{\\\"cmd\\\":\\\"echo mock-tool-ok\\\"}\",\"call_id\":\"call_2\",\"id\":\"msg_2\",\"name\":\"exec_command\",\"type\":\"function_call\"}"
+    },
+    {
+      "role": "raw",
+      "msg": 6,
+      "summary": false,
+      "text": "{\"call_id\":\"call_2\",\"id\":\"fco_01a18e24-d0ea-7eb2-9932-3d849c5e5903\",\"output\":\"Chunk ID: 836f5e\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 4\\nOutput:\\nmock-tool-ok\\n\",\"type\":\"function_call_output\"}"
+    }
+  ]
+}

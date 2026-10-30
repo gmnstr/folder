@@ -29,14 +29,78 @@ RUNID=$(date +%Y%m%d-%H%M%S)
 SCENARIO=${SCENARIO:-folds}
 RUNID="$RUNID-$SCENARIO"
 RUN="$ROOT/evidence/$RUNID"
+REAL_MODEL=${REAL_MODEL:-}      # set to a provider model id to call a real model
+MOCK_PORT=18002
+PROXY_PORT=18001
+
+# --- codex config, and the sandbox it implies -----------------------------
+# The model chooses what to run, so the sandbox is part of this demo's security
+# posture rather than a harness detail. Two modes, and only two:
+#   mock (default)  `danger-full-access` — the `tool`/`tool-fold`/`tool-split`
+#                   scenarios have Codex execute a scripted `exec_command`, and
+#                   the upstream is a fixture no model can influence.
+#   REAL_MODEL      `read-only`, with the process environment NOT inherited: a
+#                   real provider's model can otherwise write files, run
+#                   arbitrary commands and reach the network, and this script's
+#                   environment holds REAL_UPSTREAM_KEY / OPENROUTER_API_KEY.
+#                   `approval_policy = "never"` stays, so nothing waits on an
+#                   approval prompt that a non-interactive run cannot answer —
+#                   the sandbox, not the prompt, is the boundary.
+codex_config() {
+  local sandbox="danger-full-access" isolate=""
+  if [ -n "$REAL_MODEL" ]; then
+    sandbox="read-only"
+    isolate=1
+  fi
+  cat <<EOF
+model = "${REAL_MODEL:-mock-1}"
+# Codex falls back to a small metadata profile for unknown model ids, compacts
+# early, and then sends a shorter input than the kernel has already committed —
+# which the proxy correctly refuses. State the window the provider really has.
+model_context_window = 200000
+model_max_output_tokens = 32000
+model_provider = "acp"
+sandbox_mode = "${sandbox}"
+approval_policy = "never"
+EOF
+  if [ -n "$isolate" ]; then
+    cat <<'EOF'
+
+# A command the model spawns must not see this process's environment: it holds
+# the upstream key. `inherit = "none"` passes nothing through, so the key is
+# never in a spawned command's environment. (This is inheritance only; it does
+# not stop a same-uid read of /proc — the read-only sandbox, which denies network
+# by default, is the boundary there.)
+[shell_environment_policy]
+inherit = "none"
+EOF
+  fi
+  cat <<EOF
+
+[model_providers.acp]
+name = "acp"
+base_url = "http://127.0.0.1:${PROXY_PORT}/v1"
+env_key = "ACP_MOCK_KEY"
+wire_api = "responses"
+
+[acp]
+enabled = false
+EOF
+}
+
+# The posture above is testable without codex, cargo or a network: print the
+# config and stop before the first build or the run directory exists.
+# checks/modes.ts asserts on exactly this.
+if [ "${ACP_PRINT_CODEX_CONFIG:-}" = "1" ]; then
+  codex_config
+  exit 0
+fi
+
 mkdir -p "$RUN/logs" "$RUN/requests" "$RUN/mock-requests" "$RUN/codex-home" "$RUN/workspace" "$ROOT/bin" \
   || { echo "FATAL: cannot create the run directory under $ROOT (read-only or full disk?)"; exit 1; }
 
 export PATH="$HOME/.cargo/bin:$PATH"
 CODEX_BIN=${CODEX_BIN:-codex}   # any codex 0.165 build; override to pin one
-MOCK_PORT=18002
-PROXY_PORT=18001
-REAL_MODEL=${REAL_MODEL:-}      # set to a provider model id to call a real model
 REAL_UPSTREAM=${REAL_UPSTREAM:-https://openrouter.ai/api}  # base; /v1/... is appended
 SUMMARY='Earlier context, caller-folded: the environment preamble and the first exchange were folded into this line.'
 TURN1='TURN1-FOLDME first question: remember the phrase purple-lantern-77.'
@@ -95,26 +159,8 @@ cp "$ROOT/project/target/debug/acp-project" "$ROOT/bin/acp-project" \
   || { echo "FATAL: cannot install the built binary into $ROOT/bin"; exit 1; }
 
 # --- 2. codex home -------------------------------------------------------
-cat > "$RUN/codex-home/config.toml" <<EOF
-model = "${REAL_MODEL:-mock-1}"
-# Codex falls back to a small metadata profile for unknown model ids, compacts
-# early, and then sends a shorter input than the kernel has already committed —
-# which the proxy correctly refuses. State the window the provider really has.
-model_context_window = 200000
-model_max_output_tokens = 32000
-model_provider = "acp"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
-
-[model_providers.acp]
-name = "acp"
-base_url = "http://127.0.0.1:${PROXY_PORT}/v1"
-env_key = "ACP_MOCK_KEY"
-wire_api = "responses"
-
-[acp]
-enabled = false
-EOF
+codex_config > "$RUN/codex-home/config.toml" \
+  || { echo "FATAL: cannot write $RUN/codex-home/config.toml"; exit 1; }
 
 # --- 3. the caller-supplied fold rules ------------------------------------
 # Keyed by kernel-conversation length, not by request ordinal: Codex retries a
