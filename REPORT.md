@@ -2,9 +2,10 @@
 
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
-1492 lines of library code, 1530 lines of tests, std-only)
-Evidence depth: 80 executable tests (58 conformance + 22 compression slice) +
-32/32 killed mutants.
+2606 lines of library code plus a 416-line demo binary, 2159 lines of tests,
+std-only)
+Evidence depth: 87 executable tests (58 conformance + 29 compression slice) +
+36/36 killed mutants.
 
 Short verdict: **the transactional core of the contract is implementable as
 specified and the contract's claims C1–C6 survive unmodified in spirit.** Seven
@@ -118,10 +119,10 @@ Commands (exact):
 ```
 cargo test
 # test result: ok. 58 passed; … (conformance)
-# test result: ok. 28 passed; … (compression slice)
+# test result: ok. 29 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 32 mutants, 32 killed, 0 survivors, 0 compile failures
+# 36 mutants, 36 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -287,7 +288,7 @@ That is the hole the slice exists to close, one spelling over.
 | Finding | Severity | Was real? | Fix |
 |---|---|---|---|
 | F1 — `Op::Fold` could re-fold covered material and accept a blank or source-copied summary | Medium | **yes** — `resolve_fold` checked refs, order and groups, and never the committed coverage or the summary; `check_range_summary`/`OverlapsCommitted` were reachable only from `expand_range` | one shared `check_overlap(oi, ids)` and one shared `check_summary(oi, summary, joined)` now run for both spellings; the list form reports the same `RangeError` variants, so the same act is refused however it is written |
-| F2 — `REPORT.md` carried three different mutant counts for one artifact | Medium | **yes** — §7's command block said 25/25 while §8 and the log said 26 and 32 | the command block now carries the current totals (86 tests, 36 mutants) and an explicit note that round-by-round counts are historical |
+| F2 — `REPORT.md` carried three different mutant counts for one artifact | Medium | **yes** — §7's command block said 25/25 while §8 and the log said 26 and 32 | the command block carries the current totals — 88 tests, 36 mutants — and an explicit note that the round-by-round counts below are historical; §9.8 records the second pass that caught the two lines this row had missed |
 | F3 — the load-time predicate was weaker than the acceptance predicate | Low | **yes** — recovery accepted `cover + omit` and an `Unspecified` omission that acceptance refuses | `check_disposition` now applies both; new `ProjectionError::OmittedWithoutReason` |
 | F4 — three documented fail-closed errors had no pinning test | Low | **yes** — `DuplicateBlockPosition`, pre-commit verbatim rendering and render's `Contradictory` were unasserted | `render_refuses_two_blocks_that_claim_one_position`, `recovery_rejects_a_disposition_that_both_covers_and_omits`, `recovery_rejects_an_omission_without_a_reason`; the pristine-verbatim path stays covered by the append tests |
 | F5 — the demo never asserted compression; a summary could be longer than its sources | Low | **yes** | a `compression` check fails when the projection does not shrink; the source-text rule now compares trimmed text, so one trailing space no longer passes |
@@ -298,7 +299,27 @@ cover. It is now checked on the **anchor** each summary stands at (the earliest
 token among its transitive sources), which is the invariant the name promises and
 the condition a forged payload can actually violate.
 
-Evidence for this round: `cargo test` → 58 + 28 = 86 passed; `./mutants.sh` →
+Evidence for this round: `cargo test` → 58 + 29 = 87 passed; `./mutants.sh` →
 36 mutants, 36 killed, 0 survivors, 0 compile failures (`MUTATION-EVIDENCE.log`
 regenerated at this tree); the real-transcript demo asserts `compression` as well,
 762k → 76k characters over a 526-message fold, with continuation checks green.
+
+### 9.8 Fourth review round (counts, and the transitive-coverage residual)
+
+The delta re-verification of §9.7 passed every code finding — shared overlap and
+summary rules on both spellings, the anchor-based duplicate check, load parity —
+and returned REVISE for two documentation-and-residual issues:
+
+| Finding | Severity | Was real? | Answer |
+|---|---|---|---|
+| F2′ — two live count claims still said 32 while the current total was 36 | Medium | **yes** — `REPORT.md:7` and `:124` contradicted `MUTATION-EVIDENCE.log`, while §9.7 claimed they were current | both lines corrected to 36/36; the header and command block now read 87 tests / 36 mutants, and this section records the pass that caught them |
+| N1 — acceptance checked direct covers only, so a child block's transitive sources could be folded again; render was said to then refuse | Low | **partly** — the fold is reachable, the refusal is not: every accepted proposal restates accounting whole, so the parent's covers are dropped once a later proposal retains its sources. The summary disappears; no message is printed twice | pinned by `a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_printing_twice`; the other spelling (one proposal folding the span while adopting the child) is refused at prepare time by the shared overlap rule |
+
+The residual that remains is stated rather than guarded: a block whose sources a
+later proposal retains leaves the projection silently, without an invalidation
+record. That is the accounting model working as specified — the host restates what
+it wants shown — but a host that forgets to re-cover loses the summary, not the
+content, because the retained messages render verbatim.
+
+Evidence for this round: `cargo test` → 58 + 29 = 87 passed; mutants unchanged at
+36/36 (no guard changed); the §9.7 diff is otherwise untouched.

@@ -641,3 +641,64 @@ fn render_refuses_two_blocks_that_claim_one_position() {
     let err = kernel.render(&h).unwrap_err();
     assert_eq!(err, ProjectionError::DuplicateBlockPosition { first: BlockId(1), second: BlockId(2) });
 }
+
+
+/// How many positions in `rendered` stand for `id`: as a message, or inside a summary.
+fn positions_of(rendered: &[Rendered], id: MsgId) -> usize {
+    rendered
+        .iter()
+        .filter(|r| match r {
+            Rendered::Message { msg, .. } => *msg == id,
+            Rendered::Summary { covers, .. } => covers.contains(&id),
+        })
+        .count()
+}
+
+/// Fold the 0-based view indices in `sources` into one block that adopts `children`
+/// and retains every message it does not name.
+fn commit_adopting(
+    host: &mut Host,
+    h: &History,
+    proposal: u64,
+    sources: &[usize],
+    children: Vec<BlockId>,
+    summary: &str,
+) -> BlockId {
+    let v = host.kernel.issue_view(h).expect("view");
+    let view = host.kernel.view(v).expect("view");
+    let refs: Vec<_> = sources.iter().map(|&i| view.msg_ref_at(i).expect("source ref")).collect();
+    let dispositions = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| if sources.contains(&i) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+        .collect();
+    let ops = vec![Op::Fold { sources: refs, children, summary: summary.to_string(), tier: 1 }];
+    let p = host.kernel.prepare(h, def(proposal, v, ops, dispositions)).expect("prepared");
+    match host.kernel.accept(h, &p).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_printing_twice() {
+    // Discriminates the residual the delta review named N1. Coverage is tested
+    // against direct covers, so a source a committed child block still owns becomes
+    // foldable again once a parent *retains* it. The gap is not lethal: accounting is
+    // restated whole by every accepted proposal, so the parent's summary loses its
+    // covers and the projection still stands every message at exactly one position.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
+    let parent = commit_adopting(&mut host, &h, 2, &[0, 3, 4], vec![inner], "the rest, standing on the inner pair");
+    let again = commit_range(&mut host, &h, 3, 1, 2, "the inner pair, folded a second time");
+    assert_ne!(again, inner);
+
+    let rendered = host.kernel.render(&h).expect("the projection is legal");
+    for id in h.items().iter().map(|m| m.id) {
+        assert_eq!(positions_of(&rendered, id), 1, "message {id:?} must stand once");
+    }
+    // Losing the summary is the accounting's answer, not a silent overwrite.
+    assert!(!rendered.iter().any(|r| matches!(r, Rendered::Summary { block, .. } if *block == parent)));
+}

@@ -158,3 +158,16 @@ exits non-zero on any `FAIL`.
   committed state alone, so it cannot notice a history it was never given; a host
   that calls `render` with the wrong history gets the error, one that only reads
   `projection()` does not.
+
+**Coverage is restated, not accumulated.** Every accepted proposal names a
+disposition for every bound message, so accounting is a whole-state restatement
+rather than a patch. That closes the transitive-coverage gap in practice: if a
+proposal folds a span an earlier block still transitively covers but *retains*
+those sources, the earlier block loses its covers and its summary leaves the
+projection — the messages then render verbatim, never twice. The overlap test in
+`check_overlap` reads direct covers only, so this case is not refused; it is
+resolved by the restatement. A block losing its covers this way produces no
+invalidation record, which is the accounting model working as specified: the host
+said "show these verbatim". `a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_printing_twice`
+pins it, and `render_refuses_two_blocks_that_claim_one_position` still guards the
+forged-payload case where two blocks do anchor at one position.

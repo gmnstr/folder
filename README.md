@@ -23,7 +23,7 @@ cargo test
 ```
 
 Observed with `cargo 1.99.1` / `rustc 1.99.1`: `58 passed` in `tests/conformance.rs`
-and `28 passed` in `tests/slice.rs` (library 0 tests, 86 in total).
+and `29 passed` in `tests/slice.rs` (library 0 tests, 87 in total).
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
