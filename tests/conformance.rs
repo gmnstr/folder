@@ -521,7 +521,9 @@ fn a_reused_proposal_token_for_a_different_candidate_is_rejected() {
     let p = k.prepare(&h, def(1, v, vec![fold(&vw, &ids, vec![], "first")], cover_with(&h, &ids))).unwrap();
     k.accept(&h, &p).unwrap();
 
-    let other = k.prepare(&h, def(1, v, vec![fold(&vw, &[MsgId(1), MsgId(2)], vec![], "other")], cover_with(&h, &[MsgId(1), MsgId(2)]))).unwrap();
+    // A different candidate: a different set of sources, so the proposal differs.
+    // Covered material cannot be re-folded, so the second candidate takes 2..3.
+    let other = k.prepare(&h, def(1, v, vec![fold(&vw, &[MsgId(2), MsgId(3)], vec![], "other")], cover_with(&h, &[MsgId(2), MsgId(3)]))).unwrap();
     assert_eq!(k.accept(&h, &other).unwrap_err(), Fault::TokenReused(ProposalId(1)));
 }
 
@@ -693,15 +695,18 @@ fn appending_unrelated_history_leaves_a_complete_group_binding_valid() {
     let mut h = History::new();
     let g = GroupId(4);
     h.append_grouped(vec![("call".to_string(), Some(g)), ("result".to_string(), Some(g))]).unwrap();
-    let (k, v, _) = kernel_with_block(&mut h, &[MsgId(1), MsgId(2)]);
+    let (mut k, v, _) = kernel_with_block(&mut h, &[MsgId(1), MsgId(2)]);
 
     h.append("next turn");
     assert_eq!(k.check_binding(&h), Ok(()), "a new unrelated item is append-safe");
     let r = k.view(v).unwrap().msg_ref(MsgId(1)).unwrap();
     assert_eq!(k.validate_ref(&h, &r), Ok(()));
 
-    let ids = vec![MsgId(1), MsgId(2)];
-    assert!(k.prepare(&h, def(2, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "again")], cover_with(&h, &ids))).is_ok());
+    // A fold over the appended turn still prepares: appending did not disturb the
+    // binding, and the new material is not covered by the existing block.
+    let v2 = k.issue_view(&h).unwrap();
+    let ids = vec![MsgId(3)];
+    assert!(k.prepare(&h, def(2, v2, vec![fold(k.view(v2).unwrap(), &ids, vec![], "again")], cover_with(&h, &ids))).is_ok());
 }
 
 #[test]
@@ -874,7 +879,8 @@ fn crash_at_every_record_boundary_recovers_exactly_one_complete_state() {
                 // And the recovered kernel continues to work.
                 let mut again_kernel = again.kernel;
                 let v = again_kernel.issue_view(&h).unwrap();
-                let ids = vec![MsgId(1)];
+                // Message 4 was never folded, so it is legal in every recovered state.
+                let ids = vec![MsgId(4)];
                 let ops = vec![fold(again_kernel.view(v).unwrap(), &ids, vec![], "s")];
                 let p = again_kernel.prepare(&h, def(100 + boundary as u64, v, ops, cover_with(&h, &ids))).unwrap();
                 let AcceptOutcome::Committed { commit_rev, .. } = again_kernel.accept(&h, &p).unwrap() else { panic!() };

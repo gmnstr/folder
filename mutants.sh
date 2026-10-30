@@ -119,14 +119,24 @@ run_mutant "M27-ignore-range-coverage" kernel/fold.rs \
 run_mutant "M28-ignore-range-groups" kernel/fold.rs \
   '                if inside.contains(&member.id) {' '                if true {'
 run_mutant "M29-ignore-summary-is-source" kernel/fold.rs \
-  '    if summary == joined {' '    if false {'
+  '    if summary.trim() == joined.trim() {' '    if false {'
 run_mutant "M30-ignore-range-overlap" kernel/fold.rs \
-  '            if let Some(block) = self.state.accounting.get(&m.id).and_then(|a| a.cover) {' \
+  '            if let Some(block) = self.state.accounting.get(&id).and_then(|a| a.cover) {' \
   '            if let Some(block) = None::<BlockId> {'
 run_mutant "M31-ignore-stale-epoch" kernel/fold.rs \
   '        if history.epoch() != self.state.epoch {' '        if false {'
 run_mutant "M32-commit-skips-dispositions" kernel.rs \
   '        self.check_dispositions(history, &p.dispositions)?;' '        // mutant: dispositions are not checked'
+
+run_mutant "M33-folds-list-trusts-the-caller" kernel.rs \
+  '        self.check_overlap(oi, &ids[..])?;' '        // mutant: a list may re-fold covered material'
+run_mutant "M34-folds-list-skips-summary-rule" kernel.rs \
+  '        fold::check_summary(oi, summary, &joined)?;' '        // mutant: any summary is accepted'
+run_mutant "M35-load-accepts-cover-and-omit" kernel.rs \
+  '        if accounted.cover.is_some() && accounted.omit.is_some() {' '        if false {'
+run_mutant "M36-render-ignores-a-shared-anchor" kernel/fold.rs \
+  '                    return Err(ProjectionError::DuplicateBlockPosition { first: previous, second: block });' \
+  '                    let _ = previous;'
 
 restore
 echo "--- restored ---"

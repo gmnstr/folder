@@ -96,7 +96,8 @@ impl Kernel {
             return Err(Fault::Range { op: oi, err: RangeError::Reversed { start: start.1, end: end.1 } });
         }
         self.check_range_groups(oi, &span, history)?;
-        self.check_range_overlap(oi, &span)?;
+        let ids: Vec<MsgId> = span.iter().map(|m| m.id).collect();
+        self.check_overlap(oi, &ids)?;
         check_range_coverage(oi, &span, dispositions)?;
         check_range_summary(oi, summary, &span)?;
         self.check_children(history, oi, children)?;
@@ -117,12 +118,14 @@ impl Kernel {
         Ok((r.id, r.seq))
     }
 
-    /// No message of the span may already be represented by a committed block.
-    /// The range form has no legal way to re-fold covered material.
-    fn check_range_overlap(&self, oi: usize, span: &[&Message]) -> Result<(), Fault> {
-        for m in span {
-            if let Some(block) = self.state.accounting.get(&m.id).and_then(|a| a.cover) {
-                return Err(Fault::Range { op: oi, err: RangeError::OverlapsCommitted { at: m.id, block } });
+    /// No source may already be represented by a committed block. Both spellings
+    /// of a fold share this rule: re-folding covered material attributes one
+    /// message to two blocks, and `render` then prints its content twice while
+    /// `accounting` names it only once.
+    pub(crate) fn check_overlap(&self, oi: usize, ids: &[MsgId]) -> Result<(), Fault> {
+        for &id in ids {
+            if let Some(block) = self.state.accounting.get(&id).and_then(|a| a.cover) {
+                return Err(Fault::Range { op: oi, err: RangeError::OverlapsCommitted { at: id, block } });
             }
         }
         Ok(())
@@ -205,7 +208,30 @@ impl Kernel {
             taken.insert(m.seq, block);
             plan.entry(block).or_insert(RenderPlan { at: m.seq });
         }
+        // A summary stands at the earliest token of everything it represents, so
+        // two blocks with one anchor would replace the same span twice — the
+        // contradiction `render_plan` refuses rather than printing both.
+        let mut anchors: BTreeMap<Seq, BlockId> = BTreeMap::new();
+        for block in plan.keys().copied().collect::<Vec<BlockId>>() {
+            if let Some(anchor) = self.anchor(block) {
+                if let Some(previous) = anchors.insert(anchor, block) {
+                    return Err(ProjectionError::DuplicateBlockPosition { first: previous, second: block });
+                }
+            }
+        }
         Ok(plan)
+    }
+
+    /// The order token a block's summary stands at: the earliest token among the
+    /// material it represents, transitively.
+    fn anchor(&self, block: BlockId) -> Option<Seq> {
+        let mut first: Option<Seq> = None;
+        for msg in self.transitive_sources(block) {
+            if let Some(m) = self.state.binding.items.iter().find(|m| m.id == msg) {
+                first = Some(first.map_or(m.seq, |f: Seq| if m.seq.0 < f.0 { m.seq } else { f }));
+            }
+        }
+        first
     }
 
     /// Build the summary item for one block: `first_seq` is the earliest order
@@ -221,13 +247,7 @@ impl Kernel {
             Some(b) if b.epoch == self.state.epoch => b,
             _ => return Err(ProjectionError::DanglingCover { msg, block }),
         };
-        let mut first: Option<Seq> = None;
-        for msg in self.transitive_sources(block) {
-            if let Some(m) = self.state.binding.items.iter().find(|m| m.id == msg) {
-                first = Some(first.map_or(m.seq, |f: Seq| if m.seq.0 < f.0 { m.seq } else { f }));
-            }
-        }
-        let first_seq = first.unwrap_or_else(|| plan.get(&block).map(|p| p.at).unwrap_or(Seq(0)));
+        let first_seq = self.anchor(block).or_else(|| plan.get(&block).map(|p| p.at)).unwrap_or(Seq(0));
         let covers: Vec<MsgId> = self
             .state
             .binding
@@ -311,17 +331,22 @@ fn check_range_coverage(oi: usize, span: &[&Message], dispositions: &[Dispositio
 }
 
 /// A caller-supplied summary must be a summary: non-empty after trimming, and not
-/// the source text copied through.
-fn check_range_summary(oi: usize, summary: &str, span: &[&Message]) -> Result<(), Fault> {
+/// the source text copied through. Both spellings ask the same question, so they
+/// share one answer.
+pub(crate) fn check_summary(oi: usize, summary: &str, joined: &str) -> Result<(), Fault> {
     if summary.trim().is_empty() {
         return Err(Fault::Range { op: oi, err: RangeError::EmptySummary });
     }
+    if summary.trim() == joined.trim() {
+        return Err(Fault::Range { op: oi, err: RangeError::SummaryIsSourceText });
+    }
+    Ok(())
+}
+
+fn check_range_summary(oi: usize, summary: &str, span: &[&Message]) -> Result<(), Fault> {
     let mut joined = String::new();
     for m in span {
         joined.push_str(&m.content);
     }
-    if summary == joined {
-        return Err(Fault::Range { op: oi, err: RangeError::SummaryIsSourceText });
-    }
-    Ok(())
+    check_summary(oi, summary, &joined)
 }

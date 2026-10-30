@@ -7,8 +7,8 @@
 use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
 use acp_txn::kernel::{
-    AcceptOutcome, CommitError, Disposition, Fault, FoldRange, Kernel, Op, Prepared, ProjectionError,
-    ProposalDef, RangeError, Reconciliation, Rendered,
+    AcceptOutcome, Accounted, CommitError, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
+    ProjectionError, ProposalDef, RangeError, Reconciliation, Rendered, State, ViewItem,
 };
 use acp_txn::rollout::{build, parse_rollout};
 use acp_txn::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
@@ -533,4 +533,111 @@ fn a_rewrite_outside_the_folded_span_keeps_the_summary() {
     let out = host.kernel.render(&h).unwrap();
     assert_eq!(out.iter().filter(|r| matches!(r, Rendered::Summary { .. })).count(), 1);
     assert!(out.iter().any(|r| matches!(r, Rendered::Message { content, .. } if content == "message 6, corrected")));
+}
+
+// ---------------------------------------------------------------------------
+// fold: the explicit list answers to the same rules as a range
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fold_list_rejects_sources_a_committed_block_already_covers() {
+    // Discriminates: spelling a fold as a source list is not a way around the
+    // overlap rule. Without it the same message is attributed to two blocks:
+    // `render` prints both summaries and the content appears twice while
+    // `accounting` names only one block.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let first = commit_range(&mut host, &h, 1, 1, 2, "first sum");
+    let v = host.kernel.issue_view(&h).unwrap();
+    let view = host.kernel.view(v).unwrap();
+    let sources: Vec<_> = [MsgId(3), MsgId(4)].iter().map(|i| view.msg_ref(*i).unwrap()).collect();
+    let ops = vec![Op::Fold { sources, children: vec![], summary: "second sum".to_string(), tier: 1 }];
+    let err = host.kernel.prepare(&h, def(2, v, ops, cover_with(&h, &[MsgId(3), MsgId(4)]))).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::OverlapsCommitted { at: MsgId(3), block: first } });
+}
+
+#[test]
+fn fold_list_rejects_a_summary_that_is_the_source_text() {
+    // Discriminates: the summary rule belongs to the act, not to the spelling.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let view = host.kernel.view(v).unwrap();
+    let sources: Vec<_> = [MsgId(2), MsgId(3)].iter().map(|i| view.msg_ref(*i).unwrap()).collect();
+    let joined = format!("{}{}", h.items()[1].content, h.items()[2].content);
+    let ops = vec![Op::Fold { sources, children: vec![], summary: joined, tier: 1 }];
+    let err = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &[MsgId(2), MsgId(3)]))).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::SummaryIsSourceText });
+}
+
+#[test]
+fn fold_list_rejects_a_summary_that_is_only_whitespace() {
+    // Discriminates: a blank summary cannot dissolve sources into nothing; a drop
+    // must be declared as an omission with a reason.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let view = host.kernel.view(v).unwrap();
+    let sources: Vec<_> = [MsgId(2), MsgId(3)].iter().map(|i| view.msg_ref(*i).unwrap()).collect();
+    let ops = vec![Op::Fold { sources, children: vec![], summary: " \n\t".to_string(), tier: 1 }];
+    let err = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &[MsgId(2), MsgId(3)]))).unwrap_err();
+    assert_eq!(err, Fault::Range { op: 0, err: RangeError::EmptySummary });
+}
+
+// ---------------------------------------------------------------------------
+// recovery: the load-time predicate is the acceptance predicate
+// ---------------------------------------------------------------------------
+
+/// Commit one fold over messages 2..3 of a five-message history and hand back the
+/// committed state, so a test can forge one entry and ask recovery to vet it.
+fn committed_state() -> State {
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    commit_range(&mut host, &h, 1, 1, 2, "first sum");
+    host.kernel.state().clone()
+}
+
+#[test]
+fn recovery_rejects_a_disposition_that_both_covers_and_omits() {
+    // Discriminates: acceptance refuses "covered *and* dropped"; a payload that
+    // holds both must not load, or `render` would print the summary and silently
+    // ignore the omission.
+    let mut state = committed_state();
+    state.accounting.insert(
+        MsgId(4),
+        Accounted { retain: false, cover: Some(BlockId(1)), omit: Some(OmitReason::PolicyBudget) },
+    );
+    let err = Kernel::from_state(state).unwrap_err();
+    assert_eq!(err, Fault::Projection(ProjectionError::Contradictory(MsgId(4))));
+}
+
+#[test]
+fn recovery_rejects_an_omission_without_a_reason() {
+    // Discriminates: an unspecified omission is what acceptance rejects as
+    // unaccounted-but-dropped, so recovery cannot accept it either.
+    let mut state = committed_state();
+    state.accounting.insert(MsgId(4), Accounted { retain: false, cover: None, omit: Some(OmitReason::Unspecified) });
+    let err = Kernel::from_state(state).unwrap_err();
+    assert_eq!(err, Fault::Projection(ProjectionError::OmittedWithoutReason(MsgId(4))));
+}
+
+#[test]
+fn render_refuses_two_blocks_that_claim_one_position() {
+    // Discriminates: two summaries at the same span would replace it twice, so the
+    // projection is refused by name instead of printing both.
+    let mut state = committed_state();
+    let mut second = state.blocks.get(&BlockId(1)).expect("first block").clone();
+    second.id = BlockId(2);
+    // Starts where the first block starts, so both claim the same render position.
+    second.sources = vec![
+        ViewItem { id: MsgId(2), seq: Seq(2), content: "message 2".to_string(), group: None },
+        ViewItem { id: MsgId(4), seq: Seq(4), content: "message 4".to_string(), group: None },
+    ];
+    state.blocks.insert(BlockId(2), second);
+    state.next_block = 3;
+    state.accounting.insert(MsgId(4), Accounted { retain: false, cover: Some(BlockId(2)), omit: None });
+    let kernel = Kernel::from_state(state).expect("the forged state is well formed");
+    let h = hist(5);
+    let err = kernel.render(&h).unwrap_err();
+    assert_eq!(err, ProjectionError::DuplicateBlockPosition { first: BlockId(1), second: BlockId(2) });
 }

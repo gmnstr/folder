@@ -117,11 +117,16 @@ Commands (exact):
 
 ```
 cargo test
-# test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+# test result: ok. 58 passed; … (conformance)
+# test result: ok. 28 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 25 mutants, 25 killed, 0 survivors, 0 compile failures
+# 32 mutants, 32 killed, 0 survivors, 0 compile failures
 ```
+
+Counts quoted inside the round-by-round sections below are historical: each says
+what was observed on the tree it names. This block is the current total, and
+`MUTATION-EVIDENCE.log` is the current run.
 
 The integration test binary is self-contained (no filesystem access), so it can
 also be run directly without cargo:
@@ -272,3 +277,28 @@ Known gap this round keeps: after an invalidating rewrite there is no
 "keep everything, re-project" op — an all-retain empty proposal is a `NoOp` and
 writes no accounting, so a host must re-fold the changed span or omit with a
 reason. `docs/compression-slice.md` states this and the other non-goals.
+
+### 9.7 Third review round (list-form parity, load predicate, demo assertion)
+
+A blind review of the slice returned REVISE with one Medium: the same fold,
+spelled as an explicit source list, skipped two rules the range spelling enforces.
+That is the hole the slice exists to close, one spelling over.
+
+| Finding | Severity | Was real? | Fix |
+|---|---|---|---|
+| F1 — `Op::Fold` could re-fold covered material and accept a blank or source-copied summary | Medium | **yes** — `resolve_fold` checked refs, order and groups, and never the committed coverage or the summary; `check_range_summary`/`OverlapsCommitted` were reachable only from `expand_range` | one shared `check_overlap(oi, ids)` and one shared `check_summary(oi, summary, joined)` now run for both spellings; the list form reports the same `RangeError` variants, so the same act is refused however it is written |
+| F2 — `REPORT.md` carried three different mutant counts for one artifact | Medium | **yes** — §7's command block said 25/25 while §8 and the log said 26 and 32 | the command block now carries the current totals (86 tests, 36 mutants) and an explicit note that round-by-round counts are historical |
+| F3 — the load-time predicate was weaker than the acceptance predicate | Low | **yes** — recovery accepted `cover + omit` and an `Unspecified` omission that acceptance refuses | `check_disposition` now applies both; new `ProjectionError::OmittedWithoutReason` |
+| F4 — three documented fail-closed errors had no pinning test | Low | **yes** — `DuplicateBlockPosition`, pre-commit verbatim rendering and render's `Contradictory` were unasserted | `render_refuses_two_blocks_that_claim_one_position`, `recovery_rejects_a_disposition_that_both_covers_and_omits`, `recovery_rejects_an_omission_without_a_reason`; the pristine-verbatim path stays covered by the append tests |
+| F5 — the demo never asserted compression; a summary could be longer than its sources | Low | **yes** | a `compression` check fails when the projection does not shrink; the source-text rule now compares trimmed text, so one trailing space no longer passes |
+
+`DuplicateBlockPosition` was, in practice, unreachable by construction: the plan
+keyed positions by the message that carries the cover, and one message has one
+cover. It is now checked on the **anchor** each summary stands at (the earliest
+token among its transitive sources), which is the invariant the name promises and
+the condition a forged payload can actually violate.
+
+Evidence for this round: `cargo test` → 58 + 28 = 86 passed; `./mutants.sh` →
+36 mutants, 36 killed, 0 survivors, 0 compile failures (`MUTATION-EVIDENCE.log`
+regenerated at this tree); the real-transcript demo asserts `compression` as well,
+762k → 76k characters over a 526-message fold, with continuation checks green.

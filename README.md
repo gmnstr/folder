@@ -23,7 +23,7 @@ cargo test
 ```
 
 Observed with `cargo 1.99.1` / `rustc 1.99.1`: `58 passed` in `tests/conformance.rs`
-and `22 passed` in `tests/slice.rs` (library 0 tests, 80 in total).
+and `28 passed` in `tests/slice.rs` (library 0 tests, 86 in total).
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -37,7 +37,7 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 ## Mutation check (do the tests discriminate?)
 
 `./mutants.sh` disables exactly one guard at a time, runs the suite, prints the
-catching tests, and restores `src/` from a pristine copy. Observed: **32/32
+catching tests, and restores `src/` from a pristine copy. Observed: **36/36
 mutants killed**, no survivor:
 
 | mutant | disabled guard | caught by |
@@ -74,6 +74,10 @@ mutants killed**, no survivor:
 | M30 | range fold overlaps a committed block | `fold_rejects_an_overlapping_range` |
 | M31 | render accepts a history from a later epoch | `render_refuses_a_history_from_a_later_epoch` |
 | M32 | accept skips the disposition set check | `accept_rejects_a_disposition_for_a_message_outside_the_binding`, `accept_rejects_a_duplicate_disposition`, `accept_rejects_a_proposal_that_forgets_a_bound_message` |
+| M33 | list form may re-fold covered material | `fold_list_rejects_sources_a_committed_block_already_covers` |
+| M34 | list form skips the summary rule | `fold_list_rejects_a_summary_that_is_the_source_text`, `fold_list_rejects_a_summary_that_is_only_whitespace` |
+| M35 | load accepts a disposition that both covers and omits | `recovery_rejects_a_disposition_that_both_covers_and_omits` |
+| M36 | render ignores two summaries at one anchor | `render_refuses_two_blocks_that_claim_one_position` |
 
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes

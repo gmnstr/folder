@@ -241,6 +241,9 @@ pub enum ProjectionError {
     DuplicateBlockPosition { first: BlockId, second: BlockId },
     /// The accepted projection is internally contradictory.
     Contradictory(MsgId),
+    /// The accepted projection drops a message without a reason, which acceptance
+    /// would have refused.
+    OmittedWithoutReason(MsgId),
     /// The supplied history belongs to a later epoch than the accepted
     /// projection, so a rewrite has not been reconciled yet. Rendering it would
     /// print a summary for text the kernel has not re-examined.
@@ -432,13 +435,20 @@ impl Kernel {
     }
 
     /// One entry on its own: the same contradiction and emptiness rules that apply
-    /// when a disposition arrives.
+    /// when a disposition arrives, so a forged payload cannot hold a projection
+    /// that acceptance would have refused.
     fn check_disposition(msg: MsgId, accounted: &Accounted) -> Result<(), ProjectionError> {
         if accounted.retain && accounted.omit.is_some() {
             return Err(ProjectionError::Contradictory(msg));
         }
+        if accounted.cover.is_some() && accounted.omit.is_some() {
+            return Err(ProjectionError::Contradictory(msg));
+        }
         if !accounted.retain && accounted.cover.is_none() && accounted.omit.is_none() {
             return Err(ProjectionError::Unaccounted(msg));
+        }
+        if accounted.omit == Some(OmitReason::Unspecified) {
+            return Err(ProjectionError::OmittedWithoutReason(msg));
         }
         Ok(())
     }
@@ -893,17 +903,37 @@ impl Kernel {
             items.push(ViewItem::of(m));
         }
         self.check_children(history, oi, children)?;
+        self.check_group_complete(oi, &items, history)?;
+        self.check_fold_sources(oi, &items, summary)?;
+        Ok(PendingBlock { epoch: history.epoch(), tier, summary: summary.to_string(), sources: items, children: children.to_vec() })
+    }
+
+    /// A fold of a grouped exchange takes the whole exchange: a summary that
+    /// keeps the call but folds away its result is not a legal compression.
+    fn check_group_complete(&self, oi: usize, items: &[ViewItem], history: &History) -> Result<(), Fault> {
         let covered: BTreeSet<MsgId> = items.iter().map(|i| i.id).collect();
-        for s in &items {
-            if let Some(g) = s.group {
-                for m in history.members(g) {
-                    if !covered.contains(&m.id) {
-                        return Err(Fault::Defect(Defect::GroupSplit { op: oi, group: g, missing: m.id }));
-                    }
+        for s in items {
+            let group = match s.group {
+                Some(g) => g,
+                None => continue,
+            };
+            for m in history.members(group) {
+                if !covered.contains(&m.id) {
+                    return Err(Fault::Defect(Defect::GroupSplit { op: oi, group, missing: m.id }));
                 }
             }
         }
-        Ok(PendingBlock { epoch: history.epoch(), tier, summary: summary.to_string(), sources: items, children: children.to_vec() })
+        Ok(())
+    }
+
+    /// The list spelling answers to the same rules as a range: no re-folding of
+    /// covered material, and the summary must be a summary.
+    fn check_fold_sources(&self, oi: usize, items: &[ViewItem], summary: &str) -> Result<(), Fault> {
+        let ids: Vec<MsgId> = items.iter().map(|i| i.id).collect();
+        self.check_overlap(oi, &ids[..])?;
+        let joined: String = items.iter().map(|i| i.content.as_str()).collect();
+        fold::check_summary(oi, summary, &joined)?;
+        Ok(())
     }
 
     /// Consumed blocks must exist in this epoch: provenance never crosses an epoch

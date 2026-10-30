@@ -151,12 +151,14 @@ fn run_fold(
     println!("block: {}", block.0);
     let rendered = kernel.render(&history).map_err(|e| format!("render: {e:?}"))?;
     print_render("projection", &rendered);
-    println!("volume after: messages={} chars={}", rendered.len(), render_chars(&rendered));
+    let after_chars = render_chars(&rendered);
+    println!("volume after: messages={} chars={}", rendered.len(), after_chars);
 
     let mut failures = 0;
     failures += check("surviving_refs", surviving_refs(&kernel, &history, view));
     failures += check("accounting_complete", accounting_complete(&kernel, &history));
     failures += check("no_content_lost", no_content_lost(&history, &rendered, folded));
+    failures += check("compression", compression(chars(&history), after_chars));
 
     if let Some(turn) = append {
         failures += continuation(&mut history, &kernel, view, turn, folded);
@@ -256,6 +258,16 @@ fn print_render(label: &str, rendered: &[Rendered]) {
             }
         }
     }
+}
+
+/// A fold must make the model-visible view smaller. A "summary" longer than what it
+/// replaces is not compression, so the demo fails instead of printing a reassuring
+/// volume line.
+fn compression(before: usize, after: usize) -> Result<(), String> {
+    if after >= before {
+        return Err(format!("the projection did not shrink: {before} chars before, {after} after"));
+    }
+    Ok(())
 }
 
 fn check(name: &str, result: Result<(), String>) -> usize {

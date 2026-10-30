@@ -40,6 +40,13 @@ lists. Rejections, each a distinct named variant of `RangeError`:
 A malformed reference still fails as `Fault::Ref { op, index, err }` with the
 existing `RefError` — the range rules never mask a bad reference.
 
+**The explicit list answers to the same rules.** `Op::Fold` is the same semantic
+act spelled with an explicit source list, so it cannot be the way around a rule
+the range form enforces: `resolve_fold` runs the same overlap check
+(`OverlapsCommitted`) and the same summary check (`EmptySummary`,
+`SummaryIsSourceText`) before a candidate is prepared. Sources must be ascending,
+whole groups only (`GroupSplit`), and every source ref must still validate.
+
 **Acceptance accounts for the whole binding.** `accept` builds `state.accounting`
 from the committed dispositions only after checking the set condition
 `Kernel::check_dispositions`: every message in the new binding has exactly one
@@ -64,7 +71,10 @@ returns `Vec<Rendered>` in order-token order:
 - a state with no commit yet renders every message verbatim (the same "nothing
   accepted yet" case `projection()` reports as `Ok(None)`);
 - it fails closed: `Unaccounted`, `DanglingCover`, `Contradictory`,
-  `DuplicateBlockPosition` and `StaleEpoch` are errors, never silent skips.
+  `OmittedWithoutReason`, `DuplicateBlockPosition` and `StaleEpoch` are errors,
+  never silent skips. `DuplicateBlockPosition` is checked on the *anchor* each
+  summary stands at, so two blocks that would replace one span are refused even
+  when the accounting credits them to different messages.
 
 **A rewrite must be reconciled before it can be rendered.** A rewrite opens a new
 epoch; until `reconcile` runs, the accepted projection describes the previous
@@ -105,8 +115,10 @@ says so instead of guessing.
 
 Output is line-oriented and machine-checkable: message count and character volume
 before/after, the block id, the rendered projection, the post-append projection,
-and `OK` / `FAIL <reason>` for surviving refs, accounting completeness and content
-retention. The process exits non-zero on any `FAIL`.
+and `OK` / `FAIL <reason>` for surviving refs, accounting completeness, content
+retention and compression itself (`compression` fails when the projection did not
+shrink, so a "summary" longer than its sources cannot pass as one). The process
+exits non-zero on any `FAIL`.
 
 ## Deliberately not implemented
 
