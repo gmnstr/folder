@@ -1,5 +1,13 @@
 # Store identity and view fencing — evaluation
 
+> **Historical record.** This note documents the counter-based prototype that PR #1
+> built and the gaps it left. It is kept as implementation evidence, not as
+> specification: `docs/recovery-contract-spec.md` is now normative for recovery
+> identity and rollback state, and supersedes the design argued here wherever the two
+> differ. Its §1, §6.4 and §7 describe the counter variant — the mechanism the
+> specification replaces — and are preserved because they record what was measured,
+> including the counterexample that motivated the replacement.
+
 Status: **evaluated, not implemented.** These are the two gaps the transactional
 prototype deliberately leaves open (`README.md` "Explicit limits", contract
 amendments 13 and 14 in `docs/assessment.md`). This note records what a minimal

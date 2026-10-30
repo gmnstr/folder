@@ -5,6 +5,11 @@
 document.
 **Reviews:** the recovery/identity portion of `docs/contract.md` (C1–C6) as built by
 that PR.
+**Authority:** this document is normative for recovery identity and rollback state.
+`docs/store-identity-and-view-fencing.md` is retained as the historical record of the
+counter variant that preceded it — implementable evidence of what was built and what
+failed, not a specification. Where the two disagree, this document governs and the
+older one is the artifact being corrected.
 **Counterexample preserved:** the self-consistent-restore revival, measured by a
 dispatcher-side probe (not committed) and pinned on PR #1 by
 `tests/conformance.rs::a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback`.
@@ -68,17 +73,29 @@ advance without invalidating a single live capability.
 | Promise | a capability minted in one recovery never validates in another | a log older than this store's published state is refused before adoption |
 | Needs | a **unique** incarnation per recovery | a **monotonic** sequence plus a floor that survives restores |
 | Memory | none | external, monotone, never rolled back |
-| Failure mode if unavailable | abandoned capability revives | stale log is adopted silently; capabilities minted in the lost future may revive |
+| Failure mode if unavailable | abandoned capability revives | stale log is adopted silently; durable work in the lost future is discarded without notice (capabilities from that future still fail G1) |
 | Cost | one CSPRNG draw per recovery | one extra durable write per commit, with an ordering constraint (§7) |
 | Status | **required default** | **optional** |
 
-Relation: **G2 (with a live authority) implies G1** — if a stale log is never
-adopted, the log's sequence never repeats, so a counter identity would suffice.
-**G1 does not imply G2**: a random identity is unique without being ordered, so
-nothing can be compared. This asymmetry is why the two must not share a field: G1 is
-cheap and mandatory, G2 is expensive and optional, and collapsing them makes G2 the
-*prerequisite* for G1 — which is how the branch ends up unable to fence without a
-durable counter.
+Relation: **the two are independent; neither implies the other.** G1 is uniqueness
+without order, G2 is order with an external floor. It is tempting to think G2 subsumes
+G1 — if a stale log is never adopted, the log's sequence never repeats, so a counter
+identity would never repeat either. That reasoning fails on two counts:
+
+- **G2 accepts an equal state.** The floor refuses a log *older* than it; a log whose
+  seq equals the floor is a legitimate restart and is adopted. Two recoveries from
+  that same log therefore open the same sequence value, and if identity were derived
+  from the counter, the identity repeats — G1 fails while G2 is working correctly.
+- **G2 says nothing about recovery within one log.** Choosing a fresh incarnation each
+  time is a separate act. The counter variant in PR #1 had to add `persist_fence` — an
+  extra durable write whose only job was to make the number change — precisely because
+  ordering did not supply uniqueness.
+
+**G1 does not imply G2** either: a random identity is unique without being ordered, so
+no comparison is possible. The practical consequence is the one that matters: G1 is
+cheap and mandatory, G2 is expensive and optional, and any design that makes G2 a
+*prerequisite* for G1 — by deriving identity from a counter — has made the cheap
+guarantee depend on the expensive one.
 
 ---
 
@@ -139,11 +156,8 @@ impl Host {
         -> Result<Host, RecoverError>;
 
     /// What the host must persist next: the store, and the floor if G2 is in use.
+    /// Call after an accepted commit to learn the seq that commit made durable.
     pub fn recovery_point(&self) -> RecoveryPoint;
-
-    /// Make this recovery's identity durable (optional; see §6.3) and return the
-    /// seq that is now recorded. The only write the identity axis ever needs.
-    pub fn persist_identity(&mut self) -> Result<RollbackSeq, HostError>;
 }
 ```
 
@@ -169,11 +183,15 @@ Normative rules on this surface:
   signature, `fn incarnation(&mut self, store: StoreId) -> Incarnation`) and MUST be
   called exactly once per recovery, after the process exists. It is not the default:
   keeping the kernel deterministic is why the value is an argument.
+- **A8** An identity MUST NOT be persisted for reuse. There is no API to record one
+  and no parameter that carries a previously used one; a host holding an old value has
+  no supported way to present it, and A2 rejects it if that value is also the one in
+  the recovered state.
 
-`persist_identity` replaces today's `persist_fence`. Its purpose changes from
-*making uniqueness true* to *keeping a chosen identity stable across a restart the
-host intends to treat as continuous* — an opt-in with a cost, not a safety
-requirement (§6.3).
+A8 deletes `persist_fence` outright rather than reworking it. That function existed to
+make a *derived* identity differ between restarts; with a minted identity there is
+nothing for it to do, and keeping a write that only serves a property the design no
+longer needs would invite the counter variant back through a side door.
 
 ---
 
@@ -182,7 +200,7 @@ requirement (§6.3).
 | value | lifetime | durable? | may it be restored as evidence? |
 |---|---|---|---|
 | `StoreId` | store | yes, host-side | yes — it is a namespace, not a claim of freshness |
-| `Incarnation` | one recovery (process) | recorded, informational | **no** — a restored identity proves nothing about which life is running |
+| `Incarnation` | one recovery (process) | stored in payloads as the label of the views they contain | **no** — never compared across recoveries, never reused, never persisted for adoption |
 | `RollbackSeq` | store | yes, in every payload + external floor | yes, for ordering only |
 | `ViewId` | one incarnation | no (RAM) | ids may be reissued; identity is `(incarnation, view id)` |
 | `Epoch` | one history lineage | yes | yes |
@@ -227,13 +245,31 @@ A restore brings back bytes, not entropy. The restored kernel mints a *new* iden
 so capabilities minted in the lost future fail rather than revive — including in the
 exact counterexample of §10. This is the property the counter variant cannot have.
 
-### 6.3 Continuity is an explicit opt-in, never a default
+### 6.3 Continuity is remapping, not identity reuse
 
-A host that wants a restart treated as continuous (refs survive, sessions resume) may
-record the identity it is using and present it again at the next `recover`. That is a
-deliberate weakening of G1, it MUST be explicit in the host's configuration and
-diagnostics, and the default MUST be "fresh identity per recovery". The kernel MUST
-NOT provide a mode where a previously used identity is adopted implicitly.
+A host may want a restart treated as continuous: the operator's session continues and
+a client's references keep working. The way to get that is **not** to re-present the
+old identity — that is what A8 forbids and what I1 rules out, and an earlier draft of
+this section contradicted both by offering it as an opt-in "continuity mode". Reusing
+an identity to preserve continuity would also hand back exactly the revival
+counterexample of §10, with the host's blessing and no diagnosis.
+
+Continuity is instead a **remapping** performed by the host:
+
+1. recovery mints a fresh identity and opens the store under it (I1, A2);
+2. the host re-issues the views it needs and receives new capabilities;
+3. the host translates its own stable handles — session ids, message ids, its
+   persisted handle table — onto the new capabilities.
+
+Only step 3 is durable, and it stores *host handles*, never an `Incarnation`. Every
+capability minted before the restart fails G1 and is replaced, which is the point:
+a client handle that survives is one the host deliberately re-anchored, not one that
+validated itself by accident.
+
+The cost is stated plainly: **every live capability dies with the process**, and a host
+that wants resumable sessions pays one re-issue pass per recovery. That is the price of
+G1 being unconditional, and it is cheaper and more predictable than a mode switch whose
+failure appears only after a restore.
 
 ---
 
@@ -279,7 +315,7 @@ source.
 
 | id | invariant | prevents |
 |---|---|---|
-| I1 | Two recoveries of one store never share an incarnation (E1–E3, A2). | revival of an abandoned capability |
+| I1 | Two recoveries of one store never share an incarnation (E1–E3, A2, A8). | revival of an abandoned capability |
 | I2 | Within one hosted kernel, the incarnation never changes; no operation rewrites it. | a capability changing meaning mid-life |
 | I3 | A pre-recovery reference fails `StaleIncarnation`, before epoch/view/content are even examined. | ambiguous diagnosis, stale acceptance |
 | I4 | A reference from another store fails `ForeignStore`, checked first. | cross-store aliasing |
@@ -291,6 +327,7 @@ source.
 | I10 | Recovered durable views from an older incarnation remain *loadable* and their refs *fail*. | bricking a legitimate store |
 | I11 | Identity reuse of the recovered value fails `IdentityReuse` (A2). | silent collision from a stuck source |
 | I12 | A torn tail is discarded and never advances the floor (C5). | detecting a rollback that did not happen |
+| I13 | No API accepts an identity from a previous recovery; continuity is host remapping (§6.3), not adoption (A8). | a mode switch that re-creates the §10 revival |
 
 ---
 
@@ -300,8 +337,9 @@ source.
   an epoch is a rewrite counter, not a life. Without this, C1 is satisfied by a design
   where a restored store re-admits old references.
 - **New C7 — Identity freshness.** Every recovery opens under an identity unique to
-  that recovery; identities are minted, never derived; a repeat of the recovered
-  identity is a defect, not a warning.
+  that recovery; identities are minted, never derived, never persisted for reuse, and
+  never accepted from a previous life; a repeat of the recovered identity is a defect,
+  not a warning.
 - **New C8 — Ordered rollback state is separate.** Any monotonic position used to
   refuse a stale log is store state, kept outside the accepted projection, absent from
   capabilities, and advanced only after the state it describes is durable.
@@ -355,9 +393,10 @@ between the two axes.
 |---|---|
 | `RecoveryPoint.incarnation_floor: Incarnation` | `RecoveryPoint.rollback_floor: Option<RollbackSeq>` |
 | `Kernel::fence` derives `max(recovered, floor).next()` | deleted; `recover` takes the identity |
-| `Host::persist_fence` required for uniqueness | `persist_identity` optional (continuity only) |
+| `Host::persist_fence` required for uniqueness | deleted; no identity write exists (A8) |
 | `RecoverError::IncarnationRegressed` | `RollbackDetected` (G2) + `IdentityReuse` (A2) |
-| `State.incarnation` authoritative | informational: what the payload was written under |
+| `State.incarnation` authoritative | stored label of the views in the payload; never compared across recoveries |
+| session continuity via a recorded identity | host remapping onto freshly issued capabilities (§6.3) |
 | tests pinning counter derivation | keep as counter-variant regression, plus new random-identity cases |
 
 Estimated size: ~120–200 library lines and ~200–300 test lines on top of the current
@@ -372,8 +411,9 @@ prototype, no new dependency (the host supplies entropy; the crate stays determi
 2. **Duplicate detection across stores.** A2 compares against the recovered state only.
    A global "seen identities" ledger would catch more, at the cost of a new durable
    structure.
-3. **Continuity mode.** Whether §6.3 is allowed at all, and whether it must be visible
-   in every status surface.
+3. **Remapping surface.** §6.3 fixes *that* continuity is host remapping; it does not
+   fix how a host stores its handle table (own database, sidecar, client-visible ids).
+   That is a separate design, and it must not store an `Incarnation`.
 4. **Seq granularity.** Per commit (simple, one extra write per commit) or per batch of
    commits (fewer writes, wider detection window).
 5. **Authority placement.** Separate file, separate device, host-side row in an
