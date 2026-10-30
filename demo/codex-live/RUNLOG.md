@@ -235,3 +235,312 @@ re-run's `logs/` and `requests/` for the decisive turns are in `evidence/2026103
 at the deployment, because the script hardcodes `/tmp/acp-live`; `run.sh`'s own invocation inside
 these runs therefore wrote `FAIL 4 responses (0)` into `logs/retry.txt` — a path failure, not a
 service failure — and those three files are not kept.
+
+## 10. Three verdicts, and the assertions that hold them
+
+Nine defects, one theme: the proxy and the demo scripts could not tell "the kernel refused the
+fold" from "the kernel never answered", and nothing asserted that a scenario had produced the
+behaviour it exists to show.
+
+`proxy.ts` now carries a module-level `kernelMayHoldProjection`, raised before any turn that
+carries a fold is dispatched and again the moment a `type:"projection"` reply arrives, never
+cleared. Three outcomes, three headers:
+
+```
+ok:<blocks>:<len>                      projection applied
+warned:fold_refused:<blocks>:<len>     kernel refused the fold, committed projection forwarded
+failed:<kind> | mismatch:alignment     nothing usable produced — 502, fail closed
+```
+
+The last line is the substantive change. Forwarding the unprojected body after a possible commit
+hands the model a conversation the kernel has already replaced, so `PROXY_ON_ERROR=passthrough`
+now applies only to a service failure on a first request that carries no fold — and even then the
+header says `failed:<kind>`, the meta says `path:"passthrough"`, and a `DEGRADED` line is logged.
+`alignIds` was also only length + monotonicity; it now requires a `messages` array and every
+`m.msg` to be an integer present in `msg_ids` (`shape`, `length`, `monotonic`, `unknown_ref`), and
+the new `alignmentReason` / `refsResolvable` / `strictlyIncreasing` split keeps each function one
+job under the structural gate. Response building moved out into `failClosed`.
+
+Scripts: `retry-check.sh` derives `ROOT` from its own path and takes `ACP_PROJECT_BIN`
+(`$ROOT/bin/acp-project` by default), `timeout 60`s the service, hands the assertions to
+`checks/verify.ts` and exits on the assertion result, not on the producer's. `run.sh` has a
+failure ledger (`logs/failures.log`, `FAILURES`), fails fast on a missing `codex`, a failed build
+(full output kept in `logs/build.log`) or a dead stack, records `exit=<rc>` per turn and fails on
+nonzero, takes `${PIPESTATUS[0]}` after both the retry `| tee` and the new assertion `| tee`, and
+ends with `== RUN OK ==` or `== RUN FAILED: n failure(s) ==`.
+
+Commands run here, in order (cargo, codex and slop-gate are off `PATH` but present under
+`/tmp/work` — see §11; `ss` is present, so the stack and port-reclamation paths are live):
+
+```
+bash -n demo/codex-live/run.sh demo/codex-live/retry-check.sh demo/codex-live/checks/fake-project.sh
+                                                                                    # exit 0
+bun build --target=bun --outfile=/tmp/work/verify.js   demo/codex-live/checks/verify.ts   # ok
+bun build --target=bun --outfile=/tmp/work/negative.js demo/codex-live/checks/negative.ts # ok
+bun build --target=bun --outfile=/tmp/work/proxy.js    demo/codex-live/proxy/proxy.ts     # ok
+```
+
+`retry-check.sh` against the prebuilt binary (not a copy in `$ROOT/bin`, hence the override):
+
+```
+$ ACP_PROJECT_BIN=$PWD/project/target/debug/acp-project bash retry-check.sh /tmp/work/retry-real
+PASS 4 responses (4)
+PASS turn 2 is a projection
+PASS turn 2' (replayed body) is deep-equal to turn 2
+PASS history length unchanged by the replay (4)
+PASS turn 3 history is 6 items (6)
+PASS block 1 survives the replay ([1])
+PASS kernel log records the replay (REPLAY identical body)
+PASS kernel log has no ERROR line
+RETRY-CHECK: PASS
+exit=0
+```
+
+The failure taxonomy, end to end: real mock, real proxy, `ACP_PROJECT_BIN=checks/fake-project.sh`
+(a scripted kernel that answers step files and dies when one is missing):
+
+```
+$ bun checks/negative.ts
+PASS case1 fold refusal is not a failure: HTTP 200 (200)
+PASS case1 fold refusal is not a failure: header warned:fold_refused:1:2 (warned:fold_refused:1:2)
+…
+PASS case2 service failure after a commit fails closed: HTTP 502 (502)
+PASS case2 service failure after a commit fails closed: header failed:service_call_failed (failed:service_call_failed)
+… case3 transport death: same shape, the model was still asked once …
+PASS case4 the retry still gets the committed projection: 200, 502, 200 (200, 502, 200)
+PASS case4 the retry still gets the committed projection: the third forwarded body is equal to the first
+PASS case5 alignment mismatch is its own verdict (duplicate id): 502 mismatch:alignment (502 mismatch:alignment)
+PASS case5 alignment mismatch is its own verdict (unknown ref): nothing was forwarded (0)
+PASS case6 nothing committed is a labelled passthrough: header failed:service_call_failed (failed:service_call_failed)
+PASS case7 retry-check honours ROOT and propagates failure: a missing binary exits 2 (2)
+PASS case8 alignment names the broken invariant (shape): 502 mismatch:alignment (502 mismatch:alignment)
+PASS case8 alignment names the broken invariant (shape): meta reason shape (shape)
+PASS case8 alignment names the broken invariant (length): meta reason length (length)
+PASS case9 ON_ERROR=fail fails a first request instead of passing it through: 502 failed:service_call_failed (502 failed:service_call_failed)
+PASS case9 ON_ERROR=fail fails a first request instead of passing it through: meta path fail-closed (fail-closed)
+PASS case10 a refused fold is unaffected by ON_ERROR=fail: 200 warned:fold_refused:1:2 (200 warned:fold_refused:1:2)
+PASS case10 a refused fold is unaffected by ON_ERROR=fail: the model was asked once (1)
+PASS case11 the upstream key replaces the caller's placeholder: HTTP 200 (200)
+PASS case11 the upstream key replaces the caller's placeholder: the upstream saw the run key (Bearer sk-test-4242)
+PASS case11 the upstream key replaces the caller's placeholder: the key is not in the recorded evidence
+50 PASS, exit=0
+```
+
+Do those cases discriminate? Same suite against the pre-change proxy
+(`git show HEAD:demo/codex-live/proxy/proxy.ts` → `/tmp/work/proxy-before.ts`, injected with the
+`PROXY_TS` override the suite takes for exactly this):
+
+```
+$ PROXY_TS=/tmp/work/proxy-before.ts bun checks/negative.ts
+FAIL case2 service failure after a commit fails closed: HTTP 502 (200)
+FAIL case2 service failure after a commit fails closed: header failed:service_call_failed (refused:service_call_failed)
+FAIL case2 service failure after a commit fails closed: the model was still asked once (2)
+FAIL case3 transport death after a commit fails closed: HTTP 502 (200)
+FAIL case4 the retry still gets the committed projection: 200, 502, 200 (200, 200, 200)
+FAIL case4 the retry still gets the committed projection: the model was asked twice (3)
+FAIL case5 alignment mismatch is its own verdict (duplicate id): 502 mismatch:alignment (200 refused:alignment)
+FAIL case5 alignment mismatch is its own verdict (unknown ref): 502 mismatch:alignment (200 ok:1:2)
+FAIL case6 nothing committed is a labelled passthrough: header failed:service_call_failed (refused:service_call_failed)
+FAIL case8 alignment names the broken invariant (shape): 502 mismatch:alignment (500 null)
+FAIL case8 alignment names the broken invariant (length): meta reason length (undefined)
+FAIL case9 ON_ERROR=fail fails a first request instead of passing it through: 502 failed:service_call_failed (502 refused:service_call_failed)
+FAIL case11 the upstream key replaces the caller's placeholder: the upstream saw the run key (Bearer placeholder)
+22 FAIL, exit=1
+```
+
+Case 8 is the sharpest of the taxonomy additions: the pre-change proxy answered a non-array
+`messages` with an uncaught 500 (no header at all), and a `msg_ids`/conversation length mismatch
+with `200 refused:alignment` — a forwarded body. Case 11 guards the newest seam the same way: the
+upstream sees the run's key, never Codex's placeholder (`Bearer placeholder` on the old proxy).
+
+Cases 1, 7 and 10 pass on both proxies, and that is correct: the fold-refusal path was already
+handled right (cases 1 and 10 are the controls for it), and `retry-check.sh` is new, so case 7
+has nothing to distinguish.
+
+`checks/verify.ts scenario` was validated against the **real** kernel, driving `/v1/responses`
+through the real mock and proxy with the prebuilt `acp-project` and the four `control.json` rule
+sets (`/tmp/work/replay-scenario.ts`). The verdicts the proxy reported were exactly the scenario
+shape, and each simulated run directory then verified clean:
+
+```
+folds      ok::2  ok:1:2  ok:1:4  warned:fold_refused:1:6  ok:1:8        19 PASS  exit 0
+tool-fold  ok::2  ok::4   ok:1:5  ok:1:7  ok:1:9  ok:1:11                13 PASS  exit 0
+tool-split ok::2  ok::4   warned:fold_refused::6  ok::8  ok::10  ok::12   13 PASS  exit 0
+tool       ok::2 … ok::12 (no fold ever fires)                           12 PASS  exit 0
+```
+
+and a mutated copy proves the assertions bite (`004-meta.json` rewritten to `verdict:"ok"`,
+`warning:null`):
+
+```
+FAIL request 4 verdict warned:fold_refused (ok)
+FAIL turn 4 asked for a fold and was refused
+FAIL turn 4 verdict warned:fold_refused (ok)
+exit=1
+```
+
+Missing evidence is a clean usage error, not a traceback:
+`bun checks/verify.ts retry /tmp/work/no-such-dir` → `FAIL missing file …/responses.ndjson`,
+`verify: missing file …`, `exit=2`.
+
+**Deviation, recorded rather than hidden:** the brief said `scenario` reads *exactly 5* request
+metas. Every recorded tool-scenario run has **6** — the tool turn sends the call and then the
+result, two requests, one Codex turn. `verify.ts` therefore counts per scenario
+(`folds: 5, tool-fold: 6, tool-split: 6, tool: 6`) and still asserts exactly 5 `exits.log` lines.
+
+Not run here, and why: the structural gate was run — and it caught this change. Outside the
+committed history the working tree has to be probed as a revision, so it was committed in a
+throwaway clone (`/tmp/work/acp-sg`) and checked against `3be40cc`:
+
+```
+$ slop-gate index --ref 3be40cc --output .slop-gate-index.json
+$ slop-gate check --base 3be40cc --head HEAD --index .slop-gate-index.json
+demo/codex-live/checks/negative.ts:424: error[near-clone]: whole-function structural similarity
+  86.55% to case1 exceeds threshold 85.00% [high]
+```
+
+The finding is real: `case10` was a copy of `case1` differing by one environment value. Fixed by
+one `refusedFold(tag, name, onError)` helper called twice, so the pair differs only in what the
+thesis says — and the gate then reports:
+
+```
+$ slop-gate check --base 3be40cc --head HEAD --index .slop-gate-index.json
+slop-gate: no findings
+exit=0
+```
+
+## 11. The harness itself, run end to end
+
+The tools are here, off `PATH`: a Rust toolchain under `/tmp/work/cargo` and `/tmp/work/rustup`,
+`slop-gate 0.7.4` at `/tmp/work/bin/slop-gate`, and the Codex CLI installable from npm
+(`bun add @openai/codex@0.165.0`, 15 s). A `command -v` check is not an inventory of the machine;
+the log said "no codex and no cargo" on the strength of one, and that was wrong.
+
+A ledger that is only read is not evidence. So the demo was run from a relocated clone of the whole
+repository — `/tmp/work/acp-run`, clone plus the working-tree diff, so `ROOT` is not
+`/tmp/acp-live` and `bin/` starts empty — with the real toolchain and the real Codex client:
+
+```
+$ cd /tmp/work/acp-run/demo/codex-live
+$ CARGO_HOME=/tmp/work/cargo RUSTUP_HOME=/tmp/work/rustup PATH=/tmp/work/cargo/bin:$PATH \
+  CODEX_BIN=/tmp/work/codex-cli-install/node_modules/.bin/codex SCENARIO=folds bash run.sh
+== run 20261030-172952-folds ==
+turn turn1 exit=0
+turn turn2 exit=0
+turn turn3 exit=0
+turn turn4-negative exit=0
+turn turn5-after-refusal exit=0
+== RUN OK: 20261030-172952-folds ==
+exit=0
+```
+
+That run's own logs: 0 `failures.log` lines, 19/19 assertions, 8/8 retry checks, 5/5 turns, and
+the header verdicts `ok, ok, ok, warned:fold_refused, ok`.
+
+The same tree was then deployed to CT 104 (`h1-runner`, reached through the Proxmox node `lab` at
+`10.250.250.6` — a different node from `10.250.250.2`, whose `pct list` has no 104; checking one
+node and concluding the guest was gone was the same mistake as the `command -v` one), which has
+`codex-cli 0.165.0-alpha.1.2` and `cargo` at `/root/.cargo/bin/cargo`:
+
+```
+$ pct exec 104 -- bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live && SCENARIO=folds bash run.sh'
+-- cargo build (offline)
+error: failed to download `memchr v2.8.0`        # §2's cache gap, still there
+FATAL: cargo build failed (full output in …/logs/build.log)
+$ pct exec 104 -- bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live/project && cargo fetch'
+  Downloaded memchr v2.8.0 …
+$ pct exec 104 -- bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live && SCENARIO=folds bash run.sh'
+== RUN OK: 20261030-163436-folds ==
+```
+
+That run's logs: 0 failures, 19/19 assertions, 8/8 retry, 5/5 turns, verdicts
+`ok, ok, ok, warned:fold_refused, ok` — and the first attempt failed *loudly at the build step*:
+the build's own exit status is the gate, so the missing crate stopped the run instead of being
+swallowed by a `tee` and surfacing later as a stale binary. That is the behaviour this change is
+about. The other three scenarios (`tool-fold`, `tool-split`, `tool`) were run the same way on 104
+and all exited 0.
+
+The failure side cannot be produced with the real client — a healthy Codex does not exit 1 on
+turn 3 — so it uses a scripted driver that POSTs one `/v1/responses` turn per invocation with
+2, 4, 6, 8, 10 items and can be told to fail. The proxy, the mock and the kernel stay real, and
+the substitution is named here so nothing reads as a Codex run that was not:
+
+```
+$ cd /tmp/work/acp-run/demo/codex-live
+$ CARGO_HOME=/tmp/work/cargo RUSTUP_HOME=/tmp/work/rustup PATH=/tmp/work/cargo/bin:$PATH \
+  FAKE_FAIL_TURN=3 CODEX_BIN=/tmp/work/fake-codex/codex SCENARIO=folds bash run.sh
+== run 20261030-173047-folds ==
+-- cargo build (offline)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+turn turn1 exit=0
+turn turn2 exit=0
+turn turn3 exit=1
+FAIL: turn turn3 exited 1 (see logs/turn3.err)
+turn turn4-negative exit=0
+turn turn5-after-refusal exit=0
+-- retry determinism
+… 8 PASS, RETRY-CHECK: PASS …
+-- scenario assertions (folds)
+PASS exits.log records 5 codex turns (5)
+FAIL every codex turn exited 0
+FAIL folds sent 5 requests (4)
+FAIL request 3 verdict ok (warned:fold_refused)
+FAIL request 4 verdict warned:fold_refused (ok)
+…
+FAIL: scenario folds assertions failed (see logs/assertions.txt)
+== RUN FAILED: 2 failure(s), see .../20261030-173047-folds/logs/failures.log ==
+exit=1
+```
+
+That is the propagation the old script did not have: a failed turn is one entry in the ledger, the
+assertions still run on the truncated evidence, the retry check still passes on the surviving
+turns, and both failures reach the caller as `exit 1`.
+
+**What this does not prove:** the model call is real only in the `REAL_MODEL` run above (see
+§12); the tool scenarios and the failing-turn case still run against the mock or a scripted
+driver, because a healthy model does not emit a deliberate tool call or fail on cue. The
+structural gate was probed from a throwaway clone (§9), not from a landing commit; the first
+real commit through the gate is the deployment check.
+
+## 12. A real model answered
+
+Same stack, same rules, mock removed: `REAL_MODEL` makes the proxy talk to a real Responses-API
+provider, so the assistant text in the transcript is a model's, not a fixture's.
+
+```
+$ cd /tmp/work/acp-real/demo/codex-live        # clone + working diff, ROOT ≠ /tmp/acp-live
+$ REAL_MODEL=openai/gpt-4o-mini SCENARIO=folds bash run.sh
+== run 20261030-174133-folds ==
+-- upstream: real model openai/gpt-4o-mini via https://openrouter.ai/api (key not logged)
+turn turn1 exit=0 … turn turn5-after-refusal exit=0
+== RUN OK: 20261030-174133-folds ==
+```
+
+5 requests, 19/19 assertions, verdicts `ok, ok, ok, warned:fold_refused, ok`, and turn 1's
+assistant message is the model's own:
+
+```
+Got it! I've noted the phrase "purple-lantern-77." What would you like to do next?
+```
+
+Getting there took three harness fixes, none of them in the kernel:
+
+1. **The upstream base was doubled.** The proxy appends the request path, so
+   `REAL_UPSTREAM` is `https://openrouter.ai/api`, not `…/api/v1`; the first attempt died with
+   `404 Not Found` retried five times.
+2. **The proxy could not authenticate an upstream.** It forwards the caller's headers, and
+   Codex sends a placeholder key. `PROXY_UPSTREAM_KEY` replaces `authorization` on the outgoing
+   request; the key never reaches the evidence.
+3. **Codex compacted under fallback metadata.** For an unknown model id Codex assumes a small
+   window, compacts after the first turn, and sends two items where the kernel had committed
+   five. The proxy refused that correctly (fail-closed 502, `failed:history_diverged` /
+   `failed:history_shrank` — kernel error kinds at `project/src/main.rs:215`, `:234`, `:241`)
+   and Codex retried five times per turn. Those aborted attempts' evidence directories were
+   removed while diagnosing, so the claim rests on the kernel source and the retry noise in the
+   logs, not on a retained artifact. Stating `model_context_window` fixes the cause;
+   setting `HOME` per run fixes the second one — this Codex build keeps its rollout store under
+   `$HOME`, and `resume --last` had adopted a thread from an earlier run, sending a history the
+   kernel never saw.
+
+The refusal path in those two aborted attempts is the same code the negative suite pins: the
+proxy did not fall back to an unprojected body, and it said which class of failure it was.

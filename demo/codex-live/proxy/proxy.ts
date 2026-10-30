@@ -14,9 +14,15 @@
 // synthesised, mirroring Codex's own message shape.
 //
 // A fold is never decided here: control.json maps a request ordinal to the
-// caller-supplied fold (or to nothing). When the kernel refuses a fold the proxy
-// records the exact fault, reports which path it took, and forwards the
-// unprojected body rather than sending a mutilated one.
+// caller-supplied fold (or to nothing).
+//
+// Three outcomes are distinct on the wire, and the header names which one:
+//   ok:<blocks>:<len>                    the projection was applied
+//   warned:fold_refused:<blocks>:<len>   the fold was refused, the CURRENT
+//                                        committed projection is still forwarded
+//   failed:<kind> / mismatch:alignment   the kernel produced nothing usable;
+//                                        fail closed with 502 unless it provably
+//                                        holds no projection (see below)
 //
 // One request is handled as a sequence of named steps, each in its own function:
 // forward (non-Responses traffic) → parse → split → project → check alignment →
@@ -27,6 +33,10 @@ import { join } from "node:path";
 
 const PORT = Number(process.env.PROXY_PORT ?? "18001");
 const UPSTREAM = process.env.PROXY_UPSTREAM ?? "http://127.0.0.1:18002";
+// When the upstream is a real provider, the caller's key is a placeholder: the
+// proxy's key is the one that authenticates the model call, and it is never
+// logged (only its presence is).
+const UPSTREAM_KEY = process.env.PROXY_UPSTREAM_KEY ?? "";
 const BIN = process.env.ACP_PROJECT_BIN ?? "/tmp/acp-live/bin/acp-project";
 const RECORDS = process.env.PROXY_RECORDS ?? "/tmp/acp-live/requests";
 const CONTROL = process.env.PROXY_CONTROL ?? "/tmp/acp-live/control.json";
@@ -195,6 +205,7 @@ function forwardHeaders(inbound: Headers): Headers {
   headers.delete("content-encoding");
   headers.delete("content-length");
   headers.delete("host");
+  if (UPSTREAM_KEY) headers.set("authorization", `Bearer ${UPSTREAM_KEY}`);
   return headers;
 }
 
@@ -217,6 +228,17 @@ function writeRecord(tag: string, suffix: string, value: unknown) {
 
 // ---------------------------------------------------------------- one request
 let ordinal = 0;
+
+// A committed projection cannot be recovered from the log: only the kernel can
+// re-render it. So once the kernel *may* hold one, forwarding the caller's
+// unprojected body would hand the model a conversation the kernel has already
+// replaced — the fold committed, its summary gone from the model's view.
+//
+// The flag is raised before dispatching a turn that carries a fold (that fold
+// may commit even if the reply is lost) and as soon as a `projection` reply is
+// parsed. It is deliberately never cleared: memory of one commit is permanent
+// for this process.
+let kernelMayHoldProjection = false;
 
 type ParsedBody =
   | { ok: true; body: any }
@@ -271,8 +293,11 @@ function matchFold(messages: any[]): any {
 }
 
 // One serialized exchange with the kernel. A dead service is an error result,
-// not a thrown turn.
+// not a thrown turn. A turn carrying a fold may commit before its reply is
+// lost, so the kernel is marked as possibly holding a projection from the
+// moment the turn is dispatched.
 async function projectTurn(messages: any[], fold: any): Promise<any> {
+  if (fold) kernelMayHoldProjection = true;
   try {
     return await serial(() => exchange(fold ? { type: "turn", messages, fold } : { type: "turn", messages }));
   } catch (e) {
@@ -280,46 +305,90 @@ async function projectTurn(messages: any[], fold: any): Promise<any> {
   }
 }
 
-// The kernel refused the turn (or the service died). Record the exact fault and
-// either forward the unprojected body or fail the request, per PROXY_ON_ERROR.
-function refuseProjection(ctx: Ctx, n: number, tag: string, body: any, fold: any, projection: any): Promise<Response> | Response {
-  const meta = { ordinal: n, fold, error: projection, input_len: body.input.length, path: ON_ERROR };
-  writeRecord(tag, "meta", meta);
-  console.error(`proxy: request ${n} REFUSED by kernel: ${projection.kind}: ${projection.detail}`);
-  if (ON_ERROR === "passthrough") {
-    console.error(`proxy: request ${n} -> forwarding the UNPROJECTED body (kernel state unchanged)`);
-    return forward(ctx, JSON.stringify(body), { "x-acp-projection": `refused:${projection.kind}` });
-  }
-  return new Response(
-    JSON.stringify({ error: { type: "acp_projection_refused", kind: projection.kind, message: projection.detail } }),
-    { status: 502, headers: { "content-type": "application/json", "x-acp-projection": `refused:${projection.kind}` } },
-  );
+// The one 502 shape used by every fail-closed verdict.
+function failClosed(error: any, verdict: string): Response {
+  return new Response(JSON.stringify({ error }), {
+    status: 502,
+    headers: { "content-type": "application/json", "x-acp-projection": verdict },
+  });
 }
 
-// Positional alignment is load-bearing: msg_ids[i] must name conversation[i].
-// Length equality alone would let a reordered or duplicated id list substitute
-// the wrong original text, so the ids must also be strictly increasing — the
-// kernel allocates them monotonically and never repeats one. If they ever
-// disagree, refuse the rewrite instead of corrupting silently.
-function alignIds(projection: any, conversation: any[], n: number, tag: string, fold: any): { ok: true; ids: number[] } | { ok: false } {
-  const ids: number[] = Array.isArray(projection.msg_ids) ? projection.msg_ids : [];
-  const monotonic = ids.every((id, i) => Number.isInteger(id) && (i === 0 || id > ids[i - 1]));
-  if (ids.length === conversation.length && monotonic) return { ok: true, ids };
-  const meta = {
+// The kernel produced no projection at all: the service died, or it answered
+// with an error. That is a FAILURE, not a fold refusal — nothing was decided
+// about the caller's fold. Record the exact fault, then decide the path:
+// forward the raw log only when the kernel provably holds nothing (first
+// request, no fold yet); otherwise fail closed, because a projection may
+// already be committed and the log is no longer what the kernel stands behind.
+function failProjection(ctx: Ctx, n: number, tag: string, body: any, fold: any, projection: any): Promise<Response> | Response {
+  const kind = String(projection?.kind ?? "unknown");
+  const detail = String(projection?.detail ?? "no detail");
+  const verdict = `failed:${kind}`;
+  const degraded = !kernelMayHoldProjection && ON_ERROR === "passthrough";
+  const path = degraded ? "passthrough" : "fail-closed";
+  writeRecord(tag, "meta", { ordinal: n, fold, error: projection, input_len: body.input.length, verdict, path });
+  console.error(`proxy: request ${n} PROJECTION FAILED (${kind}): ${detail}; path=${path}`);
+  if (!degraded) return failClosed({ type: "acp_projection_failed", kind, message: detail }, verdict);
+  console.error(`proxy: request ${n} DEGRADED — kernel holds no projection yet, forwarding the UNPROJECTED body (${verdict})`);
+  return forward(ctx, JSON.stringify(body), { "x-acp-projection": verdict });
+}
+
+// The kernel allocates ids monotonically and never repeats one; a reordered or
+// duplicated list would let the rebuild substitute the wrong original text.
+function strictlyIncreasing(ids: number[]): boolean {
+  return ids.every((id, i) => Number.isInteger(id) && (i === 0 || id > ids[i - 1]));
+}
+
+// Every message that names a conversation item must name one `msg_ids` lists.
+// A `msg` outside the list would be synthesised by rebuildItems as a fresh
+// message, i.e. the model would see text the kernel never retained.
+function refsResolvable(messages: any[], ids: number[]): boolean {
+  const known = new Set(ids);
+  return messages.every((m: any) => m?.msg == null || (Number.isInteger(m.msg) && known.has(m.msg)));
+}
+
+// Positional alignment is load-bearing: msg_ids[i] must name conversation[i],
+// the answer must have the shape we rewrite, and every reference in it must
+// resolve. Returns the first fault, or null.
+function alignmentReason(projection: any, conversation: any[]): string | null {
+  if (!Array.isArray(projection.messages) || !Array.isArray(projection.msg_ids)) return "shape";
+  const ids: number[] = projection.msg_ids;
+  if (ids.length !== conversation.length) return "length";
+  if (!strictlyIncreasing(ids)) return "monotonic";
+  if (!refsResolvable(projection.messages, ids)) return "unknown_ref";
+  return null;
+}
+
+type Alignment = { ok: true; ids: number[] } | { ok: false; reason: string };
+
+function alignIds(projection: any, conversation: any[]): Alignment {
+  const reason = alignmentReason(projection, conversation);
+  return reason === null ? { ok: true, ids: projection.msg_ids } : { ok: false, reason };
+}
+
+// The kernel's answer cannot be laid over the request we sent. There is no safe
+// body to forward: the raw log is not what the kernel stands behind, and a
+// guessed rewrite would splice the wrong text. This is its own verdict, and it
+// always fails closed.
+function mismatchProjection(n: number, tag: string, fold: any, projection: any, conversation: any[], reason: string): Response {
+  const ids: number[] = Array.isArray(projection?.msg_ids) ? projection.msg_ids : [];
+  const monotonic = strictlyIncreasing(ids);
+  writeRecord(tag, "meta", {
     ordinal: n,
     fold,
     kind: "alignment_mismatch",
+    reason,
     msg_ids: ids.length,
     conversation: conversation.length,
     monotonic,
-    stats: projection.stats,
-    path: "passthrough",
-  };
-  writeRecord(tag, "meta", meta);
-  console.error(
-    `proxy: request ${n} REFUSED: alignment mismatch, msg_ids=${ids.length} conversation=${conversation.length} monotonic=${monotonic}; forwarding the UNPROJECTED body`,
+    stats: projection?.stats,
+    verdict: "mismatch:alignment",
+    path: "fail-closed",
+  });
+  console.error(`proxy: request ${n} ALIGNMENT MISMATCH (${reason}): msg_ids=${ids.length} conversation=${conversation.length}; failing closed`);
+  return failClosed(
+    { type: "acp_projection_mismatch", reason, msg_ids: ids.length, conversation: conversation.length, monotonic },
+    "mismatch:alignment",
   );
-  return { ok: false };
 }
 
 // Re-express the projection as the original items wherever it still names one.
@@ -371,6 +440,10 @@ function finishProjection(
   projection: any,
   rebuilt: { rebuilt: any[]; reused: number; synthesised: number },
 ): Promise<Response> {
+  // A refused fold is not a refused turn: the kernel returns the projection it
+  // still stands behind, with a warning naming the fault. That is a distinct
+  // verdict from success and from failure, and the body stays projected.
+  const verdict = projection.warning ? `warned:${projection.warning.kind}` : "ok";
   const rewritten = { ...body, input: spliceProjection(body.input, split.firstConvIndex, rebuilt.rebuilt) };
   writeRecord(tag, "after", rewritten);
   writeRecord(tag, "meta", {
@@ -384,21 +457,19 @@ function finishProjection(
     rebuilt_synthesised: rebuilt.synthesised,
     unknown_types: split.unknown,
     warning: projection.warning ?? null,
+    verdict,
+    path: "projected",
     messages: projection.messages.map((m: any) => ({ role: m.role, msg: m.msg ?? null, summary: !!m.summary, text: m.text })),
   });
   const s = projection.stats;
   console.error(
     `proxy: request ${n} fold=${fold ? JSON.stringify(fold) : "none"} policy=${split.policy.length} conversation=${s.input_len}->${s.projection_len} items, ${s.input_chars}->${s.projection_chars} chars, blocks=${JSON.stringify(s.blocks)}, summaries=${s.summary_items}, refs=${s.refs_validated}/${s.refs_validated + s.refs_failed}, reused=${rebuilt.reused} synthesised=${rebuilt.synthesised}`,
   );
-  // A refused fold is not a refused turn: the kernel returns the projection it
-  // still stands behind, with a warning naming the fault. Surface it loudly, and
-  // keep the body projected — do not fall back to the unprojected conversation.
   if (projection.warning) {
     console.error(
       `proxy: request ${n} FOLD REFUSED by kernel (${projection.warning.kind}): ${projection.warning.detail} — forwarding the CURRENT committed projection unchanged`,
     );
   }
-  const verdict = projection.warning ? `warned:${projection.warning.kind}` : "ok";
   return forward(ctx, JSON.stringify(rewritten), { "x-acp-projection": `${verdict}:${s.blocks.join(",")}:${s.projection_len}` });
 }
 
@@ -420,9 +491,12 @@ async function handleResponses(ctx: Ctx, rawBody: Buffer, encoding: string): Pro
   const messages = toMessages(split.conversation);
   const fold = matchFold(messages);
   const projection = await projectTurn(messages, fold);
-  if (projection.type !== "projection") return refuseProjection(ctx, n, tag, body, fold, projection);
-  const aligned = alignIds(projection, split.conversation, n, tag, fold);
-  if (!aligned.ok) return forward(ctx, JSON.stringify(body), { "x-acp-projection": "refused:alignment" });
+  if (projection?.type !== "projection") return failProjection(ctx, n, tag, body, fold, projection);
+  // From here the kernel holds something it can re-render: the raw log is no
+  // longer a safe fallback for this process, whatever happens next.
+  kernelMayHoldProjection = true;
+  const aligned = alignIds(projection, split.conversation);
+  if (!aligned.ok) return mismatchProjection(n, tag, fold, projection, split.conversation, aligned.reason);
   const rebuilt = rebuildItems(projection, aligned.ids, split.conversation);
   return finishProjection(ctx, n, tag, body, split, fold, projection, rebuilt);
 }

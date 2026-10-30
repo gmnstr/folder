@@ -21,17 +21,21 @@ mock:18002  (Bun)  ── valid Responses SSE, "ack N"
 | file | LOC | what it is |
 |---|---|---|
 | `project/src/main.rs` | 548 | `acp-project`: long-lived NDJSON service over the kernel (`Host` + `History` in memory across turns) |
-| `proxy/proxy.ts` | 446 | Bun HTTP shim on `POST /v1/responses`; owns the item mapping and the caller's fold rules |
+| `proxy/proxy.ts` | 515 | Bun HTTP shim on `POST /v1/responses`; owns the item mapping, the caller's fold rules and the verdict taxonomy |
 | `mock/mock.ts` | 141 | Bun SSE upstream; answers per request ordinal, optional tool call |
-| `run.sh` | 167 | builds, boots the stack, runs five `codex exec` turns, collects evidence |
-| `retry-check.sh` | 38 | retry determinism, without codex or the proxy |
+| `run.sh` | 219 | builds, boots the stack, runs five `codex exec` turns, asserts the scenario, exits nonzero on any failure |
+| `retry-check.sh` | 41 | retry determinism, without codex or the proxy; self-locating, exits on the assertion result |
+| `checks/verify.ts` | 233 | the assertions themselves: `retry <dir>` and `scenario <runDir> <scenario>` |
+| `checks/negative.ts` | 391 | the failure taxonomy, real proxy + real mock against a scripted kernel |
+| `checks/fake-project.sh` | 27 | that scripted NDJSON kernel, one step file per request |
 
-**1340 LOC total**, of which ~40 % is comments and evidence plumbing. The line counts grew when
+**2115 LOC total**, of which ~40 % is comments and evidence plumbing. The line counts grew when
 each of the two big functions was split into named steps of one job each — `main.rs` now reads
 `turn_inner` (receive → reconcile → plan → project → answer) over `reconcile`, `check_prefix`,
 `append_remainder`, `fold_from_request`, `render_projected` and `apply_fold`/`record_fold`, and
-`proxy.ts` reads `fetch` → `handleResponses` over `matchFold`, `projectTurn`, `alignIds`,
-`rebuildItems`, `spliceProjection` and `finishProjection`. No behaviour changed; the re-run
+`proxy.ts` reads `fetch` → `handleResponses` over `matchFold`, `projectTurn`, `alignmentReason`
+/`alignIds`, `rebuildItems`, `spliceProjection` and `finishProjection`, with the two failure
+paths in `failProjection` and `mismatchProjection`. No behaviour changed; the re-run
 numbers below are the pre-split ones. The kernel itself is
 consumed as a path dependency (`vendor/acp-kernel`, a copy of `acp-rust` @ `e09f53d`) and was
 not modified.
@@ -179,6 +183,39 @@ projection unchanged`, `003-after.json` is byte-identical to `003-before.json`, 
 never a failed turn. This is the group rule doing real work: without the declared group the same
 span would have folded a call away from its own result.
 
+### Failure classes are three, not one
+
+Both negative runs above end in the same shape — a `warning` on a projection the kernel still
+stands behind — and it took a second look to notice that the proxy had been treating three
+different things as one. **A fold refusal is not a failure.** The kernel rejects the *request
+to fold*, keeps the state it already committed, and answers with a valid projection plus
+`warning:{kind:"fold_refused"}`; the proxy forwards that projection, header
+`warned:fold_refused:1:6`, and the turn completes (`checks/negative.ts` case 1: HTTP 200, the
+summary in the forwarded body, the folded text gone, the mock asked once).
+
+**A service failure or a transport death after any possible commit is a failure, and it fails
+closed.** Once a turn carrying a fold has been dispatched the kernel may have committed it even
+if the reply never arrives, so forwarding the caller's raw log would hand the model a
+conversation the kernel has already replaced — a silent divergence, not a degradation. Those
+cases answer 502 `{type:"acp_projection_failed",kind,message}` with `x-acp-projection:
+failed:<kind>`, `path:"fail-closed"` in the meta, and nothing reaches the upstream (cases 2 and
+3; `mock count still 1`). An **alignment mismatch** is its own verdict for the same reason:
+`mismatch:alignment`, 502, `path:"fail-closed"`, never a passthrough (case 5). Because state
+survives the failed request, the client's retry is answered from the committed projection again
+— case 4 gets 200, 502, 200 with the third header and body equal to the first.
+
+**Only a service failure with nothing committed is degraded, and it says so.** Before any
+projection exists there is no committed state to lose, so `PROXY_ON_ERROR=passthrough` may
+forward the raw body — but the header still reads `failed:service_call_failed`, the meta carries
+`path:"passthrough"`, and the proxy logs a `DEGRADED` line instead of pretending it projected
+(case 6). That is the single remaining unlabelled-by-omission path, and it is now labelled.
+
+One limit stays, and it is a property of the seam rather than of this proxy: alignment binds ids
+to *positions*, not to content. A kernel that renumbered consistently — `[100,101]` naming the
+same two items, with `messages` referencing 100 and 101 — would pass every check here and splice
+the wrong original text. Catching that needs an id-space commitment on the kernel side, which
+`project/src/main.rs` (out of scope for this change) does not expose.
+
 ## What Codex did that we did not expect
 
 1. **It retries 5xx silently with the identical body.** A proxy 502 on request 1 produced an
@@ -249,9 +286,11 @@ The four ignored frames can be dropped: a stream of `response.created` + `output
   history only).
 - **Folds are caller-supplied only** — one flat range per turn, `tier: 1`, no nesting, no
   automatic policy, no tiers, no nudges. That is the brief, and it is all the service implements.
-- **The negative case is a fold, not a protocol failure.** Rejections surface as a `warning` on a
-  valid projection (agent-visible behaviour unchanged); only a lost `acp-project` process or an
-  alignment mismatch falls back to the unprojected body.
+- **The negative cases do not all end the same way.** A fold refusal arrives as a `warning` on a
+  valid projection and the committed projection is forwarded unchanged; once anything may have
+  been committed, a service failure or an alignment mismatch is a 502 and the raw log is never
+  forwarded. Only a first request that carries no fold may be passed through — and it is still
+  labelled `failed:<kind>`. See "Failure classes are three, not one".
 - **Ports 18001/18002 and `CODEX_HOME=/tmp/acp-live/codex-home`** are fixed; a crashed run leaves
   them held unless `run.sh` reclaims them (it does, via `ss -ltnp`, because `fuser` is absent).
 
