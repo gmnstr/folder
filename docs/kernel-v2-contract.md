@@ -281,6 +281,10 @@ the state machine; `journal.rs` uses it.
    when the host asks for one (`issue_render_view`) and is immutable; the kernel
    still renders from history on every call, and it does not reuse a previous
    render view even when nothing changed.
+9. **One journal diagnostic is coarse** (`src/journal.rs:225`, see §7.1): a
+   payload followed by a non-commit record can report `expected == found` when
+   the declared revision matches what the position should hold. Fail-closed
+   behaviour is unaffected; the message stays until the byte codec lands.
 
 ## 6. As built (stage 2–3 record)
 
@@ -336,3 +340,25 @@ documentation and diagnostics, and are remediated here:
 Residual limitation of the review itself: the review profile could not execute
 `cargo test` (shell denied), so the suite result in that round is dispatcher-run
 evidence, not reviewer-run. The re-verification on this hash is recorded in §6.
+
+### 7.1 Re-verification of the remediation (commit `7bcdb5b`)
+
+A second, targeted review read a byte-identical fixture of `7bcdb5b`
+(`fixtures/tree-7bcdb5b`, MANIFEST with per-file sha256) and returned
+`DONE-WITH-DEVIATIONS`: **FR-1 RESOLVED, FR-2 RESOLVED, FR-3 RESOLVED, FR-4
+RESOLVED, no new defect of the same class.** It reached that from static reading
+and cited the deciding lines (README.md:10-12, 28-31, 421-444; journal.rs:191,
+217; retrieval.rs:99-112; the tests at conformance.rs:944-956 and
+retrieval.rs:192-212). Its own caveat is honest and is carried here: `shell` was
+denied again, so the 131-test pass and the 48/48 kill run remain
+dispatcher-executed evidence, not reviewer-executed.
+
+One accepted residual (diagnostic, not a recovery hazard): at
+`src/journal.rs:225` a payload followed by a non-commit record reports
+`expected == found` when the payload declares exactly the revision that position
+should hold. Recovery still fails closed, and the interleaving case is covered by
+`tests/conformance.rs` (`swap_kind`), but the message is uninformative about
+*why* that position is damaged. Fixing it means separating "the revision is
+wrong" from "the record after the payload is not its commit"; that is a codec
+concern, and it is deferred with the file-backed journal rather than patched with
+a message change.
