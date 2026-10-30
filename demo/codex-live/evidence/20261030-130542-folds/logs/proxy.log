@@ -1,0 +1,7 @@
+proxy: listening on 127.0.0.1:18001 -> http://127.0.0.1:18002, rules=[{"at_conv_len":4,"tail":1,"summary":"Earlier context, caller-folded: the environment preamble and the first exchange were folded into this line."},{"at_conv_len":8,"first_n":2,"summary":"second, overlapping fold attempt"}], on_error=passthrough
+proxy: request 1 fold=none policy=2 conversation=2->2 items, 496->496 chars, blocks=[], summaries=0, refs=0/0, reused=2 synthesised=0
+proxy: request 2 fold={"first_n":3,"summary":"Earlier context, caller-folded: the environment preamble and the first exchange were folded into this line.","at_conv_len":4} policy=2 conversation=4->2 items, 543->179 chars, blocks=[1], summaries=1, refs=4/4, reused=1 synthesised=1
+proxy: request 3 fold=none policy=2 conversation=6->4 items, 571->207 chars, blocks=[1], summaries=1, refs=4/4, reused=3 synthesised=1
+proxy: request 4 fold={"first_n":2,"summary":"second, overlapping fold attempt","at_conv_len":8} policy=2 conversation=8->6 items, 637->273 chars, blocks=[1], summaries=1, refs=4/4, reused=5 synthesised=1
+proxy: request 4 FOLD REFUSED by kernel (fold_refused): prepare refused: Range { op: 0, err: OverlapsCommitted { at: MsgId(1), block: BlockId(1) } } — forwarding the CURRENT committed projection unchanged
+proxy: request 5 fold=none policy=2 conversation=10->8 items, 688->324 chars, blocks=[1], summaries=1, refs=4/4, reused=7 synthesised=1

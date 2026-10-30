@@ -1,0 +1,7 @@
+PASS 4 responses (4)
+PASS turn 2 is a projection
+PASS turn 2' (replayed body) is byte-identical to turn 2
+PASS history length unchanged by the replay
+PASS turn 3 history is 6 items (6)
+PASS block 1 survives the replay ([1])
+RETRY-CHECK: PASS

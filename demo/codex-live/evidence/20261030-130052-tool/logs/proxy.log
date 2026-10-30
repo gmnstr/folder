@@ -1,0 +1,7 @@
+proxy: listening on 127.0.0.1:18001 -> http://127.0.0.1:18002, rules=[], on_error=passthrough
+proxy: request 1 fold=none policy=2 conversation=2->2 items, 494->494 chars, blocks=[], summaries=0, refs=0/0, reused=2 synthesised=0
+proxy: request 2 fold=none policy=2 conversation=4->4 items, 541->541 chars, blocks=[], summaries=0, refs=0/0, reused=4 synthesised=0
+proxy: request 3 fold=none policy=2 conversation=6->6 items, 896->896 chars, blocks=[], summaries=0, refs=0/0, reused=6 synthesised=0
+proxy: request 4 fold=none policy=2 conversation=8->8 items, 926->926 chars, blocks=[], summaries=0, refs=0/0, reused=8 synthesised=0
+proxy: request 5 fold=none policy=2 conversation=10->10 items, 991->991 chars, blocks=[], summaries=0, refs=0/0, reused=10 synthesised=0
+proxy: request 6 fold=none policy=2 conversation=12->12 items, 1042->1042 chars, blocks=[], summaries=0, refs=0/0, reused=12 synthesised=0

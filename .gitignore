@@ -2,3 +2,8 @@
 **/*.rs.bk
 /.slop-gate/
 slop-gate.sarif
+
+# demo build products and per-run scratch
+demo/codex-live/project/target/
+demo/codex-live/bin/
+demo/codex-live/evidence/*/codex-home/

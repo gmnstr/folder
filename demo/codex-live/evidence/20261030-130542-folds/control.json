@@ -1,0 +1,1 @@
+{"rules":[{"at_conv_len":4,"tail":1,"summary":"Earlier context, caller-folded: the environment preamble and the first exchange were folded into this line."},{"at_conv_len":8,"first_n":2,"summary":"second, overlapping fold attempt"}]}

@@ -1,0 +1,15 @@
+[package]
+name = "acp-project"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "acp-project"
+path = "src/main.rs"
+
+[dependencies]
+# The kernel crate at the repository root. The demo consumes it as a path
+# dependency and never modifies it.
+acp-txn = { package = "acp-transaction-prototype", path = "../../.." }
+serde_json = "1.0.149"
