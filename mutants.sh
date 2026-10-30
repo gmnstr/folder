@@ -18,6 +18,22 @@ export PATH=${CARGO_BIN:-/tmp/work/.cargo/bin}:$PATH
 PRISTINE=${PRISTINE:-/tmp/work/src.orig}
 rm -rf "$PRISTINE" && cp -a src "$PRISTINE"
 
+# Provenance: a kill log is only evidence for the tree it was produced from. The
+# digest below covers every tracked file's path, mode and blob id, so a log can be
+# tied to a checkout without trusting a timestamp. This log file itself is the one
+# tracked path excluded from the worktree digest: the run rewrites it, so including
+# it would make the digest describe a tree that no longer exists at the end.
+tree_provenance() {
+  local label=$1
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  echo "$label branch=$(git rev-parse --abbrev-ref HEAD) head=$(git rev-parse HEAD)"
+  echo "$label index=$(git ls-files -s | sha256sum | cut -d' ' -f1)"
+  echo "$label worktree=$(git diff -- . ':(exclude)MUTATION-EVIDENCE.log' | sha256sum | cut -d' ' -f1)"
+  echo "$label untracked=$(git ls-files -o --exclude-standard | grep -v '^MUTATION-EVIDENCE.log$' | sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
+}
+
+tree_provenance TREE
+
 restore() {
   rm -rf src && cp -a "$PRISTINE" src
   find src -name '*.rs' -exec touch {} +
@@ -41,7 +57,7 @@ run_mutant() { # name file marker replacement
   esc=${esc//&/\\&}
   sed -i "${line}s|.*|${esc}|" "src/${file}"
   local out
-  out=$(cargo test --lib --test conformance --test lifecycle --test slice 2>&1)
+  out=$(cargo test --lib --test conformance --test findings --test lifecycle --test slice 2>&1)
   if echo "$out" | grep -q "could not compile\|^error\[E"; then
     echo "MUTANT $name: did not compile"
     echo "$out" | grep -E "^error" | head -3
@@ -114,7 +130,7 @@ run_mutant "M24-load-skips-coverage-predicate" kernel.rs \
   '        if !self.transitive_sources(block).contains(&msg) {' '        if false {'
 run_mutant "M25-load-accepts-accounting-outside-binding" kernel.rs \
   '            if !bound.contains(msg) {' '            if false {'
-run_mutant "M26-recover-skips-binding-check" journal.rs \
+run_mutant "M26-recover-skips-binding-check" identity.rs \
   'kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
   '        let _ = &history;'
 
@@ -163,7 +179,9 @@ run_mutant "M43-render-view-is-not-a-capability" kernel.rs \
 run_mutant "M44-ignore-wrong-incarnation" kernel.rs \
   '        if incarnation != self.incarnation {' '        if false {'
 run_mutant "M45-recovery-accepts-identity-reuse" identity.rs \
-  '    if state.incarnation == incarnation {' '    if false {'
+  '    if state.spent.contains(&incarnation) {' '    if state.incarnation == incarnation {'
+run_mutant "M53-a-spent-lifetime-is-handed-back" identity.rs \
+  '    if state.spent.contains(&incarnation) {' '    if false {'
 run_mutant "M46-recovery-ignores-the-rollback-floor" identity.rs \
   '        if state.commit_rev.0 < floor.0 {' '        if false {'
 run_mutant "M47-damage-invents-a-revision" journal.rs \
@@ -173,6 +191,71 @@ run_mutant "M48-retrieved-child-loses-its-summary" retrieval.rs \
   '        BlockStatus::Retired(Retirement::Consumed(by)) => by == parent,' \
   '        BlockStatus::Retired(Retirement::Consumed(by)) => by == parent && false,'
 
+# --- review repair: capability generation, tier non-descent, policy ascent ----
+run_mutant "M49-capability-survives-a-refold" kernel.rs \
+  'if block.refolds != r.summary_version {' '        if false {'
+run_mutant "M50-fold-below-a-childs-tier" kernel.rs \
+  '            if tier < child.tier {' '            if false {'
+run_mutant "M51-load-accepts-tier-descent" kernel.rs \
+  '        if b.tier < child.tier {' '        if false {'
+run_mutant "M52-deeper-saturates-at-the-named-rung" tiers.rs \
+  '    tier.saturating_add(1)' '    tier.saturating_add(1).min(DEEPEST)'
+run_mutant "M54-the-summary-generation-wraps" kernel.rs \
+  '        if current.refolds == u32::MAX {' '        if false {'
+run_mutant "M55-load-accepts-an-unrecorded-lifetime" kernel.rs \
+  '        if !self.spent.contains(&self.incarnation) {' '        if false {'
+
+# --- adapter: the host-side obligations (run against the real binary) ----------
+# These are not kernel properties: the kernel records that a block is eligible for
+# refold, it cannot know whether the host surfaced the text. A mutant here is only
+# caught by driving `acp-project` through `demo/codex-live/checks/lifecycle.ts`.
+ADAPTER=demo/codex-live/project/src/main.rs
+
+run_adapter_mutant() { # name marker replacement
+  local name="$1" marker="$2" repl="$3"
+  if [ -n "${ONLY:-}" ] && [[ "$name" != *"$ONLY"* ]]; then return; fi
+  cp -a "$ADAPTER" "$ADAPTER.orig"
+  local hits line
+  hits=$(grep -cF -- "$marker" "$ADAPTER" || true)
+  if [ "$hits" != "1" ]; then
+    echo "MUTANT $name: marker matched $hits lines (want 1): $marker"
+    mv "$ADAPTER.orig" "$ADAPTER"
+    return
+  fi
+  line=$(grep -nF -- "$marker" "$ADAPTER" | cut -d: -f1)
+  local esc=${repl//\\/\\\\}
+  esc=${esc//&/\\&}
+  sed -i "${line}s|.*|${esc}|" "$ADAPTER"
+  local out
+  out=$( (cd demo/codex-live/project && cargo build --offline 2>&1) )
+  if ! echo "$out" | grep -q "Finished"; then
+    echo "MUTANT $name: did not compile"
+    echo "$out" | grep -E "^error" | head -3
+    mv "$ADAPTER.orig" "$ADAPTER"
+    return
+  fi
+  out=$( (cd demo/codex-live && bun checks/lifecycle.ts 2>&1) )
+  mv "$ADAPTER.orig" "$ADAPTER"
+  # `cp -a` kept the original mtime, so a restored file can look *older* than the
+  # binary the mutant just built and cargo would leave that binary in place.
+  touch "$ADAPTER"
+  local failed count
+  failed=$(echo "$out" | grep '^FAIL ' | sed 's/^FAIL //' | head -3 | paste -sd'; ' -)
+  count=$(echo "$out" | grep -c '^FAIL ')
+  echo "MUTANT $name -> $([ -n "$failed" ] && echo FAILED || echo SURVIVED)"
+  echo "  caught by ($count failed): ${failed:-<none>}"
+}
+
+run_adapter_mutant "A1-restore-does-not-expose-material" \
+  '                Ok(v) => Some(v),' '                Ok(_) => None,'
+run_adapter_mutant "A2-lifecycle-retry-is-carried-out-twice" \
+  '            && resp.get("committed").and_then(Value::as_bool) == Some(true)' \
+  '            && false'
+run_adapter_mutant "A3-lifecycle-leaves-the-turn-cache-stale" \
+  '            self.last = None;' '            // stale turn cache kept'
+(cd demo/codex-live/project && cargo build --offline >/dev/null 2>&1)
+
 restore
 echo "--- restored ---"
-cargo test --lib --test conformance --test lifecycle --test slice 2>&1 | grep -E "^test result:"
+cargo test --lib --test conformance --test findings --test lifecycle --test slice 2>&1 | grep -E "^test result:"
+tree_provenance TREE-AFTER

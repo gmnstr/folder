@@ -92,7 +92,10 @@ pub struct MsgRef {
 
 /// A capability over one committed block. `anchor` is the order token the block
 /// stood at when the reference was issued: a block whose span moved is a
-/// different capability even when its id is unchanged.
+/// different capability even when its id is unchanged. `summary_version` is the
+/// generation of the summary the reference was issued against: a refold replaces
+/// the summary without moving the anchor, so the anchor alone would let a
+/// capability that named the old text authorise an operation on the new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockRef {
     pub store: StoreId,
@@ -100,6 +103,7 @@ pub struct BlockRef {
     pub epoch: Epoch,
     pub block: BlockId,
     pub anchor: Seq,
+    pub summary_version: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +123,10 @@ pub enum RefError {
     /// The block exists but has been retired; its id is burned, not reusable.
     RetiredBlock(BlockId),
     AnchorMoved { block: BlockId, expected: Seq, found: Seq },
+    /// The block's summary was replaced after this reference was issued. The anchor
+    /// did not move, so without this the capability that named the old text would
+    /// authorise operations on text it never saw.
+    SummarySuperseded { block: BlockId, expected: u32, found: u32 },
     /// A refold was requested for a block the host has not restored inline.
     NotRestored(BlockId),
     /// A restore was requested for a block that is already restored.
@@ -373,6 +381,12 @@ pub struct State {
     /// verbatim on recovery; never derived from anything inside the state.
     pub store: StoreId,
     pub incarnation: Incarnation,
+    /// Every lifetime this store has ever written under, ending with the one above.
+    /// Refusing a lifetime that appears here is what makes "two recoveries of one
+    /// store never share an incarnation" (I1) a property the kernel can prove rather
+    /// than a promise the host makes: a state that re-adopted an earlier lifetime
+    /// would otherwise revive the capabilities that lifetime issued.
+    pub spent: BTreeSet<Incarnation>,
     pub epoch: Epoch,
     pub history_rev: HistoryRev,
     pub kernel_rev: KernelRev,
@@ -431,6 +445,17 @@ pub enum Defect {
     UncoveredBlock { index: usize },
     /// A refold may not lower a block's tier: detail never gets cheaper by refolding.
     TierRegression { block: BlockId, from: u8, to: u8 },
+    /// A parent was declared below the tier of a block it consumes. Tier is monotone
+    /// along consumption (I5): "deeper" must not mean "shallower" on one path, so a
+    /// parent may not sit beneath what it rolled up.
+    TierBelowChild { op: usize, child: BlockId, tier: u8, child_tier: u8 },
+    /// The state claims a lifetime that its own record of spent lifetimes does not
+    /// contain, so the state was not produced by any recovery this store performed.
+    LifetimeUnrecorded { incarnation: Incarnation },
+    /// A block has been refolded `u32::MAX` times and its summary generation has no
+    /// room left. Refusing is the only safe answer: a wrapped generation would
+    /// re-validate references naming a summary that has since been replaced.
+    RefoldLimit { block: BlockId },
     Cycle(BlockId),
     PlanDrift,
 }
@@ -536,6 +561,7 @@ impl Kernel {
             state: State {
                 store,
                 incarnation,
+                spent: BTreeSet::from([incarnation]),
                 epoch: history.epoch(),
                 history_rev: history.rev(),
                 kernel_rev: KernelRev(0),
@@ -559,6 +585,12 @@ impl Kernel {
     /// Load accepted state (after journal recovery). Provenance is re-proved and
     /// allocation counters are lifted above anything the recovered state holds,
     /// so a rollback cannot re-hand out an id that survives in that state.
+    ///
+    /// This is the low-level constructor: it adopts the state's own incarnation
+    /// verbatim and does no identity fencing. [`crate::identity::recover`] is the
+    /// supported restart route — it checks the recovery point, then calls this.
+    /// A caller that builds a kernel straight from a log skips the fence that makes
+    /// a dead lifetime's capabilities dead.
     pub fn from_state(mut state: State) -> Result<Kernel, Fault> {
         state.validate_provenance().map_err(Fault::Defect)?;
         state.next_block = state.next_block.max(state.blocks.keys().map(|b| b.0 + 1).max().unwrap_or(1));
@@ -851,6 +883,13 @@ impl Kernel {
         if found != r.anchor {
             return Err(RefError::AnchorMoved { block: r.block, expected: r.anchor, found });
         }
+        if block.refolds != r.summary_version {
+            return Err(RefError::SummarySuperseded {
+                block: r.block,
+                expected: r.summary_version,
+                found: block.refolds,
+            });
+        }
         Ok(r.block)
     }
 
@@ -866,6 +905,7 @@ impl Kernel {
             epoch: block.epoch,
             block: id,
             anchor: self.block_anchor(id)?,
+            summary_version: block.refolds,
         })
     }
 
@@ -1324,7 +1364,15 @@ impl Kernel {
         if !current.restored {
             return Err(Fault::Ref { op: oi, index: 0, err: RefError::NotRestored(block) });
         }
+        if current.refolds == u32::MAX {
+            // The summary generation is exhausted. Wrapping it would re-validate every
+            // reference that named a summary this block has already replaced.
+            return Err(Fault::Defect(Defect::RefoldLimit { block }));
+        }
         if let Some(t) = tier {
+            // Non-descent against the block's own rung subsumes the children check:
+            // `check_block_shape` guarantees the current tier is never below a child's,
+            // so a re-declared tier that clears the block also clears every child.
             if t < current.tier {
                 return Err(Fault::Defect(Defect::TierRegression { block, from: current.tier, to: t }));
             }
@@ -1366,6 +1414,7 @@ impl Kernel {
             items.push(ViewItem::of(m));
         }
         self.check_children(oi, children, index, consumed)?;
+        self.check_tier_above_children(oi, children, tier)?;
         self.check_group_complete(oi, &items, history)?;
         self.check_fold_sources(oi, &items, summary, children)?;
         Ok(PendingBlock { epoch: history.epoch(), tier, summary: summary.to_string(), sources: items, children: children.to_vec() })
@@ -1420,6 +1469,28 @@ impl Kernel {
             }
             if consumed.insert(*c, parent).is_some() {
                 return Err(Fault::Defect(Defect::DuplicateChild { op: oi, block: *c }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tier is monotone along consumption (I5). The kernel's half of that invariant is
+    /// non-descent: a parent may not be *shallower* than a child it consumes, because
+    /// then "deeper" would mean "shallower" on one path. Strict ascent is the policy's
+    /// job (`tiers::for_children`), because the scale is a naming decision and a caller
+    /// may legitimately name a parent at the same rung as its child.
+    fn check_tier_above_children(&self, oi: usize, children: &[BlockId], tier: u8) -> Result<(), Fault> {
+        for c in children {
+            let Some(child) = self.state.blocks.get(c) else {
+                continue;
+            };
+            if tier < child.tier {
+                return Err(Fault::Defect(Defect::TierBelowChild {
+                    op: oi,
+                    child: *c,
+                    tier,
+                    child_tier: child.tier,
+                }));
             }
         }
         Ok(())
@@ -1539,6 +1610,9 @@ impl Kernel {
 impl State {
     /// Prove that all dependencies resolve and the block graph is acyclic.
     pub fn validate_provenance(&self) -> Result<(), Defect> {
+        if !self.spent.contains(&self.incarnation) {
+            return Err(Defect::LifetimeUnrecorded { incarnation: self.incarnation });
+        }
         for (id, b) in &self.blocks {
             check_block_shape(*id, b, &self.blocks)?;
             check_retirement_status(*id, b, &self.blocks)?;
@@ -1548,7 +1622,11 @@ impl State {
 }
 
 /// A block names material: it has at least one source or child, every child exists,
-/// and no block is its own child.
+/// does not sit below a child in tier, and no block is its own child.
+///
+/// The tier rule is enforced here and not only when a fold is planned, so a durable
+/// state that descends in tier fails `validate_provenance` and is refused at recovery
+/// instead of being loaded and re-published.
 fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
     if b.sources.is_empty() && b.children.is_empty() {
         return Err(Defect::EmptySources { op: 0 });
@@ -1559,6 +1637,19 @@ fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) 
         }
         if c == &id {
             return Err(Defect::Cycle(id));
+        }
+        // Tier is monotone along consumption, and that has to hold of the state, not
+        // only of the proposals that built it: a durable block that sits *below* a
+        // child is refused here exactly like a missing dependency. Equality is legal
+        // — strict ascent belongs to the policy, not to the kernel.
+        let child = &blocks[c];
+        if b.tier < child.tier {
+            return Err(Defect::TierBelowChild {
+                op: 0,
+                child: *c,
+                tier: b.tier,
+                child_tier: child.tier,
+            });
         }
     }
     Ok(())

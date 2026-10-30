@@ -62,12 +62,37 @@ Active ──Restore──▶ Active+restored ──Refold──▶ Active (summ
   (`kernel/src/decompress.ts:252-270`): the flag flips, the block stays active and
   covers the same messages, no reference moves. The kernel records that the host
   surfaced this block's content; it does not change the projection.
+  *Kernel guarantee:* the flag is the only precondition a later refold needs.
+  *Host guarantee (adapter):* the restore response carries the retrieved material
+  (`retrieval::block(.., Depth::Full)`) for exactly that block, so the flag is
+  never set for text nobody was shown. Full depth, not one tier: a parent that
+  consumed a child still stands for the child's messages, and a line naming the
+  child's summary is not the material the child stands for — exposing the summary
+  would let a refold rewrite the parent over text the host never displayed.
 * `Refold` is the reference's refold-in-place (contract `E10`): same identity,
   same sources, same children, same tier unless re-declared, summary replaced,
   `restored` cleared, `refolds` incremented. Eligibility mirrors
-  `kernel/src/refold.ts:51-94` — the block must be restored, and so must every
-  active ancestor, because a summary inside an unrecovered summary is not
-  something the model can rewrite.
+  `kernel/src/refold.ts:51-94` — the block must be restored. The reference also
+  requires that every active ancestor be restored, and that clause is vacuous
+  rather than omitted: a fold consumes its children, so a block with an active
+  parent is retired and `validate_block_ref` rejects it with
+  `RefError::RetiredBlock` before eligibility is ever asked. The kernel therefore
+  checks `restored` on the named block only, and a retired child cannot be
+  refolded back into a live parent's provenance.
+* A `BlockRef` pins the summary the capability was minted over:
+  `BlockRef.summary_version` carries the block's `refolds` count at issue time and
+  `validate_block_ref` rejects a reference whose version has moved
+  (`RefError::SummarySuperseded`). Post-refold instructions name the text they
+  actually read instead of reusing authority over a summary the model never saw.
+  The generation is a `u32` and the limit is a refusal
+  (`Defect::RefoldLimit`), not a wrap: a wrapped generation would re-validate
+  every reference that named a summary the block has since replaced.
+* Re-declaring `tier` on a refold may not go below the block's own rung
+  (`Defect::TierRegression`) nor below a child's (`Defect::TierBelowChild`, the
+  same rule a new fold gets). Strict ascent over children is the *policy's* job —
+  `tiers::for_children` documents itself as sitting strictly above every child and
+  `tiers::deeper` never lowers a rung — while the kernel checks only non-descent,
+  as I5 states.
 * `Unfold` is the inverse of fold and is new (the reference has
   `deactivateBlock`, `kernel/src/decompress.ts:62-100`, but no proposal-level
   operation): the block retires, its covers are withdrawn and the messages render
@@ -206,6 +231,11 @@ Each rule is a named error; none is repaired implicitly.
 | refold with a summary equal to the block's transitive source text | `RangeError::SummaryIsSourceText` |
 | unfold a block whose parent consumes it in the same proposal | `Defect::ConflictingBlockOps` |
 | refold a block to a lower tier | `Defect::TierRegression` |
+| fold a block below the tier of a child it consumes | `Defect::TierBelowChild` |
+| accept or load a state whose block sits below a child's tier | `Defect::TierBelowChild` |
+| refold a block whose summary generation is exhausted (`u32::MAX`) | `Defect::RefoldLimit` |
+| load a state whose current lifetime is absent from its lifetime ledger | `Defect::LifetimeUnrecorded` |
+| recover under a lifetime the store has already written under | `RecoverError::IdentityReuse` |
 | consume a block twice | `Defect::DuplicateChild` |
 | fold a span containing an unnamed active block | `RangeError::UnnamedBlockInSpan` |
 | fold a span with a named child outside it | `RangeError::BlockOutsideSpan` |
@@ -214,8 +244,23 @@ Each rule is a named error; none is repaired implicitly.
 | block reference with the wrong store | `RefError::WrongStore` |
 | block reference with the wrong incarnation | `RefError::WrongIncarnation` |
 | block reference whose anchor moved | `RefError::AnchorMoved` |
+| block reference minted before a refold replaced the summary it named | `RefError::SummarySuperseded` |
 
 ## 3. Invariants (accepted state always satisfies)
+
+Invariant labels in this section are local to this contract: `I5`, `I8` and `I11`
+here mean tier monotonicity, the lifetime ledger and the summary-generation
+bound. They are **not** the identically numbered invariants of
+`docs/recovery-contract-spec.md` §8 (rollback floor, incarnation adoption,
+identity reuse). Cite the document with the number, never the number alone.
+
+Which party owes which promise:
+
+| Owner | Promise | Enforced or checked by |
+|---|---|---|
+| kernel | accepted state satisfies I1–I4 and I6–I11, plus its half of I5 (non-descent) | `accept`, `validate_provenance`, `from_state`, `validate_ref`/`validate_block_ref` |
+| policy (`tiers`) | a parent is named strictly above every child — and at the top of the `u8` scale it refuses to name one at all (`for_children_checked` ⇒ `None`) | `tiers::for_children_checked`; the saturating `for_children` cannot keep this promise at `u8::MAX` and says so |
+| host/adapter | a restore response carries the retrieved material (full depth) before the flag is recorded; an identical lifecycle body is answered from the record, not carried out twice; every recovery is minted a fresh lifetime (spec E1) | `demo/codex-live/project/src/main.rs` `expose`/`lifecycle`; `checks/lifecycle.ts`; the mint itself is host code the kernel cannot check (see I8, §5.14) |
 
 * **I1** One cover per message; covers name active blocks of the current epoch.
 * **I2** Every retired block has 0 covers. An active block that nothing covers is
@@ -227,17 +272,44 @@ Each rule is a named error; none is repaired implicitly.
 * **I4** A block's `sources` are exactly the messages its summary replaced
   directly; its transitive coverage is `sources ∪ children*`, which is what
   `check_cover` verifies.
-* **I5** `tier` is monotone along consumption: a parent's tier is strictly
-  greater than every child's tier when the policy assigns one
-  (`tiers::next_tier`), and the kernel only checks that a re-declared tier is
-  not lower than a child's.
+* **I5** `tier` is monotone along consumption, split by owner: the *policy*
+  (`tiers::for_children`, `tiers::deeper`) assigns a parent a tier strictly above
+  every child's, and the *kernel* enforces non-descent only — a fold or refold may
+  not put a block below a child's tier (`Defect::TierBelowChild`), a refold may
+  not lower a block's own tier (`Defect::TierRegression`), and both are re-checked
+  on load by `validate_provenance`. Equal tiers are legal: they are a naming
+  choice the kernel does not arbitrate, because `tier` is advisory
+  (`docs/kernel-v2-contract.md:278-279`). The policy cannot always keep its half:
+  a `u8` has a top, so `tiers::for_children_checked` reports `None` there instead
+  of naming a parent that only ties its child, and `for_children` — which keeps
+  the total signature — saturates at `u8::MAX` and documents that tie.
 * **I6** Rendering is a pure function of accepted state plus history, and every
   bound message appears at exactly one position (`render` tests).
 * **I7** Acceptance is all-or-nothing across blocks, actions and accounting.
 * **I8** Recovery adopts, never derives; identity is written, not remembered.
+  "Never reuse" is a ledger, not a comparison: `State.spent` records every
+  lifetime the store has written under, recovery refuses any member of it
+  (`RecoverError::IdentityReuse`), and `validate_provenance` refuses a state whose
+  current lifetime is not in the ledger (`Defect::LifetimeUnrecorded`). Comparing
+  only the current field would re-admit a lifetime abandoned one recovery ago.
+  The ledger's reach is exactly the journal's: a lifetime that commits is
+  recorded and refused for as long as that record survives — a host that truncates
+  the log back past the commit forgets the lifetime with it, and the rollback
+  floor is the separate defence against that, when the host supplies one
+  (`RecoveryPoint::fencing_only` sets `rollback_floor: None`, so it detects
+  nothing) — while a lifetime adopted and never committed is invisible to the next
+  recovery, because recovery may not write (spec A5) and the kernel has nothing
+  else to remember by. That last case is the host's promise, not the kernel's —
+  mint a fresh identity per recovery — and
+  `tests/findings.rs::an_adopted_lifetime_is_only_fenced_once_it_is_written`
+  pins both halves of the boundary. The ledger proves membership against a `State`
+  the caller supplies; it does not survive a caller that forges one (§5.12).
 * **I9** Every reference carries store, incarnation, epoch, view, identity, order
   and content; none is reconstructed from a display string.
 * **I10** No message id, block id or view id is reused within a session.
+* **I11** A summary generation is a bounded counter: a refold at `u32::MAX` is
+  refused (`Defect::RefoldLimit`) rather than wrapped, because a wrap would
+  re-validate references naming a summary the block has already replaced.
 
 ## 4. Module map after this phase
 
@@ -275,8 +347,13 @@ the state machine; `journal.rs` uses it.
    `kernel/src/decompress.ts:158-221`).
 6. **Multi-writer fencing is out of scope** (`docs/recovery-contract-spec.md`
    §12). The commit-revision gate is single-writer.
-7. **Tier is advisory.** The kernel rejects a parent tier lower than a child's
-   only when the policy declares tiers; nothing derives behaviour from it yet.
+7. **Tier is advisory.** The kernel rejects a block that sits below a child in
+   tier (at fold, at refold re-declaration, and on load — `Defect::TierBelowChild`)
+   and a refold that lowers a block's own rung (`Defect::TierRegression`), but
+   nothing derives behaviour from `tier`. Strict ascent above every child is the
+   policy's promise (`tiers::for_children`, `tiers::deeper`), not a kernel
+   guarantee: a host that assigns equal tiers is not corrected, because equality is
+   a naming choice.
 8. **`render` is not cached in the authoritative state.** A `RenderView` is stored
    when the host asks for one (`issue_render_view`) and is immutable; the kernel
    still renders from history on every call, and it does not reuse a previous
@@ -285,6 +362,53 @@ the state machine; `journal.rs` uses it.
    payload followed by a non-commit record can report `expected == found` when
    the declared revision matches what the position should hold. Fail-closed
    behaviour is unaffected; the message stays until the byte codec lands.
+10. **The lifetime ledger grows with every recovery.** `State.spent` records every
+    incarnation the store has written under, because "never reuse" is only
+    provable against a record. Nothing prunes it: a store that restarts a million
+    times carries a million `u128`s, all of them evidence. Pruning would need an
+    argument that a retired lifetime can never be presented again — exactly the
+    argument the ledger exists to replace.
+11. **The adapter's lifecycle replay cache holds one request.** A retry of the
+    immediately preceding lifecycle body is answered from the record; an older
+    lifecycle body re-sent after another lifecycle has committed is planned again
+    and refused by the kernel. That is the same one-step guarantee `turn` offers,
+    and a client that needs more must keep its own request identity.
+12. **The host is a trusted assembler.** `Host` exposes `kernel`, `history` and
+    `log`, and `State`'s fields are public too, so a caller can clone a state, put
+    a lifetime that is already in `spent` back into `incarnation`, and hand it to
+    `Kernel::from_state` — which adopts a state verbatim and does no identity
+    fencing. `Kernel::state()` hands out the clone this starts from.
+    `Kernel::with_identity`, `Kernel::new`, `Host::bootstrap` and
+    `Host::bootstrap_with` likewise start a kernel under any lifetime the caller
+    names (the last accepts a lifetime with no evidence), and `Log`'s mutators,
+    together with its public `records` field and the public fields of `Record`, let
+    a holder rewrite, append or truncate the durable record without going through a
+    mutator at all. The ledger therefore proves membership against
+    a `State` the caller supplies, not against a sealed object: it closes accidental
+    reuse, not forgery. A host that commits through `host.kernel.accept` writes no
+    durable record, and one that rebuilds a kernel straight from a log skips the
+    fence that makes a dead lifetime's capabilities dead. `Host::accept`,
+    `Host::reconcile` and `Host::recover` are the supported paths; the fields stay
+    public because tests and demos assemble hosts directly, and closing that surface
+    is a host-API change rather than a kernel guarantee. Pinned by
+    `tests/findings.rs::the_trusted_assembler_route_exists`,
+    which asserts the route exists so no future change can claim it closed without
+    removing it.
+13. **The adapter's fold request never nests.** `fold_from_request` issues
+    `Op::FoldRange` with no children, so the full-depth exposure of a parent that
+    consumed a child is implemented and unit-tested (`retrieval::block`,
+    `Depth::Full`) but not reachable through the adapter's wire surface. The
+    restore path exercises full depth only on childless blocks.
+14. **A lifetime adopted but never committed leaves no record.** Recovery may not
+    write (spec A5), so `adopt`'s insert into `State.spent` is in memory until the
+    next commit. Recover with lifetime *L*, issue capabilities, crash before any
+    commit, recover with *L* again: the journal never held *L*, so the second
+    adoption is accepted and *L*'s capabilities validate again. The kernel cannot
+    close this without writing during recovery, which the spec forbids and which
+    would make recovery depend on a write. The obligation is the host's — mint a
+    fresh identity per recovery (spec E1) — and §3's owner table now says so. A
+    host that derives identities from, say, the commit revision would violate I1
+    here while passing every other test.
 
 ## 6. As built (stage 2–3 record)
 
@@ -295,7 +419,17 @@ limitations in §5. The discriminating tests, by claim:
 |---|---|
 | sequential independent folds keep earlier coverage | `tests/lifecycle.rs::carry_preserves_earlier_coverage_across_independent_folds` |
 | an explicit retain withdraws coverage without losing content | `tests/lifecycle.rs::an_explicit_retain_withdraws_coverage_but_never_content` |
-| block identity survives restore and refold | `tests/lifecycle.rs::refold_replaces_the_summary_in_place_and_keeps_the_identity` |
+| block identity survives restore and refold | `tests/lifecycle.rs::refold_replaces_the_summary_in_place_and_supersedes_the_old_capability` |
+| a refold supersedes a capability minted over the old summary | `tests/findings.rs::a_refold_supersedes_the_capabilities_that_named_the_old_summary` |
+| a restart fences every capability of the dead lifetime | `tests/findings.rs::a_restart_refuses_a_capability_issued_by_the_dead_lifetime` |
+| a restart cannot reuse the recovered lifetime | `tests/findings.rs::a_restart_that_reuses_the_recovered_lifetime_is_refused` |
+| the tier policy never lowers a rung and always clears its children | `tests/findings.rs::the_tier_policy_never_lowers_a_block_and_always_clears_its_children` |
+| a parent folded below a child's tier is rejected | `tests/findings.rs::a_parent_folded_below_a_childs_tier_is_rejected` |
+| a durable state that descends in tier is refused at load | `tests/findings.rs::a_durable_state_that_descends_in_tier_is_refused_at_recovery` |
+| a lifetime abandoned one recovery ago is not handed back | `tests/findings.rs::a_lifetime_from_an_earlier_recovery_is_not_handed_back` |
+| a lifetime is fenced once it is written, and only then | `tests/findings.rs::an_adopted_lifetime_is_only_fenced_once_it_is_written` |
+| the summary generation refuses instead of wrapping | `tests/findings.rs::a_block_at_the_refold_limit_is_refused_rather_than_wrapped` |
+| a recovered durable view stays loadable while its refs fail | `tests/lifecycle.rs::recovery_adopts_the_store_and_a_fresh_incarnation` |
 | a retired id is never reused | `tests/lifecycle.rs::a_fold_cannot_reuse_a_retired_block_id` |
 | nested fold redirects covers to the parent | `tests/lifecycle.rs::a_nested_fold_retires_the_child_and_redirects_its_covers` |
 | a rollup needs no new material | `tests/lifecycle.rs::a_rollup_may_consume_blocks_without_new_material` |
@@ -317,8 +451,12 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 15 lib + 59 conformance + 28 lifecycle + 29 slice = 131 tests; 48/48
-mutants killed (`mutants.sh`, evidence in `MUTATION-EVIDENCE.log`).
+Suite: 15 lib + 59 conformance + 28 lifecycle + 11 findings + 29 slice = 142 tests,
+plus one `compile_fail` doctest guarding `identity::adopt`; 58/58 mutants killed
+(`mutants.sh`, evidence in `MUTATION-EVIDENCE.log`), including three adapter mutants
+driven through `demo/codex-live/checks/lifecycle.ts`.
+`tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
+`366c7fe` and passes here.
 `cargo run --bin acp-lifecycle-demo` prints the lifecycle end to end
 (`src/bin/acp-lifecycle-demo.rs`); the host adapter carries the same transitions
 over the line protocol (`demo/codex-live/project/src/main.rs`, `{"type":"lifecycle"}`).
@@ -362,3 +500,154 @@ should hold. Recovery still fails closed, and the interleaving case is covered b
 wrong" from "the record after the payload is not its commit"; that is a codec
 concern, and it is deferred with the file-backed journal rather than patched with
 a message change.
+
+### 7.2 Second review round (five findings, commit `366c7fe`)
+
+Five suspected defects were reported against `366c7fe`. Each was reproduced with a
+discriminating test in `tests/findings.rs` **before** any repair, and each
+reproduction failed on `366c7fe` for the reason given. The repairs are the reason
+the tests pass now; a passing test is not the claim, the pre-repair failure is.
+
+| # | finding | reproduction and pre-repair behaviour | repair | guarantee owner |
+|---|---|---|---|---|
+| 1 | unfenced stale-capability recovery through `Host::recover` | `a_restart_refuses_a_capability_issued_by_the_dead_lifetime`: `Host::recover(history, log)` kept the recovered incarnation and its views, so a `BlockRef` minted before the crash still validated (`Ok(BlockId(1))`); `a_restart_that_reuses_the_recovered_lifetime_is_refused`: recovery handed back `Incarnation(0)`, the lifetime the crash ended | the unfenced two-argument entry point is gone; `Host::recover(point, history, log, incarnation)` is the only restart, adopting the minted identity and refusing reuse with `IdentityReuse` (recovery spec A1/A2/A8) | kernel |
+| 2 | adapter restoration permits refolding without exposing source content | `checks/lifecycle.ts` could `restore` and then `refold` while every reply showed only the summary slot; nothing in the protocol carried the text, so `restored = true` was asserted by the kernel for material no host had shown | the adapter resolves `retrieval::block(kernel, history, block, Depth::Full)` **before** it accepts a restore and returns it as `exposed {block, tier, lines, covers, text}`; a block with no retrievable material is refused (`restore_without_material`). Full depth, not one tier, so a parent that consumed a child exposes the child's messages rather than a line naming the child's summary | adapter (host); the kernel flag stays an eligibility bit |
+| 3 | lifecycle request retries lose idempotency | a retried identical lifecycle body was re-planned under a fresh `ProposalId` and applied twice (a second refold, or `AlreadyRestored`) | the adapter replays a byte-identical lifecycle request from its last committed answer and leaves the kernel untouched (`a retried lifecycle body replays the original answer`, `… does not advance the commit`); at the kernel boundary the guarantee is `AcceptOutcome::Duplicate` for the same proposal (contract C6) | adapter (replay); kernel (duplicate receipt) |
+| 4 | tier ordering contradicts the declared invariant | `the_tier_policy_never_lowers_a_block_and_always_clears_its_children`: `tiers::deeper(ARCHIVE) == ARCHIVE` and `deeper(200) == 3`, so `for_children` could name a parent no higher than its child while its doc promised "strictly above every child" | `tiers::deeper(t) = t.saturating_add(1)`; strict ascent is the policy's promise, non-descent is the kernel's (`Defect::TierBelowChild` at fold and at load, `Defect::TierRegression` on refold), pinned by `a_parent_folded_below_a_childs_tier_is_rejected` and `a_durable_state_that_descends_in_tier_is_refused_at_recovery` | policy (strict ascent), kernel (non-descent) |
+| 5 | block identity versus summary-version authorization is underspecified | `a_refold_supersedes_the_capabilities_that_named_the_old_summary`: `BlockRef` carried store/incarnation/epoch/block/anchor only, and a refold leaves the anchor in place, so a capability minted before the refold — and the render view that showed the old summary — kept authorizing restore/unfold/refold against text the holder never saw | `BlockRef.summary_version` carries `Block::refolds` at issue time; `validate_block_ref` rejects a moved version with `RefError::SummarySuperseded`, including refs held inside a stale render view | kernel |
+
+Two ambiguities were resolved rather than patched around:
+
+- **What survives a restart.** `identity::adopt` used to clear `views` and
+  `rendered`. That contradicts recovery spec §8 I10 ("recovered durable views from
+  an older incarnation remain *loadable* and their refs *fail*") and made a
+  recovered base view unusable for a retry that had to re-derive references. Views
+  now survive; their authority does not, because every `MsgRef`/`BlockRef` inside
+  them is stamped with the dead incarnation and `check_scope` runs before epoch,
+  view and content (`recovery_adopts_the_store_and_a_fresh_incarnation`).
+- **How strictly `tier` is ordered.** I5 read as a single invariant was enforced
+  twice with different meanings. It is now stated as the split it always was: the
+  policy assigns strictly above every child; the kernel rejects only descent, and
+  equality is legal because `tier` is advisory (D8) and no behaviour derives from
+  it.
+
+Residuals from this round: the tier scale is `u8` and `deeper` saturates at
+`u8::MAX`, so a caller that nests 255 levels deep gets a tie — the policy cannot
+name a deeper parent there and the kernel tolerates it (deliberate: the kernel does
+not enforce ascent). The adapter's replay cache holds exactly one request; a client
+that retries an older lifecycle body after another lifecycle has been applied gets
+that second outcome rather than the original one, which is the same one-step
+guarantee `turn` has always offered.
+
+### 7.3 Third round (blind review of the repaired branch)
+
+A blind first review of the repaired branch (`judge.first-review`, reviewer model
+`anthropic/claude-haiku-5-5`, low variant) read a byte-identical fixture and
+returned `DONE-WITH-DEVIATIONS`: four Medium and three Low findings, all
+remediated here, none of them a regression of the five findings above.
+
+| # | finding | repair | owner |
+|---|---|---|---|
+| F1 | `for_children(&[u8::MAX])` returns a silent tie that contradicts the unqualified "strictly above" wording | `tiers::for_children_checked -> Option<u8>` reports the exhausted scale (`None`); `for_children` keeps its total signature, saturates and says so; `a_parent_sits_above_its_children` pins both | policy |
+| F2 | `identity::check` compared only the recovered state's *current* lifetime, so inc1 → inc2 → inc1 was accepted after an intervening recovery | `State.spent: BTreeSet<Incarnation>` records every lifetime the store wrote under; `check` refuses any member (`IdentityReuse`), `adopt` inserts the new one, `validate_provenance` refuses a state whose lifetime is unrecorded (`Defect::LifetimeUnrecorded`); pinned by `a_lifetime_from_an_earlier_recovery_is_not_handed_back` | kernel |
+| F3 | `docs/contract.md` C1 was still scoped to an epoch and the recovery spec's required C7–C9 were absent | C1 scoped to `(store, incarnation, epoch)` with the "an epoch is not a life" argument; C7 identity freshness, C8 ordered rollback state, C9 guarantee declaration added | contract text |
+| F4 | the adapter obligations of findings 2 and 3 had no mutant and no sandbox preset, so the kill table covered the kernel only | adapter mutants `A1`/`A2` run the built `acp-project` through `checks/lifecycle.ts`; the harness then reported 57/57 (54 code mutants — `M53` spent-lifetime reuse and `M54` summary-generation wrap added for that round — plus adapter `A1`, `A2` and `A3` from §7.4); §7.6 adds `M55`, so the current record is 58/58 | adapter |
+| F5 | the lifecycle replay cache was body-keyed but ignored intervening turns, so a retry after another turn replayed a stale projection | a successful turn clears `last_lifecycle`; `a retry after an intervening turn is planned again, not replayed` shows the reply is a fresh refusal (`AlreadyRestored`) rather than the cached answer | adapter |
+| F6 | `refolds += 1` could wrap `u32` and re-validate superseded `summary_version`s | `Defect::RefoldLimit` refuses a refold at `u32::MAX` before planning; pinned by `a_block_at_the_refold_limit_is_refused_rather_than_wrapped` | kernel |
+| F7 | D2 required "every active ancestor" to be restored, which the code does not check | the clause is vacuous, not missing: a fold consumes its children, so any block with an active parent is retired and fails `RetiredBlock` at `validate_block_ref` before eligibility is asked; D2 now says exactly that | contract text |
+
+The reviewer's own caveats are carried here: it could not execute the pre-repair
+red state on `366c7fe` (no `git`), could not run the mutation harness (it read the
+evidence log), and could not run `checks/lifecycle.ts` (no Bun preset). Those three
+were dispatcher-executed and are recorded in `MUTATION-EVIDENCE.log` and
+`demo/codex-live/evidence/`.
+
+### 7.4 Fourth round (mediation of the third review)
+
+The third-round reviewer returned `DONE-WITH-DEVIATIONS` with three Medium and two
+Low findings. The two behavioural ones (F-A, F-B) were code-read only — it had no
+shell for the adapter — so they were reproduced by the dispatcher before repair,
+and the fixes are pinned by adapter checks and a mutant.
+
+| # | finding | repair | owner |
+|---|---|---|---|
+| F-A | a committed lifecycle did not invalidate the *turn* replay cache, so a turn body answered before the transition replayed a projection the kernel no longer held | `lifecycle()` now clears `self.last` on a commit — the mirror of `turn()` clearing `last_lifecycle`; `a turn after a lifecycle is not replayed from the stale projection cache` sends the same turn body after an unfold and requires six re-rendered messages; mutant `A3-lifecycle-leaves-the-turn-cache-stale` | adapter |
+| F-B | restore exposure used `Depth::OneTierUp`, so a parent that consumed a child exposed a line naming the child's summary instead of the child's messages | `expose()` reads `Depth::Full`; D2 and the claim table say so; the adapter's fold request cannot nest (§5.13), so this is pinned by retrieval's own tests rather than end-to-end | adapter |
+| F-C | `Log::recovered_kernel`, `Kernel::from_state` and the public `Host` fields remained unfenced routes | `Log::recovered_kernel` is deleted — `identity::recover` goes through `Log::recover` + `Kernel::from_state` itself, and `from_state` now documents that it does no fencing; the public host fields are recorded as residual §5.12 | kernel / residual |
+| F-D | `I5`/`I8`/`I11` mean different things in this contract and in the recovery spec | §3 now says the labels are local and names the recovery-spec §8 invariants that carry the same numbers | contract text |
+| F-E | the `u8` tier saturation appeared only among residuals, not among the guarantees | §3 opens with a guarantee-owner table that states the policy's strict-ascent promise *and* its refusal at the top of the scale; §5.7 points at it | contract text |
+
+### 7.5 Fifth round (mediation of the fourth review)
+
+The fourth-round reviewer returned `DONE-WITH-DEVIATIONS` with one High, three
+Medium and two Low findings, from code reading and the sandbox receipts (it had no
+shell for `cargo`, `mutants.sh` or `checks/lifecycle.ts`). The High finding was
+reproduced by the dispatcher as a test before anything was changed.
+
+| # | finding | resolution | owner |
+|---|---|---|---|
+| H1 | a lifetime adopted at recovery but never committed was invisible to the next recovery: recover with *L*, take a `BlockRef`, crash before any commit, recover with *L* again — the journal never held *L*, so `check` accepted it and the capability revived | not fixable inside the kernel: recovery may not write (spec A5), so the ledger cannot see an uncommitted adoption. The boundary is now stated with its owner in §3 and I8, recorded as §5.14, and pinned in both directions by `tests/findings.rs::an_adopted_lifetime_is_only_fenced_once_it_is_written` — the same test shows a lifetime that *has* written is refused (`IdentityReuse`) | host (mint freshness, spec E1) / kernel (recorded lifetimes) |
+| M1 | the tier invariant looks narrowed to fit the code, because equal-tier parents are accepted | intended, and already the original I5 split: the kernel's clause was "not lower than a child's", while the *policy's* clause was the one contradicted by `deeper(ARCHIVE) == ARCHIVE`. §3's owner table and I5 now say plainly that equality is a naming choice the kernel does not arbitrate, that strictness is the policy's promise, and that the top of the `u8` scale is where the policy must refuse (`for_children_checked`) | policy / contract text |
+| M2 | public API changed without a semver note: `Host::recover` lost its two-argument form, `BlockRef` gained `summary_version`, and `RefError`/`Defect`/`RecoverError` gained variants, none of them `#[non_exhaustive]` | the crate is an unpublished prototype (`acp-transaction-prototype 0.1.0`, no `[package] publish`), so the changes are recorded as a breaking-change note in `README.md` under "Breaking changes in this work" rather than papered over with `non_exhaustive`, which would hide the next variant from exhaustive callers without adding a migration story | contract text / README |
+| M3 | the adapter's lifecycle replay is body-keyed, single-slot and process-local, so it is not an idempotency key | stated as such: §5.11 already scopes it to the immediately preceding body; the adapter README now says the same in the host's own words, and the kernel's own guarantee (`AcceptOutcome::Duplicate` for a byte-identical proposal) is named as the thing that does not depend on the cache | adapter / contract text |
+| L1 | the adapter mutant lines in `MUTATION-EVIDENCE.log` carried no failure counts | `run_adapter_mutant` reports `<n> failed` per mutant, like the kernel path | harness |
+| L2 | the pinned `kernel-v2-contract.md` is the artifact's own document, so it is not an independent authority | true and now said in `README.md`'s review section: a pin shows what the branch *claims*, not what an independent party decided. `docs/contract.md` and `docs/recovery-contract-spec.md` predate the branch and were edited only where the recovery spec prescribes (`contract.md` C1/C7/C8/C9); their base-commit text is recoverable with `git show 366c7fe:docs/…`, and the user's requirement is the only statement of intent the branch did not write | contract text |
+
+### 7.6 Sixth round (targeted audit of the recovery-identity boundary)
+
+A targeted review asked one question of the recovery path: is the lifetime fence
+exactly as strong as §3/I8/§5.14 claim, and does a test decide it? It read the code
+and the pinned documents and executed nothing (shell denied); the dispatcher ran
+`suite`, `suite-findings`, `identity-boundary` and `check` in the fixture sandbox
+(`review-exec/v1` receipts, tree `sha256:1585fe6e…`), all pass.
+
+| # | finding | resolution | owner |
+|---|---|---|---|
+| H1 | `identity::adopt` was public, so any holder of a `Kernel` could put a *spent* lifetime back on it and revive that lifetime's capabilities — the ledger's own insert made `validate_provenance` accept the result | `adopt` is now private, with its doc stating why: adopting is only safe after `check` has refused every spent lifetime, and that needs a `RecoveryPoint` the function does not take. That closes the convenient route only: `Kernel::from_state` over a caller-supplied `State` (whose fields are public), `Host`'s public fields and `Kernel::with_identity` remain the trusted-assembler surface recorded in §5.12, and `the_trusted_assembler_route_exists` asserts that surface exists so the text cannot drift back to claiming a closed fence | kernel surface / residual §5.12 |
+| M1 | the claim "recovery writes nothing" (spec A5) was asserted nowhere, so a durable write during recovery would have passed the test | the boundary test now asserts `adopted.log == before` right after the first recovery — a trailing lone payload pushed by recovery would fail it | kernel test |
+| M2 | `Defect::LifetimeUnrecorded` had no test and no mutant, so deleting it would revive an unrecorded current lifetime unnoticed | `a_payload_whose_current_lifetime_is_unrecorded_is_refused` crafts a payload whose `incarnation` is absent from its ledger and expects `InvalidState(Defect::LifetimeUnrecorded)`; `M55-load-accepts-an-unrecorded-lifetime` pins it in the mutation run | kernel test + harness |
+| L1 | I8 said a committed lifetime is refused "for ever after", which is false once a host truncates the log | I8 now scopes the claim to the record that survives, and says the rollback floor is the separate defence against truncation *when the host supplies one* (`fencing_only` supplies none, so it detects nothing) | contract text |
+| L2 | `src/identity.rs`'s module doc said recovery "drops" the dead lifetime's capabilities, while views and refs actually survive and fail by tag | the doc now says it *fences* them, and that nothing is deleted | code doc |
+| L3 | the documented check order put the store before everything, but recovery must parse the log first, so a foreign *and* structurally invalid payload reports `InvalidState`, not `ForeignStore` | stated in `check`'s doc: the shape failure is a statement about the record, and no capability is decided before the store check passes (spec A3 concerns reference validation) | code doc |
+| L4 | `Host::bootstrap_with` accepts a lifetime with no evidence at all | documented at the entry point: a fresh store has no ledger to check against, re-bootstrapping a `StoreId` discards its history rather than continuing it, and `Host::recover` is the supported continuation | host/kernel contract |
+
+The same review proposed a stronger kernel-side guarantee: refuse capability
+issuance while the kernel's own lifetime has never been committed. It is not
+taken, because it would make a restarted host commit once before it can show the
+model anything, and because recovery-identity freshness is host code (spec E1) in
+every design that keeps A5. That trade is recorded rather than hidden; the
+boundary is pinned in both directions.
+
+### 7.7 Seventh round (audit of the ledger's public surface)
+
+The same targeted reviewer read the corrected surface and decided four claims. Claim
+1 failed: "`recover` is the only way in" was overstated.
+
+| # | finding | resolution | owner |
+|---|---|---|---|
+| F1 | the ledger proves membership only against a `State` the caller supplies: `State`'s fields are public and `Kernel::from_state` adopts a state verbatim, so a caller can put a spent lifetime back into `incarnation` and `from_state` accepts it; `Kernel::with_identity`/`new` and `Log`'s mutators widen the same surface | the §7.6 resolution and §5.12 now say exactly that — the ledger closes accidental reuse, not forgery — and `tests/findings.rs::the_trusted_assembler_route_exists` asserts the route exists, so the text cannot drift back to claiming a closed fence | kernel surface / residual |
+| F2 | I8 presented the rollback floor as the defence against truncation without saying the host must supply one | I8 now says so, and notes that `fencing_only` sets `rollback_floor: None`, so a truncation under it revives the lost lifetime | contract text |
+| F3 | the §7.6 row credited §5.14 with a scope claim that lives in I8 | the row cites I8, and §5.14 stays what it is: the uncommitted-adoption boundary | contract text |
+
+Claim 2 was supported with one correction carried into the wording: the boundary test
+compares the journal **structurally** (`Log` derives `PartialEq` over its records;
+there is no byte codec, §5.1), so "no write" is proven as "no record was appended".
+
+### 7.8 Eighth round (audit of the identity documents)
+
+A fresh targeted reviewer audited four claims about how the documents describe the
+fence. Claim 1 held for the routes it listed but the list was incomplete, claim 2
+held, and the two overclaims it found were in prose rather than in the invariants.
+
+| # | finding | resolution | owner |
+|---|---|---|---|
+| M1 | `README.md` said "`Host::recover` is the only restart entry point — there is no unfenced variant", and listed only three items as the identity surface; both are false while `Kernel::from_state`, `Kernel::with_identity`/`new` and `Log`'s record field are public | the README names the fenced restart path and then names the unfenced constructors as the trusted-assembler surface, pointing at §5.12 | README |
+| M2 | nothing pinned `identity::adopt` being private: exporting it would compile and pass every test | the function's doc now carries a `compile_fail` doctest (`let _adopt = acp_txn::identity::adopt;`), which was checked to fail once the function is `pub` — `Test compiled successfully, but it's marked compile_fail` | kernel surface |
+| L1 | "only supported route into a recovered kernel" reads as closure | reworded to the fenced-route phrasing, with the unfenced constructors named in the same section | README |
+| L2 | the test named `the_trusted_assembler_route_is_the_only_remaining_way_in` asserts existence, not exclusivity | renamed `the_trusted_assembler_route_exists`, which is what it decides | test name |
+| L3 | §5.12 omitted `Kernel::state()`, `Host::bootstrap`/`bootstrap_with`, `Log.records` and `Record`'s public fields | §5.12 names all of them, noting `bootstrap_with` accepts a lifetime with no evidence | contract text |
+
+The claim the reviewer could not settle without running code — whether the guards
+fire — was settled here instead: the mutation harness kills the `spent` mutant
+(`M53`) and the unrecorded-lifetime mutant (`M55`), and the doctest above was run
+both ways during remediation.

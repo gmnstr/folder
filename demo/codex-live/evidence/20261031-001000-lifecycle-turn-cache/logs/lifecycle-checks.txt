@@ -1,0 +1,27 @@
+PASS one reply per request (15/15)
+PASS the fold turn answered with a projection
+PASS the fold produced exactly one summary item
+PASS the summary names block 1 (got 1)
+PASS stats count one summary
+PASS restore committed
+PASS restore keeps the block active (Active)
+PASS restore reports the material it exposed
+PASS the exposed text is the material behind the summary ("first question\nfirst answer\nsecond question\nsecond answer")
+PASS the exposed material names every covered message ([1,2,3,4])
+PASS a restore does not change the projection: the model still sees the summary
+PASS refold committed
+PASS the refolded summary is what the projection renders
+PASS only a restore carries material; a refold is not evidence of having shown anything
+PASS unfold committed
+PASS unfold stands every message again (6 messages)
+PASS unfold retires the block (Retired(Unfolded))
+PASS a turn after a lifecycle is answered with a projection (projection)
+PASS a turn after a lifecycle re-renders the retired block's messages (6 messages)
+PASS a turn after a lifecycle is not replayed from the stale projection cache
+PASS a retried lifecycle body replays the original answer
+PASS a retried lifecycle body does not advance the commit (2 then 2)
+PASS a retry after an intervening turn is planned again, not replayed ({"detail":"Ref { op: 0, index: 0, err: AlreadyRestored(BlockId(1)) }","kind":"prepare_refused","turn":10,"type":"error"})
+PASS a retired block cannot be restored
+PASS the refusal names the reason (block 1 is not live in this epoch)
+PASS a retired block cannot be refolded
+-- lifecycle: all checks passed

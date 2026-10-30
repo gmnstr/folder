@@ -4,16 +4,27 @@
 //! compiled test binary can be executed directly by a reviewer without cargo.
 
 use acp_txn::history::{Authored, GroupError, History};
-use acp_txn::journal::{DurabilityError, Host, HostError, Kind, RecoverError};
+use acp_txn::identity::RecoveryPoint;
+use acp_txn::journal::{DurabilityError, Host, HostError, Kind, Log, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, Kernel, OmitReason, Op, Prepared,
     Accounted, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation, State, View, ViewError,
 };
-use acp_txn::{BlockId, CommitRev, Epoch, GroupId, KernelRev, MsgId, ProposalId, Seq, ViewId};
+use acp_txn::{BlockId, CommitRev, Epoch, GroupId, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/// Recover the default namespace under a lifetime minted for this restart.
+///
+/// Recovery always takes an identity: the incarnation in the log died with the
+/// process that wrote it. A test that recovers the same population twice must mint
+/// its own second lifetime — two recoveries of one store never share one (recovery
+/// spec I1) — which is why this helper deliberately is not the only entry point.
+fn restart(h: History, log: Log) -> Result<Host, RecoverError> {
+    Host::recover(RecoveryPoint::fencing_only(StoreId(0)), h, log, Incarnation::new(1))
+}
 
 fn hist(n: usize) -> History {
     let mut h = History::new();
@@ -857,7 +868,7 @@ fn crash_at_every_record_boundary_recovers_exactly_one_complete_state() {
     for boundary in 0..=total {
         let mut log = full.clone();
         log.truncate_to(boundary);
-        let recovered = Host::recover(h.clone(), log.clone());
+        let recovered = restart(h.clone(), log.clone());
 
         // Records are payload/commit pairs; the bootstrap pair is commit 0, so a
         // prefix of `boundary` records has commit revision boundary/2 - 1.
@@ -880,9 +891,29 @@ fn crash_at_every_record_boundary_recovers_exactly_one_complete_state() {
                 assert_eq!(st.history_rev, h.rev());
                 assert_eq!(st.binding, Binding::of(&h));
                 assert!(st.validate_provenance().is_ok());
-                // Idempotent: recovering the same log twice yields the same state.
-                let again = Host::recover(h.clone(), log.clone()).unwrap();
-                assert_eq!(again.kernel.state(), st);
+                // Deterministic: recovering the same records twice yields the same
+                // state. The second recovery is a different process, so it must be a
+                // different lifetime (spec I1); continuity is remapping, so the state
+                // is compared with the lifetime set aside.
+                let again = Host::recover(
+                    RecoveryPoint::fencing_only(StoreId(0)),
+                    h.clone(),
+                    log.clone(),
+                    Incarnation::new(2),
+                )
+                .unwrap();
+                let mut remapped = again.kernel.state().clone();
+                assert_ne!(
+                    remapped.incarnation, st.incarnation,
+                    "a second recovery is a second lifetime"
+                );
+                let second = remapped.incarnation;
+                remapped.incarnation = st.incarnation;
+                // Each recovery also records its own lifetime in `spent`, so the
+                // ledger is compared with that one substitution and nothing else.
+                remapped.spent.remove(&second);
+                remapped.spent.insert(st.incarnation);
+                assert_eq!(&remapped, st);
                 // And the recovered kernel continues to work.
                 let mut again_kernel = again.kernel;
                 let v = again_kernel.issue_view(&h).unwrap();
@@ -908,18 +939,22 @@ fn torn_tail_is_an_uncommitted_candidate_and_is_discarded() {
     assert_eq!(log.records.len(), 4);
 
     log.tear_last(); // the commit record itself is half written
-    let restarted = Host::recover(host.history.clone(), log).unwrap();
+    let restarted = restart(host.history.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0));
     assert!(restarted.kernel.state().blocks.is_empty());
 
     let mut log = host.log.clone();
     log.truncate_to(3); // payload written, commit decision never reached
-    let restarted = Host::recover(host.history.clone(), log).unwrap();
-    assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0), "materialisation without commit is not a commit");
+    let restarted = restart(host.history.clone(), log).unwrap();
+    assert_eq!(
+        restarted.kernel.state().commit_rev,
+        CommitRev(0),
+        "materialisation without commit is not a commit"
+    );
 
     let mut log = host.log.clone();
     log.tear_at(2); // the payload itself is only partly written
-    let restarted = Host::recover(host.history.clone(), log).unwrap();
+    let restarted = restart(host.history.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0));
 }
 
@@ -931,13 +966,19 @@ fn torn_or_damaged_interior_record_fails_closed() {
     let mut log = host.log.clone();
     log.tear_at(2); // first payload, but later commits exist
     assert!(
-        matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })),
+        matches!(
+            restart(host.history.clone(), log),
+            Err(RecoverError::PayloadMismatch { .. })
+        ),
         "damage inside a committed prefix must not fall back to an earlier state"
     );
 
     let mut log = host.log.clone();
     log.tear_at(3);
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
+    assert!(matches!(
+        restart(host.history.clone(), log),
+        Err(RecoverError::PayloadMismatch { .. })
+    ));
 }
 
 #[test]
@@ -945,7 +986,7 @@ fn damage_before_the_first_committed_pair_does_not_invent_a_revision() {
     let host = committed_host(3);
     let mut log = host.log.clone();
     log.tear_at(0); // nothing survived to say which revision this position should hold
-    match Host::recover(host.history.clone(), log) {
+    match restart(host.history.clone(), log) {
         Err(RecoverError::PayloadMismatch { at, expected, found }) => {
             assert_eq!(at, 0);
             assert_eq!(expected, None, "no committed revision exists yet");
@@ -961,15 +1002,24 @@ fn missing_payload_or_swapped_payloads_are_rejected() {
 
     let mut log = host.log.clone();
     log.remove(2); // payload for commit 1 gone, commit record remains
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::OrphanCommit { .. })));
+    assert!(matches!(
+        restart(host.history.clone(), log),
+        Err(RecoverError::OrphanCommit { .. })
+    ));
 
     let mut log = host.log.clone();
     log.swap_kind(2, 4); // payloads of two valid records exchanged
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
+    assert!(matches!(
+        restart(host.history.clone(), log),
+        Err(RecoverError::PayloadMismatch { .. })
+    ));
 
     let mut log = host.log.clone();
     log.remove(3); // commit 1 present, payload of commit 2 remains alone
-    assert!(matches!(Host::recover(host.history.clone(), log), Err(RecoverError::PayloadMismatch { .. })));
+    assert!(matches!(
+        restart(host.history.clone(), log),
+        Err(RecoverError::PayloadMismatch { .. })
+    ));
 }
 
 #[test]
@@ -992,7 +1042,7 @@ fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
 
     // (a) The commit decision is durable but its acknowledgement was lost: the
     // retry returns the receipt and must not apply the proposal a second time.
-    let mut restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let mut restarted = restart(h.clone(), host.log.clone()).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(2));
     assert_eq!(
         restarted.kernel.accept(&h, &p2).unwrap(),
@@ -1002,13 +1052,32 @@ fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
     assert_eq!(restarted.kernel.state().blocks.len(), 2, "no block was duplicated");
 
     // (b) The commit decision never reached the log: the retry is not already
-    // applied, so it is applied exactly once, at the next commit revision.
+    // applied, so it is applied exactly once, at the next commit revision. The
+    // recovered host is a new lifetime, so continuity is remapping (§6.3): the
+    // retry re-issues a view and re-derives its refs before resubmitting.
     let mut log = host.log.clone();
     log.truncate_to(4);
-    let mut restarted = Host::recover(h.clone(), log).unwrap();
+    let mut restarted = restart(h.clone(), log).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(1));
 
-    let retry = restarted.kernel.prepare(&h, def(2, v, vec![fold(&vw, &[MsgId(2)], vec![], "two")], cover_with(&h, &[MsgId(2)]))).unwrap();
+    let v_retry = restarted.kernel.issue_view(&h).unwrap();
+    let retry = restarted
+        .kernel
+        .prepare(
+            &h,
+            def(
+                2,
+                v_retry,
+                vec![fold(
+                    restarted.kernel.view(v_retry).unwrap(),
+                    &[MsgId(2)],
+                    vec![],
+                    "two",
+                )],
+                cover_with(&h, &[MsgId(2)]),
+            ),
+        )
+        .unwrap();
     let (outcome, durable) = restarted.accept(&retry).unwrap();
     assert!(matches!(outcome, AcceptOutcome::Committed { commit_rev: CommitRev(2), .. }));
     assert_eq!(durable, Some(CommitRev(2)));
@@ -1020,8 +1089,10 @@ fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
     restarted.accept(&p3).unwrap();
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(3));
     assert_eq!(
-        restarted.kernel.accept(&h, &p2).unwrap(),
-        AcceptOutcome::Duplicate { commit_rev: CommitRev(2) }
+        restarted.kernel.accept(&h, &retry).unwrap(),
+        AcceptOutcome::Duplicate {
+            commit_rev: CommitRev(2)
+        }
     );
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(3));
     assert_eq!(restarted.kernel.state().blocks.len(), 3);
@@ -1030,7 +1101,7 @@ fn retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal() {
 #[test]
 fn recovery_lifts_allocation_counters_above_the_recovered_state() {
     let host = committed_host(2);
-    let mut kernel = host.log.recovered_kernel().unwrap();
+    let mut kernel = Kernel::from_state(host.log.recover().unwrap()).unwrap();
     let max_block = kernel.state().blocks.keys().map(|b| b.0).max().unwrap_or(0);
     let max_view = kernel.state().views.keys().map(|v| v.0).max().unwrap_or(0);
 
@@ -1052,8 +1123,12 @@ fn a_view_issued_after_the_last_commit_is_not_a_durable_capability() {
     let v = host.kernel.issue_view(&h).unwrap(); // publication mutates in-memory state only
     assert_eq!(host.log, durable_log, "issuing a view writes no durable record");
 
-    let restarted = Host::recover(h.clone(), durable_log).unwrap();
-    assert_eq!(restarted.kernel.view(v), None, "an unpublished view does not survive a restart");
+    let restarted = restart(h.clone(), durable_log).unwrap();
+    assert_eq!(
+        restarted.kernel.view(v),
+        None,
+        "an unpublished view does not survive a restart"
+    );
     let k = restarted.kernel;
     assert_eq!(
         k.prepare(&h, def(1, v, vec![], retain_all(&h))).unwrap_err(),
@@ -1072,7 +1147,7 @@ fn rewrite_transitions_are_ordered_by_commit_revision() {
     assert!(matches!(outcome, Reconciliation::Reconciled { .. }));
     assert_eq!(commit_rev, Some(CommitRev(2)), "a rewrite transition occupies a commit revision");
 
-    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let restarted = restart(h.clone(), host.log.clone()).unwrap();
     assert_eq!(restarted.kernel.state().epoch, h.epoch());
     assert_eq!(restarted.kernel.state().commit_rev, CommitRev(2));
     assert_eq!(restarted.kernel.state().binding, Binding::of(&h));
@@ -1204,8 +1279,12 @@ fn accepted_projection_is_explicit_and_survives_recovery() {
     );
     assert_eq!(projection[3].accounted, Accounted { retain: false, cover: None, omit: Some(OmitReason::PolicyBudget) });
 
-    let restarted = Host::recover(host.history.clone(), host.log.clone()).unwrap();
-    assert_eq!(restarted.kernel.projection().unwrap(), Some(projection), "the projection is committed state");
+    let restarted = restart(host.history.clone(), host.log.clone()).unwrap();
+    assert_eq!(
+        restarted.kernel.projection().unwrap(),
+        Some(projection),
+        "the projection is committed state"
+    );
 }
 
 #[test]
@@ -1338,8 +1417,11 @@ fn recovery_rejects_a_committed_projection_that_dangles() {
         }
     }
     assert_eq!(
-        Host::recover(h.clone(), log).unwrap_err(),
-        RecoverError::InvalidState(Fault::Projection(ProjectionError::DanglingCover { msg: MsgId(1), block }))
+        restart(h.clone(), log).unwrap_err(),
+        RecoverError::InvalidState(Fault::Projection(ProjectionError::DanglingCover {
+            msg: MsgId(1),
+            block
+        }))
     );
 }
 
@@ -1427,8 +1509,11 @@ fn recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message() {
         }
     }
     assert_eq!(
-        Host::recover(h.clone(), log).unwrap_err(),
-        RecoverError::InvalidState(Fault::Projection(ProjectionError::CoverNotInBlock { msg: MsgId(3), block }))
+        restart(h.clone(), log).unwrap_err(),
+        RecoverError::InvalidState(Fault::Projection(ProjectionError::CoverNotInBlock {
+            msg: MsgId(3),
+            block
+        }))
     );
 }
 
@@ -1448,7 +1533,7 @@ fn recovery_rejects_accounting_for_a_message_outside_the_binding() {
         }
     }
     assert_eq!(
-        Host::recover(h.clone(), log).unwrap_err(),
+        restart(h.clone(), log).unwrap_err(),
         RecoverError::InvalidState(Fault::Projection(ProjectionError::UnboundAccounting { msg: MsgId(99) }))
     );
 }
@@ -1475,8 +1560,12 @@ fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
 
     // A retained-and-covered entry, and coverage of a message the block really
     // represents, are exactly what recovery must accept.
-    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
-    assert_eq!(restarted.kernel.projection().unwrap(), Some(projection), "pinned coverage survives recovery");
+    let restarted = restart(h.clone(), host.log.clone()).unwrap();
+    assert_eq!(
+        restarted.kernel.projection().unwrap(),
+        Some(projection),
+        "pinned coverage survives recovery"
+    );
 
     // Same raw identity, changed content: the block's source binding is broken,
     // so coverage lapses into an explicit, legal gap that must be re-planned.
@@ -1491,7 +1580,7 @@ fn recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap() {
     assert!(matches!(outcome, Reconciliation::Reconciled { .. }));
     assert_eq!(durable, Some(CommitRev(2)));
 
-    let restarted = Host::recover(h.clone(), host.log.clone()).unwrap();
+    let restarted = restart(h.clone(), host.log.clone()).unwrap();
     assert_eq!(
         restarted.kernel.projection(),
         Err(ProjectionError::Unaccounted(MsgId(2))),
@@ -1515,7 +1604,7 @@ fn recovery_rejects_a_history_that_contradicts_the_committed_binding() {
     for i in 0..3 {
         drifted.append(format!("DIFFERENT {}", i + 1));
     }
-    let err = Host::recover(drifted, log.clone()).unwrap_err();
+    let err = restart(drifted, log.clone()).unwrap_err();
     assert!(
         matches!(err, RecoverError::InvalidState(Fault::Bind(BindError::PrefixDiverged { at: 0 }))),
         "recovery must reject a history that diverges from the committed binding, got {err:?}"
@@ -1524,13 +1613,13 @@ fn recovery_rejects_a_history_that_contradicts_the_committed_binding() {
     // The same log with the history it was bound to still recovers.
     let replay = Host::bootstrap(hist(3)).unwrap();
     assert_eq!(replay.log, log, "bootstrap is deterministic for the same history");
-    assert!(Host::recover(hist(3), log).is_ok(), "the bound history must still recover");
+    assert!(restart(hist(3), log).is_ok(), "the bound history must still recover");
 }
 
 #[test]
 fn recovery_rejects_a_history_that_is_shorter_than_the_committed_binding() {
     let host = Host::bootstrap(hist(3)).unwrap();
-    let err = Host::recover(hist(2), host.log.clone()).unwrap_err();
+    let err = restart(hist(2), host.log.clone()).unwrap_err();
     assert!(
         matches!(err, RecoverError::InvalidState(Fault::Bind(BindError::Truncated { .. }))),
         "a history shorter than the committed binding cannot certify the store, got {err:?}"

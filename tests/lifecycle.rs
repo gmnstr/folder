@@ -182,10 +182,11 @@ fn refold_requires_the_block_to_be_restored_first() {
 }
 
 #[test]
-fn refold_replaces_the_summary_in_place_and_keeps_the_identity() {
-    // Discriminates: the reversible path keeps one identity across
-    // fold -> restored -> refold. A reference taken before the refold still names
-    // the same block afterwards, so a host may hold it across the transition.
+fn refold_replaces_the_summary_in_place_and_supersedes_the_old_capability() {
+    // Discriminates: the block identity survives fold -> restored -> refold, but the
+    // capability that authorized the *old* summary does not. The anchor names the span,
+    // not the text, so holding a BlockRef across a refold would let a host act on a
+    // summary it never saw.
     let h = hist(4);
     let mut host = Host::bootstrap(h.clone()).unwrap();
     let block = commit_range(&mut host, &h, 1, 0, 1, "the opening pair");
@@ -196,8 +197,35 @@ fn refold_replaces_the_summary_in_place_and_keeps_the_identity() {
     let after = block_of(&host, block);
     assert_eq!(after.refolds, 1, "the refold is counted");
     assert!(!after.restored, "a fresh summary has not been shown inline");
-    assert_eq!(host.kernel.block_ref(block), Some(ref_before), "identity survives the refold");
-    assert_eq!(host.kernel.validate_block_ref(&ref_before), Ok(block), "the pre-refold capability is still live");
+    let now = host.kernel.block_ref(block).expect("the block is still live");
+    assert_eq!(
+        (now.store, now.incarnation, now.epoch, now.block, now.anchor),
+        (
+            ref_before.store,
+            ref_before.incarnation,
+            ref_before.epoch,
+            ref_before.block,
+            ref_before.anchor
+        ),
+        "identity and span survive the refold"
+    );
+    assert!(
+        now.summary_version > ref_before.summary_version,
+        "the summary generation advanced"
+    );
+    assert!(
+        matches!(
+            host.kernel.validate_block_ref(&ref_before),
+            Err(RefError::SummarySuperseded { .. })
+        ),
+        "the pre-refold capability is not a capability now: {:?}",
+        host.kernel.validate_block_ref(&ref_before)
+    );
+    assert_eq!(
+        host.kernel.validate_block_ref(&now),
+        Ok(block),
+        "a freshly minted capability names the new summary"
+    );
     let out = text(&host, &h);
     assert!(out.contains("tightened"), "the model sees the new summary");
     assert!(!out.contains("the opening pair"), "the old summary is gone");
@@ -538,18 +566,21 @@ fn commit_durable(host: &mut Host, h: &History, proposal: u64, start: usize, end
 #[test]
 fn recovery_adopts_the_store_and_a_fresh_incarnation() {
     // Discriminates: the split between what must be restored and what must not.
-    // Blocks, accounting and the binding survive a restart; every capability the
-    // dead lifetime issued does not, and the view allocator never walks backwards.
+    // Blocks, accounting and the binding survive a restart, and so do the durable
+    // views (recovery spec I10). Every capability the dead lifetime issued does not:
+    // the views stay loadable so a host can still read what the model was shown, but
+    // their refs fail. The view allocator never walks backwards.
     let (h, mut host) = host_with_identity();
-    let block = commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
+    // Issued before the commit, so the view itself is part of the durable state.
     let view_before = host.kernel.issue_view(&h).unwrap();
     let ref_before = host.kernel.view(view_before).unwrap().msg_ref_at(0).unwrap();
+    let block = commit_durable(&mut host, &h, 1, 0, 1, "the opening pair");
     let point = host.recovery_point();
     assert_eq!(point.store, StoreId::new(7));
     assert_eq!(point.rollback_floor, Some(RollbackSeq(host.kernel.state().commit_rev.0)), "the floor is the durable position");
     let log = host.log.clone();
 
-    let mut recovered = Host::recover_with(point, h.clone(), log, Incarnation::new(12)).expect("recovered");
+    let mut recovered = Host::recover(point, h.clone(), log, Incarnation::new(12)).expect("recovered");
     assert_eq!(recovered.kernel.identity(), (StoreId::new(7), Incarnation::new(12)));
     assert_eq!(recovered.kernel.state().accounting, host.kernel.state().accounting, "accepted accounting survives");
     assert!(recovered.kernel.state().blocks.contains_key(&block), "accepted blocks survive");
@@ -559,8 +590,25 @@ fn recovery_adopts_the_store_and_a_fresh_incarnation() {
         (StoreId::new(7), ref_before.epoch, block, ref_before.seq),
         "block identity is restored verbatim"
     );
-    assert_eq!(after.incarnation, Incarnation::new(12), "but the lifetime tag is the new one");
-    assert!(recovered.kernel.view(view_before).is_none(), "views of the dead lifetime are dropped");
+    assert_eq!(
+        after.incarnation,
+        Incarnation::new(12),
+        "but the lifetime tag is the new one"
+    );
+    let recovered_view = recovered
+        .kernel
+        .view(view_before)
+        .expect("recovered durable views stay loadable");
+    assert_eq!(
+        recovered_view.incarnation,
+        Incarnation::new(11),
+        "the view still records who issued it"
+    );
+    assert_eq!(
+        recovered_view.msg_ref_at(0),
+        Some(ref_before.clone()),
+        "its items are the capabilities that were shown"
+    );
     assert_eq!(
         recovered.kernel.validate_ref(&h, &ref_before),
         Err(RefError::WrongIncarnation { expected: Incarnation::new(12), found: Incarnation::new(11) }),
@@ -702,7 +750,7 @@ fn a_durable_lifecycle_survives_a_crash_between_restore_and_refold() {
     let point = host.recovery_point();
     let log = host.log.clone();
 
-    let mut recovered = Host::recover_with(point, h.clone(), log, Incarnation::new(2)).expect("recovered");
+    let mut recovered = Host::recover(point, h.clone(), log, Incarnation::new(2)).expect("recovered");
     let after = recovered.kernel.issue_render_view(&h).expect("recovered projection");
     assert_eq!(after.text(), shown.text(), "the model's view is unchanged by the crash");
     assert_eq!(after.slots.len(), shown.slots.len(), "same slots");
@@ -732,10 +780,10 @@ fn a_second_crash_does_not_revive_a_capability_from_the_first() {
     commit_durable(&mut host, &h, 1, 0, 1, "pair");
     let log = host.log.clone();
     let point = host.recovery_point();
-    let mut first = Host::recover_with(point, h.clone(), log.clone(), Incarnation::new(2)).expect("first recovery");
+    let mut first = Host::recover(point, h.clone(), log.clone(), Incarnation::new(2)).expect("first recovery");
     let issued = first.kernel.issue_view(&h).unwrap();
     let cited = first.kernel.view(issued).unwrap().msg_ref_at(0).unwrap();
-    let second = Host::recover_with(point, h.clone(), log, Incarnation::new(3)).expect("second recovery");
+    let second = Host::recover(point, h.clone(), log, Incarnation::new(3)).expect("second recovery");
     assert_eq!(
         second.kernel.validate_ref(&h, &cited),
         Err(RefError::WrongIncarnation { expected: Incarnation::new(3), found: Incarnation::new(2) }),

@@ -27,8 +27,9 @@ cargo test
 
 Observed with `cargo 1.99.1` / `rustc 1.99.1`: `15 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`),
-`59 passed` in `tests/conformance.rs`, `28 passed` in `tests/lifecycle.rs` and
-`29 passed` in `tests/slice.rs` — 131 in total.
+`59 passed` in `tests/conformance.rs`, `28 passed` in `tests/lifecycle.rs`,
+`11 passed` in `tests/findings.rs` and `29 passed` in `tests/slice.rs` — 142 in
+total.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -42,8 +43,9 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 ## Mutation check (do the tests discriminate?)
 
 `./mutants.sh` disables exactly one guard at a time, runs the suite (library,
-conformance, lifecycle, slice), prints the catching tests, and restores `src/`
-from a pristine copy. Observed: **48/48 mutants killed**, no survivor:
+conformance, findings, lifecycle, slice), prints the catching tests, and restores
+`src/` from a pristine copy. Observed: **58/58 mutants killed**, no survivor (55
+kernel/identity/tier mutants plus the three adapter mutants below):
 
 | mutant | disabled guard | caught by |
 |---|---|---|
@@ -95,6 +97,23 @@ from a pristine copy. Observed: **48/48 mutants killed**, no survivor:
 | M46 | recovery ignores the rollback floor | `recovery_refuses_a_state_behind_the_floor_it_already_observed` |
 | M47 | a damaged log invents a revision it never held | `damage_before_the_first_committed_pair_does_not_invent_a_revision` |
 | M48 | a consumed child loses its summary in retrieval | `retrieval::tests::a_child_without_a_binding_position_still_renders` |
+| M49 | a capability survives a refold that replaced its summary | `a_refold_supersedes_the_capabilities_that_named_the_old_summary` |
+| M50 | a fold may sit below a child's tier | `a_parent_folded_below_a_childs_tier_is_rejected` |
+| M51 | accepted state may sit below a child's tier | `a_durable_state_that_descends_in_tier_is_refused_at_recovery` |
+| M52 | the tier scale saturates at the last named rung | `the_tier_policy_never_lowers_a_block_and_always_clears_its_children` |
+| M53 | a lifetime abandoned one recovery ago is handed back | `a_lifetime_from_an_earlier_recovery_is_not_handed_back` |
+| M54 | the summary generation wraps instead of refusing | `a_block_at_the_refold_limit_is_refused_rather_than_wrapped` |
+| M55 | a payload may wear a lifetime its own ledger never recorded | `a_payload_whose_current_lifetime_is_unrecorded_is_refused` |
+
+Two adapter mutants run the same way, against the real `acp-project` binary and
+`demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
+obligations of findings 2 and 3 are discriminated, not merely the kernel ones:
+
+| mutant | disabled host obligation | caught by |
+|---|---|---|
+| A1 | a restore does not return the material it exposed | `restore reports the material it exposed` (and the two exposure checks that follow) |
+| A2 | a retried lifecycle body is carried out a second time | `a retried lifecycle body replays the original answer` |
+| A3 | a committed lifecycle leaves the turn replay cache stale | `a turn after a lifecycle is not replayed from the stale projection cache` |
 
 `ONLY=<name-fragment>` runs a subset (used while re-anchoring a stale marker); a
 full run is the record.
@@ -104,6 +123,18 @@ aborts loudly if a marker is missing or matches more than one line, and escapes
 `&`/`\` in replacements, so a source shift or a sed metacharacter cannot turn a
 mutant into a different mutation. The harness edits and restores `src/` in place —
 run it in a scratch copy of the crate.
+
+A kill log is evidence only for the tree it was produced from, so the harness
+prints the branch, head commit and digests of the index, the working tree and the
+untracked set before and after the run (`TREE` / `TREE-AFTER`; the log file itself
+is excluded from the worktree digest because the run rewrites it). `MUTATION-EVIDENCE.log`
+is the checked-in log of the last full run.
+
+How to read the blind-review record: the pinned copies of `docs/kernel-v2-contract.md`
+are the *branch's own* contract, so they show what the branch claims, not what an
+independent party decided. `docs/contract.md` and `docs/recovery-contract-spec.md`
+predate the branch and were edited only where the recovery spec prescribes; their
+base-commit text is `git show 366c7fe:docs/…`.
 
 ## Model
 
@@ -411,12 +442,46 @@ The kernel is authoritative over accepted state and calls none of these:
 [`docs/recovery-contract-spec.md`](docs/recovery-contract-spec.md):
 `StoreId(u128)` namespaces a host, `Incarnation(u128)` is an opaque per-recovery
 lifetime that is never derived from remembered state, and `RollbackSeq(u64)` is an
-optional external floor. `Host::bootstrap_with` / `Host::recover_with` /
-`Host::recovery_point` are the surface; recovery checks store, then incarnation
-reuse (`IdentityReuse`), then the rollback floor, adopts durable state verbatim,
-clears the views that were never durable, and **writes nothing** to the log.
-`Host::bootstrap(history)` and `Host::recover(history, log)` keep their
-single-lifetime behaviour for callers that do not fence.
+optional external floor. `Host::bootstrap_with` / `Host::recover` /
+`Host::recovery_point` are the fenced surface; recovery checks store, then
+incarnation reuse (`IdentityReuse`), then the rollback floor, adopts durable state
+verbatim, and **writes nothing** to the log. Durable views survive the restart (recovery
+spec §8 I10): they stay loadable so a host can still read what the model was
+shown, but every reference inside them carries the dead incarnation and fails
+`WrongIncarnation`. `Host::recover` is the only fenced restart entry point — there
+is no two-argument variant that keeps the old lifetime, because that hands the host
+back the capabilities the crash was supposed to kill. The *unfenced* constructors
+are still public and are the trusted-assembler surface recorded in
+`docs/kernel-v2-contract.md` §5.12: `Kernel::from_state` over a caller-supplied
+`State` (whose fields, like `Host`'s, are public), `Kernel::with_identity` /
+`Kernel::new`, and `Log`'s mutators and record field. They close accidental reuse,
+not forgery.
+
+The ledger of dead lifetimes lives in durable state (`State.spent`), so it can only
+fence lifetimes that were *written*. Recovery may not write, so a lifetime adopted
+and then lost to a crash before its first commit leaves no record, and the next
+recovery cannot refuse it: minting a fresh identity per recovery is the host's
+obligation, stated in `docs/kernel-v2-contract.md` §3 and pinned by
+`tests/findings.rs::an_adopted_lifetime_is_only_fenced_once_it_is_written`.
+
+## Breaking changes in this work
+
+The crate is an unpublished prototype (`acp-transaction-prototype 0.1.0`, no
+`publish` field), so these are recorded rather than versioned:
+
+- `Host::recover` takes `(RecoveryPoint, History, Log, Incarnation)`; the
+  two-argument restart is gone (it kept the dead lifetime).
+- `BlockRef` gained `summary_version`, so a capability minted before a refold no
+  longer authorises the block.
+- New variants: `RefError::{SummarySuperseded}`, `Defect::{TierBelowChild,
+  RefoldLimit, LifetimeUnrecorded}`, `RecoverError` unchanged in shape but now
+  reachable from a lifetime that was abandoned rather than merely repeated.
+- `State` gained `spent`; `tiers` gained `for_children_checked`.
+- `identity::adopt` is no longer public: adopting a lifetime is only safe after
+  `identity::check` has refused every lifetime the store has spent, and
+  `Host::recover` is the fenced route into a recovered kernel (the unfenced
+  constructors listed above remain, deliberately). The privacy is guarded by a
+  `compile_fail` doctest, which fails if the function is exported again.
 
 ## Layout
 

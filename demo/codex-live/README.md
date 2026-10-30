@@ -27,7 +27,7 @@ codex exec ──POST /v1/responses──▶ proxy (Bun) ──NDJSON──▶ a
 | `mock/` | A local Responses-API server emitting valid SSE. It produces canned acknowledgements: this demonstrates the *projection*, not model behaviour. |
 | `run.sh` | Starts the stack, runs five turns in one session, collects evidence, and exits nonzero if any turn, the retry check or the scenario assertions failed. Scenarios: `folds` (default), `tool-fold`, `tool-split`, `tool`. |
 | `retry-check.sh` | Re-POSTs an identical body to prove the fold decision is content-deterministic. Self-locating: it drives `$ROOT/bin/acp-project` (where `run.sh` installs it, defeat with `ACP_PROJECT_BIN`) and exits nonzero when an assertion fails. |
-| `checks/` | The assertions, in Bun. `verify.ts` answers one question per subcommand — `retry` and `scenario <runDir> <scenario>`; `fake-project.sh` is a scripted NDJSON kernel; `negative.ts` drives the real proxy and mock against it to separate the failure classes; `modes.ts` prints the Codex config `run.sh` would write and asserts what the sandbox is per mode; `sanitize.ts` walks staged evidence and fails on credential shapes; `lifecycle.ts` drives the real `acp-project` over NDJSON through restore, refold and unfold. |
+| `checks/` | The assertions, in Bun. `verify.ts` answers one question per subcommand — `retry` and `scenario <runDir> <scenario>`; `fake-project.sh` is a scripted NDJSON kernel; `negative.ts` drives the real proxy and mock against it to separate the failure classes; `modes.ts` prints the Codex config `run.sh` would write and asserts what the sandbox is per mode; `sanitize.ts` walks staged evidence and fails on credential shapes; `lifecycle.ts` drives the real `acp-project` over NDJSON through restore, refold and unfold, and pins the three host-side obligations: a restore returns the material it exposed (`exposed {block, tier, lines, covers, text}` at full depth), a retried lifecycle body replays its answer without advancing the commit, a retry after an intervening turn is planned again rather than replayed from a stale lifecycle cache, and a turn re-sent after a lifecycle is rendered again rather than replayed from a stale turn cache. |
 | `NOTES.md` | What the machinery actually needed, protocol facts, and the limits. |
 | `RUNLOG.md` | The commands as they were run, failures included. |
 | `evidence/` | Recorded request bodies and logs; see `evidence/README.md`. |
@@ -99,6 +99,13 @@ refused with 502 and `path:"fail-closed"`. After a commit, the same two families
 - **No durable journal behind the service.** The process holds state in RAM; a restart
   rebuilds from the conversation Codex sends. Journal recovery exists in the crate and is
   covered by tests, but it is not wired into this shim.
+- **The lifecycle replay cache is not an idempotency key.** It remembers exactly the
+  immediately preceding lifecycle body and only when it committed; a body re-sent after
+  any other request is planned afresh and judged by the kernel on its merits (a repeat
+  restore fails `AlreadyRestored`, a repeat unfold fails on a retired block). A client
+  that needs retries to survive interleaving must carry its own request identity. The
+  kernel's own guarantee is narrower and does not depend on this cache at all: accepting
+  the same `Proposal` twice yields `AcceptOutcome::Duplicate` and applies nothing.
 - **Grouping is host-declared and adjacency-based.** Codex always sends call/output pairs
   adjacent, so the shim pairs them that way; a non-adjacent pair would stay ungrouped and
   be foldable separately. Hosting owns grouping, so this is a shim limit, not a kernel one.
@@ -124,7 +131,8 @@ REAL_MODEL=openai/gpt-4o-mini ./run.sh   # same traffic, a real Responses-API mo
 bun checks/negative.ts            # the failure taxonomy, against the real proxy
 bun checks/modes.ts               # the Codex sandbox, per mode, without codex or cargo
 bun checks/sanitize.ts            # staged evidence carries no credential
-PROJECT_BIN=<built acp-project> bun checks/lifecycle.ts   # restore/refold/unfold over NDJSON
+PROJECT_BIN=<built acp-project> bun checks/lifecycle.ts   # restore/refold/unfold over NDJSON,
+                                                          # exposure + retry-idempotence included
 ```
 
 `REAL_MODEL` replaces the mock as the proxy's upstream; `REAL_UPSTREAM` (default

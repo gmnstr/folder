@@ -22,6 +22,7 @@ use std::io::{self, BufRead, Write};
 use acp_txn::history::History;
 use acp_txn::journal::Host;
 use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, MsgRef, Op, Prepared, ProposalDef, Rendered};
+use acp_txn::retrieval::{self, Depth};
 use acp_txn::{BlockId, CommitRev, GroupId, MsgId, ProposalId, ViewId};
 use serde_json::{json, Value};
 
@@ -47,10 +48,14 @@ struct Svc {
     /// Allocator for host-declared groups. A group id is the host's statement
     /// that its members are indivisible; the kernel never invents one.
     next_group: u64,
-    /// The previous request and its answer, so a client retry of an identical
+    /// The previous turn request and its answer, so a client retry of an identical
     /// body returns the identical projection instead of re-planning a fold the
     /// kernel would (correctly) refuse as overlapping.
     last: Option<(String, Value)>,
+    /// The previous *committed* lifecycle request and its answer. Separate slot:
+    /// a lifecycle must not evict the turn cache, and a lifecycle is an instruction
+    /// rather than a question, so only a commit is worth replaying.
+    last_lifecycle: Option<(String, Value)>,
 }
 
 /// Everything the per-turn report needs about one completed projection.
@@ -131,6 +136,13 @@ fn committed_blocks(outcome: AcceptOutcome) -> Result<Vec<BlockId>, String> {
     }
 }
 
+/// The identity of a lifecycle request for replay purposes. The whole body counts:
+/// a retry is byte-identical, and any difference — a new summary, a lower tier — is
+/// a different instruction.
+fn lifecycle_key(req: &Value) -> String {
+    format!("lifecycle|{}", serde_json::to_string(req).unwrap_or_default())
+}
+
 impl Svc {
     fn new() -> Svc {
         let history = History::new();
@@ -144,6 +156,7 @@ impl Svc {
             turn: 0,
             next_group: 1,
             last: None,
+            last_lifecycle: None,
         }
     }
 
@@ -175,6 +188,12 @@ impl Svc {
         let resp = self.turn_inner(req);
         if resp.get("type").and_then(Value::as_str) == Some("projection") {
             self.last = Some((key, resp.clone()));
+            // A lifecycle answer embeds the projection it produced. A later turn
+            // re-renders that projection, so the cached answer is no longer what
+            // the host would say: a retry after an intervening turn must be planned
+            // again (and will be refused by the kernel if the work is already done)
+            // rather than replayed as a stale picture of the conversation.
+            self.last_lifecycle = None;
         }
         resp
     }
@@ -487,11 +506,57 @@ impl Svc {
     /// Carry one lifecycle request to the kernel and report the projection it left
     /// behind. The projection is rendered after the transition, so the caller sees
     /// what the model would see on the next turn rather than what it saw before.
+    ///
+    /// Deterministic replay holds here too: a restore/refold/unfold is not a
+    /// question, it is an instruction, so an identical body must not be carried
+    /// out twice. The kernel cannot catch that for us — each request is planned
+    /// under a fresh `ProposalId`, so the second one is a *different* proposal
+    /// naming the same work. Replay belongs to the host, which is the only party
+    /// that knows the retry and the original are the same instruction.
     fn lifecycle(&mut self, req: &Value) -> Value {
+        let key = lifecycle_key(req);
+        if let Some((k, cached)) = &self.last_lifecycle {
+            if *k == key {
+                self.turn += 1;
+                eprintln!("turn {}: REPLAY identical lifecycle body -> cached answer, kernel untouched", self.turn);
+                return cached.clone();
+            }
+        }
+        self.turn += 1;
+        let resp = self.lifecycle_inner(req);
+        if resp.get("type").and_then(Value::as_str) == Some("lifecycle")
+            && resp.get("committed").and_then(Value::as_bool) == Some(true)
+        {
+            self.last_lifecycle = Some((key, resp.clone()));
+            // The mirror image of the turn side: a lifecycle answer embeds the
+            // projection this transition produced, so a turn body cached before the
+            // transition is a picture of a conversation the kernel has moved on
+            // from. Replaying it would report a projection the kernel no longer
+            // holds — a refolded summary the block no longer carries, or a summary
+            // over a block that has since been unfolded.
+            self.last = None;
+        }
+        resp
+    }
+
+    fn lifecycle_inner(&mut self, req: &Value) -> Value {
         let block = req.get("block").and_then(Value::as_u64).unwrap_or(0);
         let (prepared, refs) = match self.lifecycle_plan(req) {
             Ok(v) => v,
             Err(e) => return e,
+        };
+        // A restore is the host's statement that the material behind the summary was
+        // shown. Read it *before* the commit, and refuse to commit at all if it cannot
+        // be read: a `restored` flag the host never earned is a licence to refold text
+        // no model ever saw. This is a host guarantee — the kernel records eligibility,
+        // it cannot audit what was displayed.
+        let exposed = if req.get("action").and_then(Value::as_str) == Some("restore") {
+            match self.expose(BlockId(block)) {
+                Ok(v) => Some(v),
+                Err(e) => return e,
+            }
+        } else {
+            None
         };
         let (outcome, commit_rev) = match self.host.accept(&prepared) {
             Ok(v) => v,
@@ -499,7 +564,6 @@ impl Svc {
         };
         self.proposal += 1;
         self.refs = refs;
-        self.turn += 1;
         eprintln!(
             "turn {}: LIFECYCLE action={:?} block={} committed={} commit_rev={:?}",
             self.turn - 1,
@@ -508,7 +572,25 @@ impl Svc {
             matches!(outcome, AcceptOutcome::Committed { .. }),
             commit_rev.map(|c| c.0)
         );
-        self.lifecycle_report(req, block, outcome, commit_rev)
+        self.lifecycle_report(req, block, outcome, commit_rev, exposed)
+    }
+
+    /// The material a block's summary replaced, as the host will hand it to the model.
+    ///
+    /// Full depth, not one tier: a parent that consumed a child still stands for the
+    /// child's messages, and a summary line naming the child is not the material the
+    /// child stands for. Refolding over text nobody was shown is exactly what the
+    /// restore flag is supposed to prevent, so the exposure has to reach the leaves.
+    fn expose(&self, block: BlockId) -> Result<Value, Value> {
+        let retrieved = retrieval::block(&self.host.kernel, &self.host.history, block, Depth::Full)
+            .ok_or_else(|| self.error("restore_without_material", format!("block {} has no retrievable material", block.0)))?;
+        Ok(json!({
+            "block": retrieved.block.0,
+            "tier": retrieved.tier,
+            "lines": retrieved.lines,
+            "covers": retrieved.covers.iter().map(|m| m.0).collect::<Vec<u64>>(),
+            "text": retrieved.text(),
+        }))
     }
 
     /// Everything up to the commit: the op the request names, the view it was
@@ -527,7 +609,7 @@ impl Svc {
         Ok((prepared, refs))
     }
 
-    fn lifecycle_report(&self, req: &Value, block: u64, outcome: AcceptOutcome, commit_rev: Option<CommitRev>) -> Value {
+    fn lifecycle_report(&self, req: &Value, block: u64, outcome: AcceptOutcome, commit_rev: Option<CommitRev>, exposed: Option<Value>) -> Value {
         let status = self
             .host
             .kernel
@@ -540,7 +622,7 @@ impl Svc {
             Ok(v) => v,
             Err(e) => return e,
         };
-        json!({
+        let mut resp = json!({
             "type": "lifecycle",
             "action": req.get("action"),
             "block": block,
@@ -548,7 +630,11 @@ impl Svc {
             "committed": matches!(outcome, AcceptOutcome::Committed { .. }),
             "messages": messages,
             "stats": {"summary_items": summary_items, "commit_rev": commit_rev.map(|c| c.0)},
-        })
+        });
+        if let Some(material) = exposed {
+            resp["exposed"] = material;
+        }
+        resp
     }
 
     /// Turn a `{"type":"lifecycle"}` request into the kernel op it names. The

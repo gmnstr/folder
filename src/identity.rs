@@ -20,8 +20,9 @@
 //! must be unique may be restored, and nothing that must be restored may be
 //! treated as evidence of freshness. Recovery therefore adopts the recovered
 //! compatibility state verbatim, checks it against the caller's floor, and only
-//! then re-identifies it — dropping every capability the dead lifetime issued.
-//! Recovery writes nothing: the log it read is left exactly as it was found.
+//! then re-identifies it — fencing every capability the dead lifetime issued
+//! without deleting any of them. Recovery writes nothing: the log it read is left
+//! exactly as it was found.
 
 use crate::history::History;
 use crate::journal::{Host, Log, RecoverError};
@@ -54,7 +55,19 @@ impl RecoveryPoint {
 /// lifetime, then position. A foreign store is reported before anything else
 /// because nothing inside it is ours to reason about; an identity reuse is
 /// reported before the floor because reuse is the stronger contradiction (the
-/// caller handed back the very lifetime it claims to have abandoned).
+/// caller handed back a lifetime this store has already abandoned, so the
+/// capabilities that lifetime issued would validate again).
+///
+/// The check is against every lifetime the recovered state has recorded as spent,
+/// not only the one it is currently wearing. Comparing with `state.incarnation`
+/// alone would accept an older lifetime after one intervening recovery, which is
+/// exactly the revival A8 and I1 forbid.
+///
+/// [`recover`] can only run this check after the log has yielded a state, so a
+/// foreign log that is also structurally invalid reports its shape failure
+/// ([`RecoverError::InvalidState`]) rather than [`RecoverError::ForeignStore`].
+/// That is a statement about the record, not about authority: no capability is
+/// decided until this check has passed.
 pub fn check(
     point: &RecoveryPoint,
     recovered: &Kernel,
@@ -64,7 +77,7 @@ pub fn check(
     if state.store != point.store {
         return Err(RecoverError::ForeignStore { expected: point.store, found: state.store });
     }
-    if state.incarnation == incarnation {
+    if state.spent.contains(&incarnation) {
         return Err(RecoverError::IdentityReuse { incarnation });
     }
     if let Some(floor) = point.rollback_floor {
@@ -80,19 +93,33 @@ pub fn check(
 
 /// Re-identify recovered state into a fresh lifetime.
 ///
-/// Blocks, accounting, the committed binding and the accepted-proposal ledger
-/// survive: they describe *accepted history*, not a capability. Views and render
-/// views do not survive: every one of them was issued by a lifetime that is over,
-/// so reusing them would hand a dead instruction a live authority. `next_view` is
-/// not reset — the recovered cursor is honoured — but view ids issued after the
-/// last commit were never durable, so a recovered allocator may legitimately hand
-/// out a number the dead lifetime had already used. Unique *authority* comes from
-/// the incarnation tag, not from this cursor.
-pub fn adopt(kernel: Kernel, incarnation: Incarnation) -> Result<Kernel, RecoverError> {
+/// Blocks, accounting, the committed binding, the accepted-proposal ledger and the
+/// views themselves survive: they describe *accepted history*, not a capability.
+/// The views stay loadable (recovery spec I10) but every `MsgRef` and `BlockRef`
+/// inside them carries the dead lifetime, and `check_scope` runs before epoch,
+/// view or content, so the refs fail `WrongIncarnation` while the view record stays
+/// inspectable. `next_view` is not reset — the recovered cursor is honoured — but
+/// view ids issued after the last commit were never durable, so a recovered
+/// allocator may legitimately hand out a number the dead lifetime had already used.
+/// Unique *authority* comes from the incarnation tag, not from this cursor.
+///
+/// Deliberately not public: adopting a lifetime is only safe after [`check`] has
+/// refused every lifetime the store has spent, and this function cannot tell a
+/// fresh lifetime from a spent one without the caller's [`RecoveryPoint`]. Making
+/// it reachable would let any holder of a [`Kernel`] put a spent tag back on it and
+/// revive that lifetime's capabilities, which is what A8 and I13 forbid; [`recover`]
+/// is the supported way in.
+///
+/// The privacy is load-bearing and nothing else pins it, so this doctest does: it
+/// compiles only while the function stays unexported.
+///
+/// ```compile_fail
+/// let _adopt = acp_txn::identity::adopt;
+/// ```
+fn adopt(kernel: Kernel, incarnation: Incarnation) -> Result<Kernel, RecoverError> {
     let mut state = kernel.state().clone();
     state.incarnation = incarnation;
-    state.views.clear();
-    state.rendered.clear();
+    state.spent.insert(incarnation);
     Kernel::from_state(state).map_err(RecoverError::InvalidState)
 }
 
@@ -106,7 +133,7 @@ pub fn recover(
     log: Log,
     incarnation: Incarnation,
 ) -> Result<Host, RecoverError> {
-    let recovered = Log::recovered_kernel(&log)?;
+    let recovered = Kernel::from_state(log.recover()?).map_err(RecoverError::InvalidState)?;
     check(&point, &recovered, incarnation)?;
     let kernel = adopt(recovered, incarnation)?;
     kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;

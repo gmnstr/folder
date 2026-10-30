@@ -252,15 +252,18 @@ impl Log {
         let rest = self.records.len() - i;
         rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }))
     }
-
-    pub fn recovered_kernel(&self) -> Result<Kernel, RecoverError> {
-        let state = self.recover()?;
-        Kernel::from_state(state).map_err(RecoverError::InvalidState)
-    }
 }
 
 /// Durable host + kernel binding. Exactly one committed state exists at a time,
 /// and the log's commit order is the only authority on which state that is.
+///
+/// The fields are public because a host is the trusted assembler of these pieces:
+/// it stages proposals, issues views and decides what to show. It is also the one
+/// party that can bypass durability, so the supported paths are [`Host::accept`],
+/// [`Host::reconcile`] and [`Host::recover`]; calling `kernel.accept` directly
+/// commits without a durable record, and replacing `kernel` with a state recovered
+/// outside `Host::recover` bypasses identity fencing. Both are host mistakes, not
+/// kernel guarantees, and `docs/kernel-v2-contract.md` §5 records the residual.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
     pub kernel: Kernel,
@@ -277,6 +280,13 @@ impl Host {
     }
 
     /// Bootstrap a host that declares its namespace and lifetime.
+    ///
+    /// This is the one entry point that accepts a lifetime without evidence: a
+    /// fresh store has no ledger to check it against, so the host is trusted to
+    /// use a lifetime this store has never written under. Re-bootstrapping an
+    /// existing `StoreId` therefore discards its history rather than continuing
+    /// it — the kernel cannot see the log that is being abandoned — and the
+    /// supported continuation is [`Host::recover`], which reads it.
     pub fn bootstrap_with(
         store: crate::StoreId,
         history: History,
@@ -289,18 +299,23 @@ impl Host {
         Ok(Host { kernel, history, log })
     }
 
-    /// Restart in the default namespace, keeping the recovered lifetime.
-    pub fn recover(history: History, log: Log) -> Result<Host, RecoverError> {
-        let kernel = Log::recovered_kernel(&log)?;
-        kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
-        Ok(Host { kernel, history, log })
-    }
-
     /// Restart under an explicit identity contract: the record must belong to
     /// `point.store`, the offered lifetime must be fresh, and the durable position
-    /// must not be behind `point.rollback_floor`. Capabilities issued by the dead
-    /// lifetime are dropped, never reissued.
-    pub fn recover_with(
+    /// must not be behind `point.rollback_floor`.
+    ///
+    /// Restart is remapping, not identity reuse. The kernel is a function of
+    /// recovered durable records only — the in-memory kernel that may have been
+    /// ahead is discarded, not trusted — and every capability the dead lifetime
+    /// issued dies with it, including the views the host still holds. A host that
+    /// wants continuity re-issues views under the new identity; it does not revive
+    /// the old ones.
+    ///
+    /// The supplied history is checked against the committed binding before the
+    /// pair is returned: a host that recovers with a different history than the
+    /// one the last commit was bound to would otherwise hold two disagreeing
+    /// authorities until its first mutation failed. Recovery reports that as an
+    /// invalid state instead.
+    pub fn recover(
         point: crate::identity::RecoveryPoint,
         history: History,
         log: Log,
@@ -319,16 +334,6 @@ impl Host {
             rollback_floor: Some(crate::RollbackSeq(self.kernel.state().commit_rev.0)),
         }
     }
-
-    /// Restart: the kernel is a function of recovered durable records only. The
-    /// in-memory kernel that may have been ahead is discarded, not trusted.
-    ///
-    /// The supplied history is checked against the committed binding before the
-    /// pair is returned: a host that recovers with a different history than the
-    /// one the last commit was bound to would otherwise hold two disagreeing
-    /// authorities until its first mutation failed. Recovery reports that as an
-    /// invalid state instead.
-    /// (Identity contract: see [`Host::recover_with`].)
 
     /// The durability gate. The caller mutates a staged kernel copy and publishes
     /// it only after this returns `Ok`, so only after both records are appended

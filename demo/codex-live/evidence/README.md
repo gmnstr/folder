@@ -71,6 +71,30 @@ pass, and all five turns exit 0. The config that run used is pinned without code
 `checks/modes.ts`: mock mode stays `danger-full-access` with no `[shell_environment_policy]`,
 real mode is `read-only` with `inherit = "none"`.
 
+## The lifecycle adapter runs
+
+`20261030-220000-lifecycle-adapter` records `checks/lifecycle.ts` against the adapter built from
+`05ea6d0`: restore, in-place refold, unfold and the refusal of a retired identity through the NDJSON
+surface, 15 checks.
+
+`20261030-235000-lifecycle-exposure-retry` records the same script after the second review round,
+against the working tree: 22 checks, adding what the review named — a restore reply carries the
+material it exposed (`exposed {block, tier, lines, covers, text}`, resolved before the kernel
+accepts the restore), and a byte-identical lifecycle body replayed back to back is answered twice
+with one commit (`2 then 2`). It contains only `logs/lifecycle-checks.txt` and its `README.md`:
+the run drives the adapter directly, so there is no proxy traffic to record.
+
+`20261031-003000-lifecycle-retry-after-turn` is the third-round run of the same script: 23 checks.
+It adds a plain turn between a restore and a second identical restore, so the cached lifecycle
+answer is stale by the time the retry arrives. The retry is planned again and refused
+(`AlreadyRestored`) instead of replayed; the back-to-back retry still replays with one commit.
+
+`20261031-001000-lifecycle-turn-cache` is the fourth-round run: 26 checks. It closes the mirror
+gap — a turn body answered *before* a refold and an unfold must be rendered again afterwards, not
+replayed from the host's turn cache — and records the restore exposure now resolved at full depth
+(`Depth::Full`), so a parent that consumed a child exposes the child's messages rather than its
+summary line.
+
 ## What is deliberately not here
 
 Codex's per-run `CODEX_HOME`, the built binaries, stdout of the mock, and the workspace scratch

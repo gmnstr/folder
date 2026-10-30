@@ -1,16 +1,20 @@
-MUTANT M1-ignore-committed-prefix-drift -> FAILED. 57 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+TREE branch=feat/kernel-reversible-lifecycle head=366c7feddc2692f8bfec7dda6ff4f1986435791c
+TREE index=adab434dafb9559c49699dbf68d572d954b45dd103594e5f80e3883b5126eda9
+TREE worktree=f171d634f36a6761ce06b57efa0c7dd63612a850890ffdc519ee1610a7571682
+TREE untracked=df9d10bb3b40939d50d2f1e94e89df44c133f5615ce829def4ffda39d702c15e
+MUTANT M1-ignore-committed-prefix-drift -> FAILED. 57 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
   caught by: identity_alone_does_not_authorise_changed_content,recovery_rejects_a_history_that_contradicts_the_committed_binding
-MUTANT M2-ignore-binding-epoch -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M2-ignore-binding-epoch -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
   caught by: rewritten_epoch_rejects_old_references
 MUTANT M3-allow-group-extension-on-append -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: a_published_group_cannot_be_extended_by_appending
-MUTANT M4-ignore-presented-view-content -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M4-ignore-presented-view-content -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
   caught by: two_views_over_one_history_do_not_alias_even_with_colliding_display_slots
-MUTANT M5-accept-unaccounted-message -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M5-accept-unaccounted-message -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
   caught by: unaccounted_message_is_rejected
-MUTANT M6-no-duplicate-receipt -> FAILED. 55 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M6-no-duplicate-receipt -> FAILED. 55 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
   caught by: a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted,competing_proposals_from_one_base_commit_cannot_both_apply,duplicate_acceptance_returns_the_receipt_without_reapplying,retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal
-MUTANT M7-accept-stale-history -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M7-accept-stale-history -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
   caught by: an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference
 MUTANT M8-no-revalidation-drift-check -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: a_candidate_altered_after_validation_is_not_committed
@@ -18,11 +22,11 @@ MUTANT M9-allow-non-monotone-sources -> FAILED. 58 passed; 1 failed; 0 ignored; 
   caught by: sources_must_be_declared_in_history_order
 MUTANT M13-no-epoch-fence-on-accept -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted
-MUTANT M16-allow-retain-and-omit -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M16-allow-retain-and-omit -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
   caught by: a_retained_message_cannot_also_be_omitted
-MUTANT M17-view-skips-unknown-identity -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M17-view-skips-unknown-identity -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
   caught by: a_view_selection_with_an_unknown_identity_is_rejected_atomically
-MUTANT M18-view-keeps-out-of-order-entry -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M18-view-keeps-out-of-order-entry -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
   caught by: a_view_selection_out_of_history_order_is_rejected_atomically
 MUTANT M14-projection-hides-gaps -> FAILED. 57 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap,recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap
@@ -32,19 +36,19 @@ MUTANT M20-reconcile-forgets-accounting -> FAILED. 57 passed; 2 failed; 0 ignore
   caught by: a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap,recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap
 MUTANT M21-accept-drops-coverage-accounting -> FAILED. 7 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: budget::tests::a_summary_costs_only_its_own_text,policy::tests::a_projection_that_starts_with_a_summary_proposes_nothing,retrieval::tests::a_child_without_a_binding_position_still_renders,retrieval::tests::a_projection_slot_resolves_to_its_block,retrieval::tests::a_retired_block_is_not_retrievable,retrieval::tests::one_tier_up_returns_the_material_behind_the_summary,retrieval::tests::retrieval_is_a_read,tiers::tests::the_kernel_agrees_with_the_scale
-MUTANT M10-payload-commit-mismatch-ok -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M10-payload-commit-mismatch-ok -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
   caught by: missing_payload_or_swapped_payloads_are_rejected
-MUTANT M11-any-torn-record-is-tail -> FAILED. 56 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M11-any-torn-record-is-tail -> FAILED. 56 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
   caught by: damage_before_the_first_committed_pair_does_not_invent_a_revision,torn_or_damaged_interior_record_fails_closed,torn_tail_is_an_uncommitted_candidate_and_is_discarded
-MUTANT M12-payload-without-commit-ok -> FAILED. 57 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M12-payload-without-commit-ok -> FAILED. 57 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
   caught by: crash_at_every_record_boundary_recovers_exactly_one_complete_state,torn_tail_is_an_uncommitted_candidate_and_is_discarded
 MUTANT M19-reconciliation-rejection-writes -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing
 MUTANT M22-accept-publishes-kernel-before-durability-gate -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel
-MUTANT M23-reconcile-publishes-kernel-before-durability-gate -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M23-reconcile-publishes-kernel-before-durability-gate -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
   caught by: host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel
-MUTANT M24-load-skips-coverage-predicate -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M24-load-skips-coverage-predicate -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
   caught by: recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message
 MUTANT M25-load-accepts-accounting-outside-binding -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
   caught by: recovery_rejects_accounting_for_a_message_outside_the_binding
@@ -54,48 +58,73 @@ MUTANT M27-ignore-range-coverage -> FAILED. 28 passed; 1 failed; 0 ignored; 0 me
   caught by: fold_rejects_a_non_contiguous_span
 MUTANT M28-ignore-range-groups -> FAILED. 28 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: fold_rejects_a_range_that_splits_a_group
-MUTANT M29-ignore-summary-is-source -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M29-ignore-summary-is-source -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: refold_rejects_a_summary_that_is_the_source_text
 MUTANT M30-ignore-range-overlap -> FAILED. 27 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: fold_list_rejects_sources_a_committed_block_already_covers,fold_rejects_an_overlapping_range
 MUTANT M31-ignore-stale-epoch -> FAILED. 28 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: render_refuses_a_history_from_a_later_epoch
-MUTANT M32-commit-skips-dispositions -> FAILED. 26 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M32-commit-skips-dispositions -> FAILED. 26 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: accept_rejects_a_disposition_for_a_message_outside_the_binding,accept_rejects_a_duplicate_disposition,accept_rejects_a_proposal_that_forgets_a_bound_message
 MUTANT M33-folds-list-trusts-the-caller -> FAILED. 28 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: fold_list_rejects_sources_a_committed_block_already_covers
-MUTANT M34-folds-list-skips-summary-rule -> FAILED. 27 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M34-folds-list-skips-summary-rule -> FAILED. 27 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: fold_list_rejects_a_summary_that_is_only_whitespace,fold_list_rejects_a_summary_that_is_the_source_text
 MUTANT M35-load-accepts-cover-and-omit -> FAILED. 28 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: recovery_rejects_a_disposition_that_both_covers_and_omits
 MUTANT M36-render-ignores-a-shared-anchor -> FAILED. 28 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: render_refuses_two_blocks_that_claim_one_position
-MUTANT M37-refold-before-restore -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M37-refold-before-restore -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: refold_requires_the_block_to_be_restored_first
 MUTANT M38-refold-may-regress-the-tier -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: refold_cannot_regress_the_tier
-MUTANT M39-carry-may-also-carry-flags -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M39-carry-may-also-carry-flags -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: a_carry_disposition_cannot_also_carry_flags
 MUTANT M40-consume-one-child-twice -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: consuming_one_block_twice_is_rejected
-MUTANT M41-consume-and-act-on-one-block -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M41-consume-and-act-on-one-block -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: consuming_and_acting_on_one_block_in_one_proposal_is_rejected
 MUTANT M42-address-a-retired-block -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: unfold_retires_the_block_and_stands_its_messages_again
-MUTANT M43-render-view-is-not-a-capability -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M43-render-view-is-not-a-capability -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: a_render_view_freezes_what_the_model_saw_and_stays_citable
-MUTANT M44-ignore-wrong-incarnation -> FAILED. 26 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-  caught by: a_second_crash_does_not_revive_a_capability_from_the_first,recovery_adopts_the_store_and_a_fresh_incarnation
-MUTANT M45-recovery-accepts-identity-reuse -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-  caught by: recovery_refuses_the_incarnation_that_issued_the_capabilities
-MUTANT M46-recovery-ignores-the-rollback-floor -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+MUTANT M44-ignore-wrong-incarnation -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_restart_refuses_a_capability_issued_by_the_dead_lifetime
+MUTANT M45-recovery-accepts-identity-reuse -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_lifetime_from_an_earlier_recovery_is_not_handed_back
+MUTANT M53-a-spent-lifetime-is-handed-back -> FAILED. 8 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_lifetime_from_an_earlier_recovery_is_not_handed_back,a_restart_that_reuses_the_recovered_lifetime_is_refused,an_adopted_lifetime_is_only_fenced_once_it_is_written
+MUTANT M46-recovery-ignores-the-rollback-floor -> FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
   caught by: recovery_refuses_a_state_behind_the_floor_it_already_observed
-MUTANT M47-damage-invents-a-revision -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+MUTANT M47-damage-invents-a-revision -> FAILED. 58 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
   caught by: damage_before_the_first_committed_pair_does_not_invent_a_revision
 MUTANT M48-retrieved-child-loses-its-summary -> FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
   caught by: retrieval::tests::a_child_without_a_binding_position_still_renders
+MUTANT M49-capability-survives-a-refold -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_refold_supersedes_the_capabilities_that_named_the_old_summary
+MUTANT M50-fold-below-a-childs-tier -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_parent_folded_below_a_childs_tier_is_rejected
+MUTANT M51-load-accepts-tier-descent -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_durable_state_that_descends_in_tier_is_refused_at_recovery
+MUTANT M52-deeper-saturates-at-the-named-rung -> FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: tiers::tests::a_parent_sits_above_its_children,tiers::tests::deeper_never_lowers_a_tier
+MUTANT M54-the-summary-generation-wraps -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_block_at_the_refold_limit_is_refused_rather_than_wrapped
+MUTANT M55-load-accepts-an-unrecorded-lifetime -> FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  caught by: a_payload_whose_current_lifetime_is_unrecorded_is_refused
+MUTANT A1-restore-does-not-expose-material -> FAILED
+  caught by (3 failed): restore reports the material it exposed;the exposed text is the material behind the summary (undefined) the exposed material names every covered message (undefined)
+MUTANT A2-lifecycle-retry-is-carried-out-twice -> FAILED
+  caught by (4 failed): a turn after a lifecycle re-renders the retired block's messages (3 messages);a turn after a lifecycle is not replayed from the stale projection cache a retried lifecycle body replays the original answer
+MUTANT A3-lifecycle-leaves-the-turn-cache-stale -> FAILED
+  caught by (2 failed): a turn after a lifecycle re-renders the retired block's messages (3 messages);a turn after a lifecycle is not replayed from the stale projection cache
 --- restored ---
 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+TREE-AFTER branch=feat/kernel-reversible-lifecycle head=366c7feddc2692f8bfec7dda6ff4f1986435791c
+TREE-AFTER index=adab434dafb9559c49699dbf68d572d954b45dd103594e5f80e3883b5126eda9
+TREE-AFTER worktree=f171d634f36a6761ce06b57efa0c7dd63612a850890ffdc519ee1610a7571682
+TREE-AFTER untracked=df9d10bb3b40939d50d2f1e94e89df44c133f5615ce829def4ffda39d702c15e

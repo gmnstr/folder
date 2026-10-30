@@ -38,7 +38,9 @@ A summary is **host/model-authored data**. The kernel can establish its provenan
 
 ### C1. Stable, scoped identity
 
-A reference identifies exactly one message or block within an epoch. It is never reassigned within that epoch.
+A reference identifies exactly one message or block within one `(store, incarnation, epoch)` triple. It is never reassigned within that epoch.
+
+The lifetime matters: an epoch is a rewrite counter, not a life. A reference from an earlier incarnation of the same store remains structurally valid — same store, same epoch number — and yet must not address anything the current process may act on. Scope it by the lifetime that issued it, or a restored store re-admits references that recovery was supposed to retire.
 
 References supplied to mutating operations must carry—or be resolved through—a captured epoch and revision. A bare display string such as `m00001` cannot distinguish two generations.
 
@@ -91,6 +93,18 @@ A rejected or abandoned proposal leaves the **accepted kernel state unchanged**.
 This includes blocks, reference allocation, revisions and tombstones. Diagnostics may be returned separately; they are not committed state.
 
 This is stronger than the pinned reference’s tombstone exception.
+
+### C7. Identity freshness
+
+Every recovery opens under an identity unique to that recovery. Identities are minted, never derived, never persisted for reuse, and never accepted from a previous life. A repeat of any lifetime the store has already written under is a defect, not a warning: accepting it would hand back the capabilities that lifetime issued.
+
+### C8. Ordered rollback state is separate
+
+Any monotonic position used to refuse a stale log is store state. It is kept outside the accepted projection, absent from every capability and view, and advanced only after the state it describes is durable.
+
+### C9. Guarantee declaration
+
+A host must be able to state, and the kernel must be able to report, whether rollback detection is enabled. A store that runs without it must not present its recovery as integrity checked.
 
 ## 4. Transactional projection acceptance
 
@@ -216,7 +230,22 @@ TypeScript execution is useful for validating **claimed reference behavior**, pa
 7. **Reference lifetime:** must every allocated reference remain resolvable indefinitely, or may explicit retention policy expire it?
 8. **Summary trust:** are summaries merely untrusted content, or must hosts attach approval/provenance metadata?
 
+
 These decisions require explicit policy choices; none should be inferred from TypeScript artifacts.
+
+8. **Summary trust:** are summaries merely untrusted content, or must hosts attach approval/provenance metadata?
+
+
+These decisions require explicit policy choices; none should be inferred from TypeScript artifacts.
+
+Resolved for the kernel-v2 profile in `docs/kernel-v2-contract.md`: (4) restore marks a
+block as surfaced inline while refold may replace its summary, and the *host* — not the kernel
+— is the one obliged to return the material it retrieved (`retrieval::block`, one tier up)
+before it records the restore; a reference dies when the summary it named is replaced
+(`RefError::SummarySuperseded`). (6) `journal::Host` binds accepted state to a durable snapshot,
+and recovery takes an explicit identity contract (`docs/recovery-contract-spec.md`). (7) A
+reference is live for one epoch and one lifetime: retired blocks, a replaced summary and a dead
+incarnation all stop resolving, by design. (8) summaries stay untrusted content (contract D9).
 
 ## Related material
 

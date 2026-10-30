@@ -3,8 +3,10 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 131 executable tests (15 library + 58 conformance + 28
-reversible-lifecycle + 29 compression slice) + 48/48 killed mutants.
+Evidence depth: 142 executable tests (15 library + 59 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice) + 58/58
+killed mutants (55 code mutants plus three adapter mutants run against the real host
+binary).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
 its verdict table is unchanged. The v2 phase — reversible lifecycle, rendered
