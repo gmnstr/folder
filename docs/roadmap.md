@@ -39,6 +39,13 @@ snapshots, borrowed views, or live handles, and distinguish supported
 construction and mutation paths from prototype escape hatches. This describes
 the existing identity decisions rather than reopening them.
 
+**Conditional safety prerequisite:** before treating a file-backed store as
+safe for independent concurrent opens, enforce exclusive writer ownership and
+reject a second writer. Specify lock ownership, crash behavior, platform
+support, and replacement/reopen behavior. This does not require distributed
+multi-writer coordination or block other Phase 1 work; until enforcement
+exists, deployments must maintain the documented single-writer constraint.
+
 **Acceptance:** the pinned tree has independently checked correctness claims,
 no unresolved material findings, a versioned contract, and explicit authority
 and recovery semantics. Outstanding assumptions and review limits are named.
@@ -86,11 +93,18 @@ estimate until the host supplies a summary and an identified estimator.
 
 **Acceptance:** policies can propose multigenerational plans across independent
 blocks without gaining acceptance authority. Tests cover valid plans and
-rejection of stale views, changed groups, consumed blocks, overlaps, and
-insufficient tier progression.
+rejection of stale views, changed groups, consumed blocks, and overlaps. The
+kernel enforces tier non-descent and permits equal parent and child tiers;
+policy normally selects strict ascent and refuses when it cannot select a
+representable higher tier. Test both guarantees without strengthening the
+kernel contract.
 
 **Milestone:** core context-management capability complete for specified use
-cases. This is not a claim of production readiness, an enforced public API
+cases. A library-level scenario must discover compressed material and inspect
+its provenance, retrieve original material behind a selected block, compress
+a non-prefix region, maintain multiple independent blocks, perform a
+hierarchical rollup, and preserve or explicitly invalidate results across a
+rewrite. This is not a claim of production readiness, an enforced public API
 boundary, or unqualified scalability.
 
 ## 4. Projection and persistence efficiency
@@ -103,12 +117,6 @@ Measure full-state write amplification, journal growth, checkpoint cadence,
 and recovery latency. Evaluate delta journaling or copy-on-write against the
 snapshot design; adopt a more complicated format only when measurements
 justify its additional recovery and compatibility obligations.
-
-**Early safety requirement:** reject a second writer for a file-backed store
-before concurrent opens are relied upon. Specify lock ownership, crash
-behavior, platform support, and replacement/reopen behavior; this does not
-require distributed multi-writer coordination. Until enforcement exists, a
-deployment must maintain the documented single-writer constraint.
 
 **Acceptance:** repeatable reports identify the environment, workloads,
 state sizes, limits, checkpoint cadence, and observed time, memory, and disk
