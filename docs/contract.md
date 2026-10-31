@@ -242,7 +242,8 @@ Resolved for the kernel-v2 profile in `docs/kernel-v2-contract.md`: (4) restore 
 block as surfaced inline while refold may replace its summary, and the *host* — not the kernel
 — is the one obliged to return the material it retrieved (`retrieval::block`, `Depth::Full`)
 before it records the restore; a reference dies when the summary it named is replaced
-(`RefError::SummarySuperseded`). (6) `journal::Host` binds accepted state to a durable snapshot,
+(`RefError::SummarySuperseded`). (6) `store::DurableHost` binds accepted state to a durable snapshot
+(`journal::Host` is the in-memory reference model, not the store),
 and recovery takes an explicit identity contract (`docs/recovery-contract-spec.md`). (7) A
 reference is live for one epoch and one lifetime: retired blocks, a replaced summary and a dead
 incarnation all stop resolving, by design. (8) summaries stay untrusted content (contract D9).

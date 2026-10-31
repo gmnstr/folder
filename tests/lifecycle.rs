@@ -72,6 +72,25 @@ fn commit_range(host: &mut Host, h: &History, proposal: u64, start: usize, end: 
     }
 }
 
+/// Folds one parent that declares `inner` as its child, around the child's
+/// material: messages 0, 3 and 4 are direct sources and 1..=2 are the child's,
+/// carried to the parent. Returns the parent.
+fn fold_around_child(host: &mut Host, h: &History, proposal: u64, inner: BlockId, summary: &str) -> BlockId {
+    let view = host.kernel.issue_view(h).expect("view");
+    let refs: Vec<_> =
+        [0usize, 3, 4].iter().map(|&i| host.kernel.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| if (1..=2).contains(&i) { Disposition::carry(m.id) } else { Disposition::cover(m.id, 0) })
+        .collect();
+    let op = Op::Fold { sources: refs, children: vec![inner], summary: summary.to_string(), tier: 1 };
+    let p = host.kernel.prepare(h, def(proposal, view, vec![op], dispositions)).expect("prepared");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(h, &p).expect("accepted") else { panic!("commit") };
+    blocks[0]
+}
+
 /// Commit a block-action proposal that keeps every current disposition.
 fn commit_action(host: &mut Host, h: &History, proposal: u64, op: Op) -> Result<AcceptOutcome, Fault> {
     let view = host.kernel.issue_view(h).expect("view");
@@ -180,20 +199,7 @@ fn a_restored_block_still_returns_every_message_it_stands_for() {
     let h = hist(5);
     let mut host = Host::bootstrap(h.clone()).unwrap();
     let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
-
-    let view = host.kernel.issue_view(&h).expect("view");
-    let refs: Vec<_> =
-        [0usize, 3, 4].iter().map(|&i| host.kernel.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
-    let dispositions: Vec<Disposition> = h
-        .items()
-        .iter()
-        .enumerate()
-        .map(|(i, m)| if (1..=2).contains(&i) { Disposition::carry(m.id) } else { Disposition::cover(m.id, 0) })
-        .collect();
-    let op = Op::Fold { sources: refs, children: vec![inner], summary: "the whole conversation".to_string(), tier: 1 };
-    let p = host.kernel.prepare(&h, def(2, view, vec![op], dispositions)).expect("prepared");
-    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else { panic!("commit") };
-    let parent = blocks[0];
+    let parent = fold_around_child(&mut host, &h, 2, inner, "the whole conversation");
 
     restore(&mut host, &h, 3, parent).expect("restored");
     assert!(block_of(&host, parent).restored, "the host surfaced this block");
@@ -218,6 +224,51 @@ fn a_restored_block_still_returns_every_message_it_stands_for() {
         None,
         "a consumed block is provenance, not projection"
     );
+}
+
+#[test]
+fn restoration_gates_the_refold_licence_and_not_the_material() {
+    // Discriminates: the two halves of C3 that restoration divides. What is absent
+    // before the host surfaces the block is the licence to refold — a refold is
+    // refused. What is *not* absent is the material: the same full-depth read
+    // succeeds before the restore and returns the same block, tier, lines and
+    // covers afterwards, which is what lets a host read the material back before
+    // it records the restoration (`docs/contract.md:241-245`, which resolves §8
+    // item 4). A kernel that
+    // keyed retrieval on the eligibility flag would fail the first read; one that
+    // granted the licence before the host showed the block would fail the last.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
+    let parent = fold_around_child(&mut host, &h, 2, inner, "the whole conversation");
+    let material: Vec<String> = h.items().iter().map(|m| m.content.clone()).collect();
+
+    assert!(!block_of(&host, parent).restored, "nothing has surfaced this block yet");
+    let before = retrieval::block(&host.kernel, &h, parent, Depth::Full)
+        .expect("a live block's material is readable whether or not it was surfaced");
+    assert_eq!(before.lines, material, "the read returns the material, not the summary");
+
+    let err = refold(&mut host, &h, 3, parent, "the whole conversation, tightened", None)
+        .expect_err("the licence to refold is absent until the block is surfaced");
+    assert!(matches!(err, Fault::Ref { err: RefError::NotRestored(b), .. } if b == parent), "got {err:?}");
+    assert_eq!(
+        retrieval::block(&host.kernel, &h, parent, Depth::Full),
+        Some(before.clone()),
+        "a refused refold leaves the material where it was"
+    );
+
+    restore(&mut host, &h, 4, parent).expect("restored");
+    assert!(block_of(&host, parent).restored, "the host surfaced this block");
+    assert_eq!(
+        retrieval::block(&host.kernel, &h, parent, Depth::Full),
+        Some(before),
+        "restoration changes what may be refolded, not what may be read"
+    );
+
+    refold(&mut host, &h, 5, parent, "the whole conversation, tightened", None).expect("a surfaced block may be refolded");
+    let after = block_of(&host, parent);
+    assert_eq!(after.refolds, 1);
+    assert!(!after.restored, "a refold spends the licence it used");
 }
 
 #[test]
@@ -364,19 +415,7 @@ fn a_nested_fold_retires_the_child_and_redirects_its_covers() {
     let h = hist(5);
     let mut host = Host::bootstrap(h.clone()).unwrap();
     let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
-
-    let view = host.kernel.issue_view(&h).expect("view");
-    let refs: Vec<_> = [0usize, 3, 4].iter().map(|&i| host.kernel.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
-    let dispositions: Vec<Disposition> = h
-        .items()
-        .iter()
-        .enumerate()
-        .map(|(i, m)| if (1..=2).contains(&i) { Disposition::carry(m.id) } else { Disposition::cover(m.id, 0) })
-        .collect();
-    let op = Op::Fold { sources: refs, children: vec![inner], summary: "the whole conversation".to_string(), tier: 1 };
-    let p = host.kernel.prepare(&h, def(2, view, vec![op], dispositions)).expect("prepared");
-    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else { panic!("commit") };
-    let parent = blocks[0];
+    let parent = fold_around_child(&mut host, &h, 2, inner, "the whole conversation");
 
     assert!(matches!(block_of(&host, inner).status, BlockStatus::Retired(Retirement::Consumed(b)) if b == parent));
     for m in &h.items()[1..=2] {

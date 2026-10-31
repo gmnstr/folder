@@ -324,8 +324,8 @@ src/lib.rs            ids (u64 and u128 families)
 src/history.rs        authoritative history, epochs, rewrites, groups
 src/kernel.rs         views, refs, blocks, ops, prepare/accept, projection checks
 src/kernel/fold.rs    range resolution, nested-fold rules, render, render views
-src/journal.rs        payload/commit log, durability gate, recovery
-src/store/            file-backed log: crc, codec, frame, file, floor, host
+src/journal.rs        in-memory payload/commit log, durability gate, recovery
+src/store/            file-backed log (`store::Journal`): crc, codec, frame, file, floor, host
 src/identity.rs       StoreId/Incarnation/RollbackSeq, RecoveryPoint, RecoverError
 src/policy.rs         pinning, recent tail, fold candidates -> ProposalDef
 src/budget.rs         estimator, growth, nudge threshold
@@ -336,7 +336,10 @@ src/bin/acp-fold-demo.rs   host adapter over the above
 ```
 
 `identity.rs` keeps the recovery surface out of `kernel.rs`, which stays about
-the state machine; `journal.rs` uses it.
+the state machine; `journal.rs` uses it. `journal.rs` is the in-memory reference
+model and nothing else — the `Journal` a deployment reads from is
+`store::Journal` under `src/store/`, which speaks the same protocol over real
+files and is the durable authority (`docs/durable-store.md` §1).
 
 ## 5. Residual limitations (recorded, not hidden)
 
@@ -448,14 +451,22 @@ limitations in §5. The discriminating tests, by claim:
 | a rollup needs no new material | `tests/lifecycle.rs::a_rollup_may_consume_blocks_without_new_material` |
 | a range that hides a block must declare it | `tests/lifecycle.rs::a_range_that_spans_a_block_must_declare_it` |
 | restore/refold survive a crash | `tests/lifecycle.rs::a_durable_lifecycle_survives_a_crash_between_restore_and_refold` |
-| restored source material stays retrievable through the host's history interface | `tests/lifecycle.rs::a_restored_block_still_returns_every_message_it_stands_for` |
+| restored source material stays retrievable through the host's history interface | `tests/lifecycle.rs::a_restored_block_still_returns_every_message_it_stands_for`, `tests/lifecycle.rs::restoration_gates_the_refold_licence_and_not_the_material` |
 | a capability does not outlive its incarnation | `tests/lifecycle.rs::a_second_crash_does_not_revive_a_capability_from_the_first` |
 | one block cannot be consumed and acted on in one plan | `tests/lifecycle.rs::consuming_and_acting_on_one_block_in_one_proposal_is_rejected` |
 | a damaged log does not invent a revision it never held | `tests/conformance.rs::damage_before_the_first_committed_pair_does_not_invent_a_revision` |
-| a nested summary still renders when its material is unbounded | `src/retrieval.rs::tests::a_child_without_a_binding_position_still_renders` |
+| a nested summary still renders when its material is unbounded | `src/retrieval.rs::tests::a_child_without_a_binding_position_still_renders` (`cargo test --lib a_child_without_a_binding_position_still_renders`) |
+| validation allocations scale with tested block width | `tests/projection_cost.rs::validating_a_wide_block_costs_work_proportional_to_its_width`, `tests/projection_cost.rs::validating_a_wide_block_stays_within_a_small_multiple_of_its_width` |
+| summary-render allocations scale with tested block width | `tests/projection_cost.rs::rendering_a_wide_block_costs_work_proportional_to_its_width`, `tests/projection_cost.rs::rendering_a_wide_block_stays_within_a_small_multiple_of_its_width` |
+| a damaged tail cannot make recovery allocate the length it declares | `tests/tail_memory.rs::a_damaged_tail_cannot_make_recovery_allocate_its_declared_length` |
 | recovery refuses reuse, foreign stores and rollback | `tests/lifecycle.rs::recovery_refuses_the_incarnation_that_issued_the_capabilities`, `…another_store`, `…behind_the_floor_it_already_observed` |
 | what the model saw stays citable | `tests/lifecycle.rs::a_render_view_freezes_what_the_model_saw_and_stays_citable` |
 | unfolding stands every message again | `tests/lifecycle.rs::unfolding_stands_every_message_again_in_the_next_render_view` |
+
+The two cost claims are allocation counts, not timings: a timing assertion on a
+shared machine is a flake, and the defect they pin (`check_accounting_state` and
+`render` walking the material instead of the block) is structural
+(`tests/projection_cost.rs` module doc).
 
 What this resolved from `docs/contract.md` §8 (unresolved design decisions):
 restoration (item 4) now has a lifecycle and an invariant, and reference
@@ -465,10 +476,11 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 37 lib + 67 conformance + 29 lifecycle + 12 findings + 29 slice + 50 store +
-2 process-abort + 1 tail-memory + 4 projection-cost = 231 tests, plus one `compile_fail`
+Suite: 37 lib + 67 conformance + 30 lifecycle + 12 findings + 29 slice + 50 store +
+2 process-abort + 1 tail-memory + 4 projection-cost = 232 tests, plus one `compile_fail`
 doctest guarding
-`identity::adopt`, so `cargo test` reports 232 runs; 115/115 mutants killed (`mutants.sh`,
+`identity::adopt`, so `cargo test` reports 233 runs. Historical mutation evidence
+for revision `837bca2` records 115/115 mutants killed (`mutants.sh`,
 evidence in `MUTATION-EVIDENCE.log`) — 64 kernel mutants, 48 file-backed-store mutants and
 three adapter mutants driven through `demo/codex-live/checks/lifecycle.ts`.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on

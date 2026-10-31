@@ -14,7 +14,7 @@ here**. The boundary between those three is the point of the document.
 
 | Layer | Type | Role |
 | --- | --- | --- |
-| in-memory model | `journal::Host` + `journal::Log` | reference semantics; crash injection by truncation/tearing; used by the existing 231-test suite |
+| in-memory model | `journal::Host` + `journal::Log` | reference semantics; crash injection by truncation/tearing; used by the existing 232-test suite |
 | file-backed store | `store::DurableHost` + `store::Journal` | same commit protocol over a real file; the durable authority |
 | codec | `store::codec` | deterministic, versioned `State` encoding |
 | framing | `store::frame` | preamble, record frames, checksum, tail/prefix damage classification |
