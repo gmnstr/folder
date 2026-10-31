@@ -421,6 +421,10 @@ run_mutant "S48-covered-messages-rebuild-their-block-on-every-check" kernel.rs \
   '            self.check_cover(*msg, block, &mut sources)?;' \
   '            self.check_cover(*msg, block, &mut BTreeMap::new())?;' \
   "$KERNEL_TESTS --test projection_cost"
+run_mutant "S51-rendering-rebuilds-a-block-on-every-message" kernel/fold.rs \
+  '        self.kernel.state.check_cover(m.id, block, &mut self.sources)?;' \
+  '        self.kernel.state.check_cover(m.id, block, &mut BTreeMap::new())?;' \
+  "$KERNEL_TESTS --test projection_cost"
 run_mutant "S49-a-reopened-journal-skips-the-directory-sync" $FILE \
   '            dir_sync_pending: true,' \
   '            dir_sync_pending: false,' "$STORE_TESTS"

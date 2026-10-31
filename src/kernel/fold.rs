@@ -399,6 +399,11 @@ struct RenderWalk<'k> {
     bound: BTreeSet<MsgId>,
     plan: BTreeMap<BlockId, RenderPlan>,
     emitted: BTreeSet<BlockId>,
+    /// One source set per block, built on first use. `check_cover` asks the same
+    /// question of every covered message, so answering it from a fresh walk each
+    /// time costs a full tree per message; the cache makes rendering linear in
+    /// the width of the blocks it walks.
+    sources: BTreeMap<BlockId, BTreeSet<MsgId>>,
     out: Vec<Rendered>,
 }
 
@@ -413,6 +418,7 @@ impl<'k> RenderWalk<'k> {
             bound: kernel.state.binding.items.iter().map(|m| m.id).collect(),
             plan: kernel.render_plan()?,
             emitted: BTreeSet::new(),
+            sources: BTreeMap::new(),
             out: Vec::new(),
         })
     }
@@ -431,7 +437,7 @@ impl<'k> RenderWalk<'k> {
             Some(block) => block,
             None => return Ok(()),
         };
-        self.kernel.check_cover(m.id, block)?;
+        self.kernel.state.check_cover(m.id, block, &mut self.sources)?;
         if self.plan.get(&block).map(|p| p.at) == Some(m.seq) && self.emitted.insert(block) {
             let summary = self.kernel.render_summary(block, &self.plan, m.id)?;
             self.out.push(summary);

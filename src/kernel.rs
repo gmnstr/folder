@@ -618,13 +618,6 @@ impl Kernel {
         State::check_disposition(msg, accounted)
     }
 
-    /// A cover must name a block of this epoch that transitively represents the
-    /// message; anything else is a claim the commit could not have produced.
-    fn check_cover(&self, msg: MsgId, block: BlockId) -> Result<(), ProjectionError> {
-        let mut sources = BTreeMap::new();
-        self.state.check_cover(msg, block, &mut sources)
-    }
-
     /// The current accepted projection, reconstructed from committed state: one
     /// entry per bound message in history order.
     ///
