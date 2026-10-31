@@ -64,10 +64,6 @@ restore() {
 
 KERNEL_TESTS="--lib --test conformance --test findings --test lifecycle --test slice"
 STORE_TESTS="--lib --test durable --test durable_crash --test tail_memory"
-# Both sets name the library, so a mutant that needs both must not concatenate
-# them: cargo refuses a repeated `--lib` and exits before running a single test,
-# which reads as a kill with no catcher instead of as the harness error it is.
-ALL_TESTS="$KERNEL_TESTS ${STORE_TESTS#--lib }"
 
 run_mutant() { # name file marker replacement [test targets]
   local name="$1" file="$2" marker="$3" repl="$4" targets="${5:-$KERNEL_TESTS}"
@@ -104,11 +100,20 @@ run_mutant() { # name file marker replacement [test targets]
   local summary failed count
   # No result line at all and a failed exit means cargo never got as far as
   # running a test (bad flags, a missing target). That is not a kill.
-  if [ "${status:-0}" -ne 0 ] && ! echo "$out" | grep -q "^test result:"; then
-    echo "MUTANT $name: harness error, cargo ran no test"
-    echo "$out" | head -3
-    return
-  fi
+  #
+  # The test is a bash pattern, not `echo | grep -q`: with `pipefail` the early
+  # exit of `grep -q` gives `echo` a SIGPIPE and the pipeline reports 141, so a
+  # run that did produce results read as one that produced none.
+  case "$out" in
+    *"test result:"*) ;;
+    *)
+      if [ "${status:-0}" -ne 0 ]; then
+        echo "MUTANT $name: harness error, cargo ran no test"
+        echo "$out" | head -3
+        return
+      fi
+      ;;
+  esac
   summary=$(echo "$out" | grep "^test result:" | grep -v " 0 failed" | head -1 | sed 's/^test result: //')
   [ -z "$summary" ] && summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
   summary=$(echo "$summary" | sed 's/^FAILED\. //; s/^ok\. //')
@@ -438,9 +443,11 @@ run_mutant "S51-rendering-rebuilds-a-block-on-every-message" kernel/fold.rs \
   "$KERNEL_TESTS --test projection_cost"
 # Loading a state is the recovery side of the same rule, and a separate call: the
 # gate can be intact while the load never asks it.
+# Every test that can see this mutant is a conformance recovery, so it names
+# those suites rather than the whole kernel set.
 run_mutant "S53-loading-a-state-skips-the-projection-gate" kernel.rs \
   '        state.check_recoverable()?;' \
-  '        let _ = &state;' "$ALL_TESTS"
+  '        let _ = &state;' "--test conformance --test findings --test lifecycle --test slice"
 run_mutant "S49-a-reopened-journal-skips-the-directory-sync" $FILE \
   '            dir_sync_pending: true,' \
   '            dir_sync_pending: false,' "$STORE_TESTS"
