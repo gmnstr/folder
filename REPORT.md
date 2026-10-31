@@ -3,8 +3,8 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 208 executable tests (35 library + 59 conformance + 28
-reversible-lifecycle + 11 finding reproductions + 29 compression slice + 43
+Evidence depth: 210 executable tests (35 library + 59 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice + 45
 file-backed store + 2 process-abort durability + 1 tail-memory bound) + 98/98
 killed mutants (55 kernel mutants, 40 file-backed-store mutants and three adapter
 mutants run against the real host binary; see §10 and README).
@@ -381,8 +381,8 @@ recovery because the commit revision is not the next one — which until now was
 property of the in-memory log.
 
 Evidence for this round: `cargo test --offline` → 35 library (20 of them `src/store`
-unit tests) + 59 conformance + 43 durable + 2 process-abort + 11 finding reproductions +
-28 lifecycle + 29 slice + 1 tail-memory = **208 passed**, 0 failed, plus one `compile_fail`
+unit tests) + 59 conformance + 45 durable + 2 process-abort + 11 finding reproductions +
+28 lifecycle + 29 slice + 1 tail-memory = **210 passed**, 0 failed, plus one `compile_fail`
 doctest. Every
 durable test writes and re-reads real bytes in a scratch directory
 (`ACP_DURABLE_TEST_DIR`, default the process temp dir); the two abort tests kill a real
@@ -485,8 +485,14 @@ compared at every byte offset of every prefix
 at the same indices. `Journal::compact` rewrites the journal as one committed pair holding
 the current tip — temp file, `fsync`, read the temp back and verify it decodes to exactly
 that state at exactly that revision, `rename`, reopen, directory `fsync` — and refuses any
-state that is not the durable tip, which makes "a checkpoint cannot drop an acknowledged
-commit" a property of the API rather than of the caller. The same exactness is what keeps a
+state whose revision is not the durable tip and, since the review of this round, whose
+encoded bytes are not the payload the journal holds — the revision is not the identity of a
+state, so a candidate at the right revision with a different spent ledger is refused as
+`TipMismatch` rather than written — which makes "a checkpoint cannot drop an acknowledged
+commit" a property of the API rather than of the caller. A directory sync that fails after
+the rename is reported *and remembered*: the replacement stays pending on the live handle
+and the next append completes that sync before it writes, so no commit is acknowledged into
+a name a crash can still erase. The same exactness is what keeps a
 spent capability dead: the checkpoint carries the whole `State`, incarnation and spent ledger
 included, and it does not move `commit_rev`, so the floor still fences and no write the
 checkpoint discards can be made to look current. `docs/durable-store.md` §4.1 carries the

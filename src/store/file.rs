@@ -47,10 +47,18 @@ use crate::{CommitRev, StoreId};
 
 use super::codec::encode_state;
 use super::frame::{
-    commit_frame, preamble, payload_frame, scan, JournalScan, TailDamage, PREAMBLE_LEN,
+    commit_frame, preamble, payload_frame, scan, JournalScan, TailDamage, FRAME_HEADER_LEN,
+    FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD, PREAMBLE_LEN,
 };
 use super::stream::{drive, LatestSink, PositionsSink, RecordsSink, Scan, ScanError};
 use super::{io_error, sync_parent_dir, FaultPoint, LatestScan, OpenError, StoreError};
+
+/// How much of an encoded state is compared at a time when a compaction checks
+/// its candidate against the committed payload.
+const COMPARE_CHUNK: usize = 64 * 1024;
+
+/// One commit frame: a header and the `u64` revision it makes durable.
+const COMMIT_FRAME_LEN: usize = FRAME_HEADER_LEN + 8;
 
 /// A writable journal file, positioned at its last committed pair.
 ///
@@ -75,6 +83,11 @@ pub struct Journal {
     /// a crash legitimately has one.
     tail: Option<TailDamage>,
     poisoned: Option<&'static str>,
+    /// Set when a replacement was renamed into place but its directory entry is
+    /// not yet known to survive a crash. The next append completes that sync
+    /// before it writes: a commit acknowledged into a name a crash can lose is a
+    /// commit recovery may never see.
+    dir_sync_pending: bool,
     armed: Vec<FaultPoint>,
 }
 
@@ -104,6 +117,7 @@ impl Journal {
             last_commit_rev: None,
             tail: None,
             poisoned: None,
+            dir_sync_pending: false,
             armed: Vec::new(),
         })
     }
@@ -186,6 +200,7 @@ impl Journal {
             last_commit_rev: sink.last_commit_rev,
             tail: positions.tail,
             poisoned: None,
+            dir_sync_pending: false,
             armed: Vec::new(),
         })
     }
@@ -197,6 +212,7 @@ impl Journal {
     /// journal only guarantees that the pair is written whole or not at all.
     pub fn append(&mut self, state: &State) -> Result<CommitRev, StoreError> {
         self.refuse_if_poisoned()?;
+        self.ensure_dir_durable()?;
         if state.store != self.store {
             return Err(StoreError::MixedStore { at: self.valid_len, expected: self.store, found: state.store });
         }
@@ -225,9 +241,11 @@ impl Journal {
     /// argument is not "the new file is as good" but "every interruption point
     /// leaves a file that recovers to the same state":
     ///
-    /// * `tip` must be *exactly* the last committed state. A checkpoint of any
-    ///   other state would drop acknowledged commits, so a candidate that is not
-    ///   [`Journal::last_commit_rev`] is refused rather than written.
+    /// * `tip` must be *exactly* the last committed state: the same revision *and*
+    ///   the same encoded bytes as the payload the journal durably holds. A
+    ///   checkpoint of any other state would drop acknowledged commits or replace
+    ///   them with state the journal never held, so a candidate that fails either
+    ///   comparison is refused rather than written.
     /// * The replacement is written to a separate temporary file — preamble, one
     ///   payload, one commit — synced, and **read back and verified** before it may
     ///   replace anything. A torn or mis-encoded temporary file is never renamed
@@ -238,6 +256,10 @@ impl Journal {
     /// * The handle is reopened immediately after the rename: the previous
     ///   descriptor points at the now-unlinked inode, and appending through it
     ///   would write commits into a file no reader will ever open again.
+    /// * A failed directory sync after the rename is reported and remembered: the
+    ///   replacement is visible but its name is not yet known to survive a crash,
+    ///   so the next append completes that sync before it writes anything. No
+    ///   commit is ever acknowledged into a name a crash can still erase.
     ///
     /// Stale capabilities cannot come back: the checkpoint carries the whole
     /// state, including the incarnation, the spent ledger, the accounting and the
@@ -254,10 +276,20 @@ impl Journal {
         if self.last_commit_rev != Some(tip.commit_rev) {
             return Err(StoreError::NotTheTip { durable: self.last_commit_rev, candidate: tip.commit_rev });
         }
+        // The revision is necessary and not sufficient: two states can share a
+        // revision and differ in everything the revision does not name — the
+        // incarnation, the spent ledger, the accounting, the block set. Renaming a
+        // checkpoint of the wrong one over the journal would replace acknowledged
+        // state with state the journal never held, so the candidate is compared
+        // with the bytes that are actually in the committed payload.
+        let payload = payload_frame(tip);
+        if !self.committed_payload_is(&payload)? {
+            return Err(StoreError::TipMismatch { commit_rev: tip.commit_rev });
+        }
         let bytes_before = file_len(&self.path)?;
         let temp = self.temp_path();
         self.remove_stale_temp(&temp);
-        let bytes_after = match self.write_checkpoint(&temp, tip) {
+        let bytes_after = match self.write_checkpoint(&temp, tip, &payload) {
             Ok(bytes) => bytes,
             Err(error) => {
                 // A half-written or unsynced temporary file is garbage, not a
@@ -287,16 +319,16 @@ impl Journal {
             }
         };
         fresh.armed = std::mem::take(&mut self.armed);
+        // The rename is visible but its directory entry is not yet known to survive
+        // a crash. Nothing may be acknowledged into this name until it does, so the
+        // handle carries the obligation and the next append discharges it.
+        fresh.dir_sync_pending = true;
         let records_removed = self.records.saturating_sub(2);
         *self = fresh;
-        if self.take_fault(FaultPoint::CompactDirSync) {
-            return Err(StoreError::Injected { at: FaultPoint::CompactDirSync });
-        }
-        // The rename is visible here but not yet known to survive a crash. Failing
-        // to sync the directory is reported, not hidden: the journal holds the same
-        // state either way, so the caller may continue, but it may not claim the
-        // replacement is durable.
-        sync_parent_dir(&self.path).map_err(|error| io_error("sync_dir", &error))?;
+        // Failing to sync the directory is reported, not hidden. The journal holds
+        // the same state either way and stays usable, but it stays gated: the next
+        // append retries this sync before it writes anything.
+        self.ensure_dir_durable()?;
         Ok(Compaction {
             bytes_before,
             bytes_after,
@@ -305,14 +337,105 @@ impl Journal {
         })
     }
 
+    /// Is the payload frame encoded in `payload` exactly what the journal's last
+    /// committed pair holds?
+    ///
+    /// The comparison seeks to the end of the committed prefix and compares in
+    /// [`COMPARE_CHUNK`] pieces, so it costs one pass over the encoded state and
+    /// one chunk of memory — the same order as the write it guards, and bounded
+    /// independently of how long the journal is.
+    fn committed_payload_is(&mut self, payload: &[u8]) -> Result<bool, StoreError> {
+        if payload.len() < FRAME_HEADER_LEN
+            || self.valid_len < PREAMBLE_LEN + COMMIT_FRAME_LEN + payload.len()
+        {
+            return Ok(false);
+        }
+        let mut reader = File::open(&self.path).map_err(|error| io_error("open", &error))?;
+        let commit_at = self.valid_len - COMMIT_FRAME_LEN;
+        let payload_at = commit_at - payload.len();
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        // The pair is one payload frame followed by one commit frame, and both are
+        // the lengths this writer produces, so the pair's start follows from the
+        // committed length and the candidate's own frame length.
+        reader
+            .seek(SeekFrom::Start(commit_at as u64))
+            .map_err(|error| io_error("seek", &error))?;
+        reader.read_exact(&mut header).map_err(|error| io_error("read", &error))?;
+        if header[..4] != FRAME_MAGIC || header[8] != KIND_COMMIT {
+            return Ok(false);
+        }
+        reader
+            .seek(SeekFrom::Start(payload_at as u64))
+            .map_err(|error| io_error("seek", &error))?;
+        reader.read_exact(&mut header).map_err(|error| io_error("read", &error))?;
+        if header[..4] != FRAME_MAGIC || header[8] != KIND_PAYLOAD {
+            return Ok(false);
+        }
+        let body_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if body_len + FRAME_HEADER_LEN != payload.len() {
+            return Ok(false);
+        }
+        // Compare the canonical encoding the caller would write against the frame
+        // that is there, header included: a frame equal in body but different in
+        // declared length or checksum is not the same frame.
+        if header != payload[..FRAME_HEADER_LEN] {
+            return Ok(false);
+        }
+        let body_at = payload_at + FRAME_HEADER_LEN;
+        let wanted = &payload[FRAME_HEADER_LEN..];
+        let mut chunk = vec![0u8; wanted.len().min(COMPARE_CHUNK)];
+        let mut compared = 0;
+        while compared < wanted.len() {
+            let take = (wanted.len() - compared).min(chunk.len());
+            reader
+                .seek(SeekFrom::Start((body_at + compared) as u64))
+                .map_err(|error| io_error("seek", &error))?;
+            reader
+                .read_exact(&mut chunk[..take])
+                .map_err(|error| io_error("read", &error))?;
+            if chunk[..take] != wanted[compared..compared + take] {
+                return Ok(false);
+            }
+            compared += take;
+        }
+        Ok(true)
+    }
+
+    /// Complete a directory sync a replacement left pending.
+    ///
+    /// A compaction whose rename landed but whose directory sync did not returns
+    /// an error while keeping this obligation on the handle. The next append
+    /// discharges it here, before it writes, so a commit is never acknowledged into
+    /// a file name that a crash can still erase. A failing sync leaves the
+    /// obligation in place and refuses the append rather than writing past it.
+    fn ensure_dir_durable(&mut self) -> Result<(), StoreError> {
+        if !self.dir_sync_pending {
+            return Ok(());
+        }
+        if self.take_fault(FaultPoint::CompactDirSync) {
+            return Err(StoreError::Injected { at: FaultPoint::CompactDirSync });
+        }
+        sync_parent_dir(&self.path).map_err(|error| io_error("sync_dir", &error))?;
+        self.dir_sync_pending = false;
+        Ok(())
+    }
+
     /// Write the checkpoint to `temp` and make it durable; see [`Journal::compact`].
-    fn write_checkpoint(&mut self, temp: &Path, tip: &State) -> Result<usize, StoreError> {
+    ///
+    /// `payload` is the encoded tip the candidate was checked against, so the
+    /// state is encoded once per compaction rather than once to compare and once
+    /// to write.
+    fn write_checkpoint(
+        &mut self,
+        temp: &Path,
+        tip: &State,
+        payload: &[u8],
+    ) -> Result<usize, StoreError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(temp)
             .map_err(|error| io_error("temp", &error))?;
-        let payload = payload_frame(tip);
         let commit = commit_frame(tip.commit_rev);
         if self.take_fault(FaultPoint::CompactWrite) {
             // Half a payload: the temporary file is real, torn, and must never be

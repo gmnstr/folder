@@ -142,7 +142,11 @@ journal with a single committed pair holding the tip state. It is the only write
 removes history, so it is also the only one whose failure can destroy an acknowledged commit:
 
 1. refuse if the journal is poisoned (`WriteRefused`), if `tip.store` is another store (`MixedStore`),
-   or if `tip.commit_rev` is not `last_commit_rev` (`NotTheTip { durable, candidate }`);
+   or if `tip.commit_rev` is not `last_commit_rev` (`NotTheTip { durable, candidate }`); a candidate
+   carrying the durable revision but a different encoded state — one the journal never held, an extra
+   spent lifetime for instance — is refused as well (`TipMismatch { commit_rev }`), because the
+   revision is not the identity of a state and checkpointing a different one would replace
+   acknowledged commits with bytes the journal never wrote;
 2. remove a stale `<path>.compact.tmp` left by a dead process — never adopt it;
 3. write `preamble + payload(tip) + commit(tip.commit_rev)` to `<path>.compact.tmp` and `sync_all` it;
 4. **read the temporary file back** and require it to scan as exactly one committed pair whose state
@@ -152,7 +156,9 @@ removes history, so it is also the only one whose failure can destroy an acknowl
 6. reopen the journal file and refresh `valid_len`, `last_commit_rev`, `records` — the pre-rename
    handle points at the unlinked inode, and appending through it would write into a file no reader
    can see;
-7. `sync` the parent directory.
+7. `sync` the parent directory. If that sync fails the error is returned and the replacement stays
+   *pending* on the handle: every later append completes the sync before it writes anything, so no
+   commit is ever acknowledged into a name a crash can still erase.
 
 Every interruption is state-preserving. Before step 5 the journal is untouched and the temporary
 file is inert, so recovery returns the tip (or the previous commit, if the interruption happened
@@ -299,6 +305,8 @@ from another.
 | the spent ledger and the floor survive a checkpoint | `compaction_keeps_the_spent_ledger_and_the_floor` |
 | recovery after a checkpoint still writes nothing | `recovery_after_compaction_writes_nothing` |
 | a stale checkpoint temporary file is removed before the next checkpoint | `a_stale_checkpoint_temporary_file_is_removed_before_the_write` |
+| a candidate at the durable revision but in a different state is refused | `a_checkpoint_of_a_different_state_at_the_same_revision_is_refused` |
+| an append after a failed directory sync completes it before it writes | `an_append_after_a_failed_directory_sync_completes_it_before_writing` |
 | the streaming reader and the record reader agree at every truncation | `the_streamed_scan_agrees_with_the_log_at_every_truncation` |
 | the streaming reader refuses the same sequences as the log | `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
 | a checkpoint is verified only when it is exactly the tip | `a_checkpoint_is_only_verified_when_it_is_exactly_the_tip` |

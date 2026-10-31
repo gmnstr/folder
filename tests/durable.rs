@@ -1622,6 +1622,76 @@ fn the_streamed_scan_refuses_the_same_sequences_as_the_log() {
 }
 
 #[test]
+fn a_checkpoint_of_a_different_state_at_the_same_revision_is_refused() {
+    // Discriminates: the revision is not the identity of a state. A candidate with
+    // the durable revision but a different spent ledger would, if checkpointed,
+    // replace acknowledged state with state the journal never held — here, one
+    // that never spent a lifetime it did spend. The journal must stay
+    // byte-identical and keep recovering the committed tip.
+    let s = Scratch::new("compact-tip-content");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    let tip = host.kernel.state().clone();
+    let mut impostor = tip.clone();
+    impostor.spent.insert(Incarnation::new(9));
+    assert_eq!(impostor.commit_rev, tip.commit_rev, "the revision cannot tell them apart");
+    assert_ne!(encode_state(&impostor), encode_state(&tip), "the encoded states differ");
+
+    let before = std::fs::read(&path).expect("read");
+    assert_eq!(
+        host.journal.compact(&impostor).err(),
+        Some(StoreError::TipMismatch { commit_rev: tip.commit_rev })
+    );
+    assert_eq!(std::fs::read(&path).expect("read"), before, "the journal is untouched");
+    assert_eq!(host.journal.last_commit_rev(), Some(tip.commit_rev));
+    // A fresh incarnation, because the tip has spent the one that wrote it.
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert!(same_payload(recovered.kernel.state(), &tip));
+}
+
+#[test]
+fn an_append_after_a_failed_directory_sync_completes_it_before_writing() {
+    // Discriminates: after a rename whose directory sync failed, the replacement is
+    // visible but its name is not known to survive a crash. A journal that simply
+    // kept appending would acknowledge commits into a file that a crash can leave
+    // unreachable, so the next append must discharge that sync first — and when the
+    // sync fails it must write nothing rather than write past the obligation.
+    let s = Scratch::new("compact-dir-pending");
+    let h = hist(4);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+
+    host.journal.inject(FaultPoint::CompactDirSync);
+    assert_eq!(
+        host.compact().err(),
+        Some(DurableError::Store(StoreError::Injected { at: FaultPoint::CompactDirSync }))
+    );
+    let replaced = Journal::read(&path, store()).expect("read");
+    assert_eq!(replaced.records.len(), 2, "the checkpoint is in place");
+    let len_after_rename = std::fs::metadata(&path).expect("metadata").len();
+
+    // The pending sync is retried before any bytes are appended, and a failed retry
+    // refuses the append instead of acknowledging a commit.
+    let state = host.kernel.state().clone();
+    host.journal.inject(FaultPoint::CompactDirSync);
+    assert_eq!(
+        host.journal.append(&state).err(),
+        Some(StoreError::Injected { at: FaultPoint::CompactDirSync })
+    );
+    assert_eq!(std::fs::metadata(&path).expect("metadata").len(), len_after_rename, "nothing was written");
+    assert_eq!(Journal::read(&path, store()).expect("read").records.len(), 2);
+
+    // Once the sync succeeds, the next commit lands and recovery sees it.
+    fold_once(&mut host, &h, 2, 1, 1, "two");
+    assert_eq!(Journal::read(&path, store()).expect("read").records.len(), 4);
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
+}
+
+#[test]
 fn a_stale_checkpoint_temporary_file_is_removed_before_the_write() {
     // Discriminates: a temporary file left behind by a process that died before
     // its rename is garbage, not a checkpoint. It is deleted rather than adopted,

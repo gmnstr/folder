@@ -361,6 +361,10 @@ run_mutant "S35-compaction-keeps-the-unlinked-handle" $FILE \
   '        *self = fresh;' '        let _ = fresh;' "$STORE_TESTS"
 run_mutant "S36-compaction-hides-a-failed-directory-sync" $FILE \
   '        if self.take_fault(FaultPoint::CompactDirSync) {' '        if false {' "$STORE_TESTS"
+run_mutant "S41-compaction-accepts-a-candidate-original-state-at-the-durable-revision" $FILE \
+  '        if !self.committed_payload_is(&payload)? {' '        if false {' "$STORE_TESTS"
+run_mutant "S42-an-append-writes-past-a-pending-directory-sync" $FILE \
+  '        if !self.dir_sync_pending {' '        if true {' "$STORE_TESTS"
 
 # --- one-pass recovery: the sink rules the record list used to hold -----------
 run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \

@@ -29,8 +29,8 @@ Observed with `cargo 1.99.1` / `rustc 1.99.1`: `35 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
 `src/store/` unit tests), `59 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `43 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 208 in total,
+`tests/slice.rs`, `45 passed` in `tests/durable.rs`, `2 passed` in
+`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 210 in total,
 plus one `compile_fail` doctest.
 
 Both integration binaries need no files outside this directory, so each compiled

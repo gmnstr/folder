@@ -167,6 +167,12 @@ pub enum StoreError {
     /// a revision the journal never durably held, so the candidate is refused
     /// instead of written. `durable` is `None` before the first commit.
     NotTheTip { durable: Option<CommitRev>, candidate: CommitRev },
+    /// A compaction was asked for a state whose revision is the durable tip but
+    /// whose encoded form is not the payload the journal holds. Two states can
+    /// share a revision and differ in the incarnation, the spent ledger, the
+    /// accounting or the block set; checkpointing the wrong one would replace
+    /// acknowledged state with state the journal never held.
+    TipMismatch { commit_rev: CommitRev },
     /// The temporary checkpoint did not read back as exactly one committed pair
     /// holding the candidate state. Nothing was replaced.
     CompactionUnverified,
@@ -204,6 +210,11 @@ impl std::fmt::Display for StoreError {
                 }
                 None => write!(f, "cannot checkpoint revision {:?}: nothing is committed", candidate),
             },
+            StoreError::TipMismatch { commit_rev } => write!(
+                f,
+                "cannot checkpoint revision {:?}: the committed payload holds a different state",
+                commit_rev
+            ),
             StoreError::CompactionUnverified => {
                 write!(f, "the checkpoint did not read back as the committed state")
             }
