@@ -370,11 +370,11 @@ EPERM on the vault host). They must not be cited as measured.
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 38 mutants (`S1`–`S38`) cover the codec's
+guard at a time and requires the store suites to fail: 40 mutants (`S1`–`S40`) cover the codec's
 canonicality rules, the preamble and frame checks, the append protocol and its rollback, the
 recovery classification, the checkpoint replacement, the one-pass sink's pairing rules and the floor.
 The catching test for each is listed in `README.md` and recorded with the tree digest in
-`MUTATION-EVIDENCE.log`; all 38 are killed.
+`MUTATION-EVIDENCE.log`; all 40 are killed.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
 worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both

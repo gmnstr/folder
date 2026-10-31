@@ -126,16 +126,17 @@ Commands (exact):
 
 ```
 cargo test --offline
-# test result: ok. 34 passed; … (library, 19 of them src/store)
+# test result: ok. 35 passed; … (library, 20 of them src/store)
 # test result: ok. 59 passed; … (conformance)
-# test result: ok. 33 passed; … (file-backed store)
+# test result: ok. 43 passed; … (file-backed store)
 # test result: ok. 2 passed;  … (process-abort durability)
+# test result: ok. 1 passed;  … (tail-memory bound)
 # test result: ok. 28 passed; … (reversible lifecycle)
 # test result: ok. 11 passed; … (finding reproductions)
 # test result: ok. 29 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 96 mutants, 96 killed, 0 survivors, 0 compile failures
+# 98 mutants, 98 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -403,9 +404,9 @@ are closed in §12, with the measurements that show it.
 
 ## 11. Mutation coverage for the file-backed store
 
-`mutants.sh` grew a store section: thirty-eight mutants (S1–S38) that each disable one guard in
+`mutants.sh` grew a store section: forty mutants (S1–S40) that each disable one guard in
 `src/store/`, plus a per-mutant test set. A kernel mutant now runs the kernel suites and a
-store mutant runs the store suites (`--lib --test durable --test durable_crash`); the
+store mutant runs the store suites (`--lib --test durable --test durable_crash --test tail_memory`); the
 harness prints the test set it used so the log shows which suites had the chance to catch
 the mutant, and `--no-fail-fast` lets every suite in that set run, so a mutant records all
 the tests that catch it instead of only the first suite to fail.
