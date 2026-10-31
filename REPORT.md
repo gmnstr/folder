@@ -3,10 +3,10 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 196 executable tests (34 library + 59 conformance + 28
-reversible-lifecycle + 11 finding reproductions + 29 compression slice + 33
-file-backed store + 2 process-abort durability) + 88/88 killed mutants (55 kernel
-mutants, 30 file-backed-store mutants and three adapter mutants run against the
+Evidence depth: 207 executable tests (35 library + 59 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice + 43
+file-backed store + 2 process-abort durability) + 96/96 killed mutants (55 kernel
+mutants, 38 file-backed-store mutants and three adapter mutants run against the
 real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -135,7 +135,7 @@ cargo test --offline
 # test result: ok. 29 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 88 mutants, 88 killed, 0 survivors, 0 compile failures
+# 96 mutants, 96 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -438,7 +438,8 @@ a non-zero cargo exit also counts as a kill, which is how an abort is told apart
 survivor. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now
 a non-zero exit, because a run that cannot put the tree back is not evidence for anything.
 The recorded log is generated with the log path outside the checkout, so its `TREE` block
-names a clean tree at the commit it was run against.
+names a clean tree at the commit it was run against — `20a84ac`; the only commits after it
+change documentation and this log.
 
 The ordering test took two attempts and the first is worth recording: it armed the payload
 sync and the rollback sync and asserted that the file kept a complete payload frame and no
@@ -450,7 +451,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 88 mutants, 88 killed, 0 survivors, 0 compile failures (55 kernel, 30 store, 3
+Result: 96 mutants, 96 killed, 0 survivors, 0 compile failures (55 kernel, 38 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which now carries the
 tree digest of the run it was produced from.
 

@@ -46,8 +46,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **88/88 mutants killed**, no survivor
-(55 kernel/identity/tier mutants, 30 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **96/96 mutants killed**, no survivor
+(55 kernel/identity/tier mutants, 38 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -146,6 +146,14 @@ store check has no business being caught by a conformance test:
 | S28 | a longer floor file is read as a record | `a_damaged_floor_fails_closed_instead_of_reading_as_absent` |
 | S29 | the floor rename is not synced through the directory | `an_interrupted_floor_update_keeps_the_previous_floor` |
 | S30 | a commit may be written before the payload is durable | `a_payload_sync_failure_never_leaves_a_commit_behind` (the pair's byte order changes too, so the read-back tests catch it as well) |
+| S31 | compaction accepts a state that is not the durable tip | `a_checkpoint_of_any_state_but_the_tip_is_refused` |
+| S32 | checkpoint verification accepts a different state | `store::file::tests::a_checkpoint_is_only_verified_when_it_is_exactly_the_tip` (same revision, different content) |
+| S33 | checkpoint verification accepts a different revision | `store::file::tests::a_checkpoint_is_only_verified_when_it_is_exactly_the_tip` |
+| S34 | compaction keeps a stale temporary file | `a_stale_checkpoint_temporary_file_is_removed_before_the_write` |
+| S35 | compaction keeps the unlinked handle | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid`, `an_append_after_compaction_lands_in_the_replaced_file`, `compaction_replaces_the_journal_with_the_committed_state` |
+| S36 | compaction hides a failed directory sync | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid` |
+| S37 | the latest sink accepts two payloads in a row | `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
+| S38 | the latest sink accepts a commit without a payload | `a_commit_without_a_payload_fails_closed`, `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
