@@ -58,18 +58,20 @@ pub mod file;
 pub mod floor;
 pub mod frame;
 pub mod host;
+mod stream;
 
 pub use codec::{decode_state, encode_state, CodecError};
-pub use file::Journal;
+pub use file::{Compaction, Journal};
 pub use floor::{FloorError, FloorFile};
 pub use frame::{
     scan, FrameDefect, JournalScan, TailDamage, TailKind, FLOOR_LEN, FORMAT_MAJOR, FORMAT_MINOR,
     FRAME_HEADER_LEN, PREAMBLE_LEN,
 };
 pub use host::{DurableError, DurableHost};
+pub use stream::LatestScan;
 
 use crate::journal::RecoverError;
-use crate::StoreId;
+use crate::{CommitRev, StoreId};
 
 /// One simulated failure site. Arming a point makes exactly one call at that site
 /// report failure; the point is consumed when it fires.
@@ -102,6 +104,17 @@ pub enum FaultPoint {
     /// The rename happened but the parent directory was not synced, so the rename
     /// is not yet known to survive a crash.
     FloorDirSync,
+    /// Half of the checkpoint's payload reached the temporary file, then the write
+    /// failed. The journal itself is untouched.
+    CompactWrite,
+    /// The temporary checkpoint is complete but its `sync_all` did not happen.
+    CompactSync,
+    /// The checkpoint is written and verified but was not renamed over the journal,
+    /// so the journal on disk is still the long one.
+    CompactRename,
+    /// The rename happened but the parent directory was not synced, so the
+    /// replacement is not yet known to survive a crash.
+    CompactDirSync,
 }
 
 /// Why the journal could not be created, read, scanned or appended to.
@@ -149,6 +162,14 @@ pub enum StoreError {
     /// A frame whose payload belongs to a different store. Two namespaces in one
     /// file means the file was assembled by something that ignored the preamble.
     MixedStore { at: usize, expected: StoreId, found: StoreId },
+    /// A compaction was asked for a state that is not the last committed one. A
+    /// checkpoint of any other state would drop acknowledged commits or resurrect
+    /// a revision the journal never durably held, so the candidate is refused
+    /// instead of written. `durable` is `None` before the first commit.
+    NotTheTip { durable: Option<CommitRev>, candidate: CommitRev },
+    /// The temporary checkpoint did not read back as exactly one committed pair
+    /// holding the candidate state. Nothing was replaced.
+    CompactionUnverified,
     /// This journal was poisoned by a failed rollback, so its tail is unknown and
     /// every further append could leave a commit frame without its payload.
     WriteRefused,
@@ -176,6 +197,15 @@ impl std::fmt::Display for StoreError {
             StoreError::CorruptFrame { at, defect } => write!(f, "corrupt frame at byte {}: {:?}", at, defect),
             StoreError::MixedStore { at, expected, found } => {
                 write!(f, "frame at byte {} holds {:?}, expected {:?}", at, found, expected)
+            }
+            StoreError::NotTheTip { durable, candidate } => match durable {
+                Some(durable) => {
+                    write!(f, "cannot checkpoint revision {:?}: the durable tip is {:?}", candidate, durable)
+                }
+                None => write!(f, "cannot checkpoint revision {:?}: nothing is committed", candidate),
+            },
+            StoreError::CompactionUnverified => {
+                write!(f, "the checkpoint did not read back as the committed state")
             }
             StoreError::WriteRefused => write!(f, "journal is poisoned and refuses further writes"),
             StoreError::Injected { at } => write!(f, "simulated failure at {:?}", at),

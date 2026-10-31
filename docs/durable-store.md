@@ -1,10 +1,10 @@
 # Durable store: file-backed journal, state codec and rollback floor
 
-Status: implemented in `src/store/` (`crc`, `codec`, `frame`, `file`, `floor`, `host`).
+Status: implemented in `src/store/` (`crc`, `codec`, `frame`, `stream`, `file`, `floor`, `host`).
 It extends, and does not replace, the in-memory model in `src/journal.rs`: `Host`/`Log` stay the
 reference semantics (payload → commit pairs, commit gate, recovery that never yields a hybrid), and
-`store` is the same protocol over real files with framing, checksums, `fsync` ordering and an
-on-disk rollback floor.
+`store` is the same protocol over real files with framing, checksums, `fsync` ordering, a streaming
+recovery scan and an on-disk rollback floor.
 
 This document is deliberately split into **what the tests establish on a real filesystem**, **what
 they establish only through injected faults**, and **what is argued from the code and not proven
@@ -18,6 +18,7 @@ here**. The boundary between those three is the point of the document.
 | file-backed store | `store::DurableHost` + `store::Journal` | same commit protocol over a real file; the durable authority |
 | codec | `store::codec` | deterministic, versioned `State` encoding |
 | framing | `store::frame` | preamble, record frames, checksum, tail/prefix damage classification |
+| streaming scan | `store::stream` | one pass over the file in file order, handing records to a sink; bounded memory |
 | floor | `store::floor` | optional monotone `RollbackSeq` record, atomically replaced |
 | identity | `identity` (unchanged) | store/incarnation fencing, rollback check, recovery-without-writing contract |
 
@@ -134,11 +135,70 @@ The floor is advanced by `DurableHost::persist_floor` and never by `accept`. The
 commit is durable *before* the floor names it — is the caller's composition, and the store enforces
 the direction by keeping `advance` monotone and by refusing to lower a floor (`Regression`).
 
+### 4.1 Checkpoint replacement (compaction)
+
+`Journal::compact(tip)` — `DurableHost::compact()` passes its own committed state — replaces the
+journal with a single committed pair holding the tip state. It is the only write in the store that
+removes history, so it is also the only one whose failure can destroy an acknowledged commit:
+
+1. refuse if the journal is poisoned (`WriteRefused`), if `tip.store` is another store (`MixedStore`),
+   or if `tip.commit_rev` is not `last_commit_rev` (`NotTheTip { durable, candidate }`);
+2. remove a stale `<path>.compact.tmp` left by a dead process — never adopt it;
+3. write `preamble + payload(tip) + commit(tip.commit_rev)` to `<path>.compact.tmp` and `sync_all` it;
+4. **read the temporary file back** and require it to scan as exactly one committed pair whose state
+   encodes to the same bytes as `tip` (`CompactionUnverified` otherwise) — a torn temporary file is
+   never renamed over a good journal;
+5. `rename` over the journal path;
+6. reopen the journal file and refresh `valid_len`, `last_commit_rev`, `records` — the pre-rename
+   handle points at the unlinked inode, and appending through it would write into a file no reader
+   can see;
+7. `sync` the parent directory.
+
+Every interruption is state-preserving. Before step 5 the journal is untouched and the temporary
+file is inert, so recovery returns the tip (or the previous commit, if the interruption happened
+during the commit that produced `tip`). After step 5 the journal *is* the checkpoint, and recovery
+returns the same tip; the old inode is unlinked but its bytes recover to that same state as well, so
+even an interruption between the rename and the directory sync cannot produce a state that differs
+from the one the caller was told was committed. A failed directory sync is reported
+(`FaultPoint::CompactDirSync`) but does not poison the journal: the file on disk is already the
+checkpoint, and the error says only that the *name* may not survive a power loss.
+
+Compaction cannot revive a stale capability: the checkpoint is the exact tip `State`, so the
+incarnation, the accepted ledger and the spent lifetime ledger cross the replacement unchanged. It
+cannot lose an acknowledged commit for the same reason the store has no other writer — the `&mut self`
+API excludes a concurrent `accept` in-process, and the tip is the revision the caller was told was
+durable. What it does not do is make the write path cheaper: after a checkpoint the next commit is
+again a full state, so the journal grows by one state per commit until the next checkpoint runs. The
+difference is that the history before the checkpoint is gone, so the cost is bounded by the time
+since the last checkpoint instead of by the age of the store.
+
 ## 5. Recovery
 
-`Journal::read` opens the file read-only, reads it, and classifies it. It holds no writable handle
-and performs no write syscall: recovery on a read-only medium works, and `recovery_writes_nothing`
-asserts the file is byte-identical before and after.
+`Journal::read` opens the file read-only and classifies it. It holds no writable handle and performs
+no write syscall: recovery on a read-only medium works, and `recovery_writes_nothing` asserts the
+file is byte-identical before and after.
+
+Scanning is a single streaming pass (`store/stream.rs`) over the file: it reads one frame header and
+one frame body at a time and hands each decoded record to a sink. Nothing accumulates the file. The
+three consumers differ only in what their sink keeps:
+
+* `Journal::read` → `RecordsSink`: every record, for the in-memory `Log` (the reading API and the
+  differential tests). Memory is proportional to the file, by construction of what it returns.
+* `Journal::read_latest` (used by `DurableHost::recover`) → `LatestSink`: the last committed state
+  and the pairing chain, discarding every payload a later commit replaced. Peak memory is one frame
+  body plus one adopted state, independent of how many commits the file holds.
+* `Journal::open_for_append` → `PositionsSink`: only the two offsets and whether the last record is a
+  dangling payload.
+
+The sink enforces the pairing rules the in-memory `Log::recover` enforces — no orphan commit, no two
+payloads before one commit, contiguous revisions (`CommittedChain`) — so the streaming reader and the
+record reader refuse exactly the same sequences; `the_streamed_scan_agrees_with_the_log_at_every_truncation`
+compares them at every byte offset of a real journal.
+
+The look-ahead described below is the one place the streaming scan must go back: to answer "does a
+frame follow this damage" it seeks to `damage + 1` and walks candidate offsets byte by byte, buffering
+only the candidate header and (when the header is plausible) that candidate's body. It is a read-only
+re-scan of the tail, bounded by one frame of memory and by the bytes after the damage.
 
 Classification of a frame sequence:
 
@@ -182,10 +242,12 @@ So the uncommitted tail is truncated (with a sync) before the next append even t
 corrupt.
 
 
-The frames are then handed to the in-memory protocol unchanged: `Log { records }` →
-`Log::recover` (payload/commit pairing, contiguous revisions, no orphan commit, no payload/commit
-revision mismatch, `Kernel::from_state`) → `identity::check` (store, spent lifetime, floor) →
-`identity::adopt` (fresh lifetime, spent ledger extended) → `check_binding(history)`. Store,
+The state is then handed to the identity protocol unchanged: `identity::recover_state` →
+`identity::check` (store, spent lifetime, floor) → `identity::adopt` (fresh lifetime, spent ledger
+extended) → `check_binding(history)`. The record-reading path reconstructs the same state through the
+in-memory protocol — `Log { records }` → `Log::recover` (payload/commit pairing, contiguous
+revisions, no orphan commit, no payload/commit revision mismatch, `Kernel::from_state`), which shares
+`CommittedChain` with the streaming sink — and then applies the identical identity steps. Store,
 incarnation and revision errors therefore have exactly the meanings they have in
 `docs/recovery-contract-spec.md`; the file layer adds no second opinion about identity.
 
@@ -223,6 +285,17 @@ from another.
 | a revision that is not the next one is refused before it reaches the file | `the_durability_gate_refuses_a_revision_that_is_not_the_next_one` |
 | a journal with no committed state cannot take a write | `a_journal_without_a_committed_state_cannot_take_a_write` |
 | a floor written for another store is refused | `a_floor_for_another_store_is_refused_by_the_journal` |
+| a checkpoint replaces the journal with the tip state | `compaction_replaces_the_journal_with_the_committed_state` |
+| only the committed tip may be checkpointed | `a_checkpoint_of_any_state_but_the_tip_is_refused` |
+| an interrupted checkpoint leaves the journal byte-identical and recoverable | `an_interrupted_compaction_leaves_the_journal_recoverable` |
+| a failed directory sync after replacement is reported, and the journal still recovers | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid` |
+| an append after a checkpoint lands in the replaced file | `an_append_after_compaction_lands_in_the_replaced_file` |
+| the spent ledger and the floor survive a checkpoint | `compaction_keeps_the_spent_ledger_and_the_floor` |
+| recovery after a checkpoint still writes nothing | `recovery_after_compaction_writes_nothing` |
+| a stale checkpoint temporary file is removed before the next checkpoint | `a_stale_checkpoint_temporary_file_is_removed_before_the_write` |
+| the streaming reader and the record reader agree at every truncation | `the_streamed_scan_agrees_with_the_log_at_every_truncation` |
+| the streaming reader refuses the same sequences as the log | `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
+| a checkpoint is verified only when it is exactly the tip | `a_checkpoint_is_only_verified_when_it_is_exactly_the_tip` |
 | a spent incarnation is refused and the journal is unchanged | `recovered_host_refuses_the_spent_incarnation` |
 | a fresh lifetime is adopted and the spent ledger survives a restart | `a_fresh_lifetime_is_adopted_and_the_spent_ledger_is_durable` |
 | a floor is written atomically, monotonically, and a stale temp file is ignored | `floor_write_is_atomic_and_monotone` |
@@ -236,6 +309,17 @@ from another.
 separate file descriptors (and, for the abort tests, separate processes), and the damage is produced
 by truncating or rewriting real bytes. It does **not** mean the page cache was dropped or the machine
 lost power.
+
+Cost is not a claim in this section. The suite establishes behaviour; the measured figures live in
+`REPORT.md` §12, produced by `examples/store_scale.rs` on this host against the same workload on both
+builds — peak bytes held during recovery, recovery latency, checkpoint duration and shrink ratio, this
+build against the commit before it. In short: recovery peak fell from 699.91× the decoded state and
+5.56× the file at 250 commits to 5.54× the state and 0.04× the file on a byte-identical journal, and a
+checkpoint replaced that journal (445,964,182 bytes, 502 frames) with the 3,540,324-byte tip in
+117.8 ms; at 500 commits the same build recovers a 3,156,839,057-byte journal at 5.52× its
+12,578,248-byte state (0.02× the file), so the ratio is flat while the file grows. Those numbers are a
+property of that build on that machine and this workload, not guarantees of the format; the bound they
+illustrate is structural — one decoded state plus at most one frame body, independent of file length.
 
 ### 6.2 Established only through injected (simulated) faults
 
@@ -252,6 +336,7 @@ simulations: the operating system still holds every byte the program wrote, so t
 | a journal that cannot roll back refuses further writes | `a_journal_that_cannot_roll_back_refuses_all_further_writes` |
 | a failed floor replacement keeps the previous floor | `an_interrupted_floor_update_keeps_the_previous_floor` |
 | a failed commit never advances the floor | `the_floor_is_advanced_only_after_the_commit_is_durable` |
+| a checkpoint that cannot be written, synced or renamed leaves the journal untouched | `an_interrupted_compaction_leaves_the_journal_recoverable` |
 
 ### 6.3 Argued from the code, not proven by execution
 
@@ -280,10 +365,11 @@ EPERM on the vault host). They must not be cited as measured.
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 30 mutants (`S1`–`S30`) cover the codec's
+guard at a time and requires the store suites to fail: 38 mutants (`S1`–`S38`) cover the codec's
 canonicality rules, the preamble and frame checks, the append protocol and its rollback, the
-recovery classification and the floor. The catching test for each is listed in `README.md` and
-recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 30 are killed.
+recovery classification, the checkpoint replacement, the one-pass sink's pairing rules and the floor.
+The catching test for each is listed in `README.md` and recorded with the tree digest in
+`MUTATION-EVIDENCE.log`; all 38 are killed.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
 worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both
@@ -307,16 +393,23 @@ would have left.
   deliberately constructs a kernel. See `docs/kernel-v2-contract.md` §5.12.
 * **One history lineage.** The binding is stored inside the state, so recovery proves the prefix it
   can see; an external history that diverges is caught by `check_binding`, not by the codec.
-* **No compaction.** The journal is append-only: every commit stores a full state. File size grows
-  monotonically with the number of commits, and a payload is as large as the state (binding included).
-  There is no checkpoint/segment rotation in this round.
-* **Recovery holds the file in memory.** `Journal::read` and `Journal::open_for_append` read the whole
-  journal into one buffer and scan it, so peak memory during recovery is proportional to file size.
-  Combined with the missing compaction, that puts a ceiling on how many commits a store can hold on a
-  small host; the format's per-record lengths and checksums would allow a streaming scan, but this
-  round does not implement one.
+* **Compaction is manual.** Nothing decides when to checkpoint: `DurableHost::compact()` is the only
+  trigger, and until it is called the journal is append-only and every commit is a full state. A
+  store that never compacts has the growth profile of the pre-checkpoint rounds.
+* **A checkpoint is a snapshot, not a segment rotation.** Compaction rewrites the journal as one
+  payload/commit pair; there is no multi-segment log, no redo from an older checkpoint, and no
+  history before the tip. Recovery can therefore only ever return the tip state (or the previous
+  commit, for a torn commit); it cannot replay forward from an older snapshot.
+* **Compaction holds one state in memory.** It encodes `tip`, writes and re-reads it to verify, so
+  peak compaction memory is one encoded state plus its frame — the same order as one commit. It
+  bounds the *file*, not the state: a state that does not fit in memory is out of scope.
+* **Recovery memory is bounded by one frame, not by zero.** The streaming scan keeps one frame body
+  and one adopted state; the adopted state is the full decoded `State`, because the kernel needs it.
+  Peak recovery memory is therefore ≈ one state + one frame, independent of the number of commits the
+  file holds. It is no longer proportional to file size, but it is not constant in store size either.
 * **No lock, no lease, no fencing token.** Two live hosts cannot share a store safely; the identity
-  contract assumes the dead host is dead.
+  contract assumes the dead host is dead. Compaction inherits that assumption: it refuses to run for
+  any state that is not the tip *this handle* sees, which is only meaningful for a single writer.
 * **The floor is only as fresh as the host writes it.** A host that never calls `persist_floor`
   cannot detect a rollback; a host that calls it after every commit narrows the window to one commit.
   Losing the floor file means losing rollback detection, which is why a damaged floor is an error and

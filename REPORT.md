@@ -394,10 +394,11 @@ time and are all killed, with the catching test recorded for each.
 Residual, stated rather than hidden: no power-loss measurement is possible here (no
 `dm-flakey`, no device removal, `unshare` is EPERM), so ordering guarantees are arguments
 about the order of the calls; CRC-32 is integrity, not authentication; there is no
-compaction, so the journal grows one full state per commit, and recovery reads the whole
-file into memory before scanning it; there is no cross-process lock or lease; the
-trusted-assembler surface (§5.12) is unchanged. The structural-gate figures in the README
-predate this module and were not re-measured in this environment.
+cross-process lock or lease; the trusted-assembler surface (§5.12) is unchanged. The
+structural-gate figures in the README predate this module and were not re-measured in this
+environment. The two scale limits this section originally left open — an append-only journal
+that grows one full state per commit, and a recovery that reads the whole file into memory —
+are closed in §12, with the measurements that show it.
 
 ## 11. Mutation coverage for the file-backed store
 
@@ -460,3 +461,133 @@ caught-by test names in the table are the argument, and the tests themselves ass
 specific error variant and the bytes on disk. No mutant can be run for a power-cut ordering
 because no power cut can be produced here (see §10 and `docs/durable-store.md` §6.3), and
 the structural gate still has not been re-measured for `src/store/`.
+
+## 12. Scale: checkpoint replacement and streaming recovery
+
+§10 ended with two limits stated rather than solved: the journal was append-only, so every
+commit stored a whole state again, and recovery read the entire file into memory before it
+scanned it. This round closes both and measures the difference on the same host, with the
+same workload, on the same bytes.
+
+**What changed.** `src/store/stream.rs` makes one pass over the file in file order and hands
+each record to a sink. The recovery paths that only need the durable state
+(`Journal::read_latest`, `DurableHost::recover`) use a sink that keeps the last committed
+state and nothing else, so peak memory is one frame body plus one decoded state instead of
+the file plus every payload in it. The materialising reader (`Journal::read`) still exists
+and runs through the same framing code, so there is one scan implementation; the two are
+compared at every byte offset of every prefix
+(`the_streamed_scan_agrees_with_the_log_at_every_truncation`) and refuse the same sequences
+at the same indices. `Journal::compact` rewrites the journal as one committed pair holding
+the current tip — temp file, `fsync`, read the temp back and verify it decodes to exactly
+that state at exactly that revision, `rename`, reopen, directory `fsync` — and refuses any
+state that is not the durable tip, which makes "a checkpoint cannot drop an acknowledged
+commit" a property of the API rather than of the caller. The same exactness is what keeps a
+spent capability dead: the checkpoint carries the whole `State`, incarnation and spent ledger
+included, and it does not move `commit_rev`, so the floor still fences and no write the
+checkpoint discards can be made to look current. `docs/durable-store.md` §4.1 carries the
+protocol and the interruption argument, §5 the sink rules, §7 the remaining limits.
+
+**The measurement.** `examples/store_scale.rs` drives a real `DurableHost` over a real file in
+the process temp directory: message *i* is folded at a fresh view position, one commit per
+fold, and each commit stores the whole state because the store has no delta encoding — so the
+journal is quadratic in commits. That is the workload the code has, not a defect the
+measurement introduces. A counting global allocator records the live peak during recovery and
+is reset immediately before it; recovery latency is the median of five rounds, each a fresh
+open and recover in the same process. Both builds run the identical example with the same
+padding (`hist(commits + 64)` messages), so the journal and the state it decodes to are the
+same on both sides. The earlier `commits + 1` series is not comparable and is not used here:
+`State.accounting` grows with the number of messages in the history (`src/kernel.rs:402`),
+and at 250 commits the decoded state is 3,540,248 bytes.
+
+**The two builds write the same bytes.** With compaction disabled the journal this build
+writes is byte-for-byte the one `2321b6a` writes — 38,609,257 bytes and 202 frames at 100
+commits, 445,964,182 bytes and 502 frames at 250 — because checkpointing adds no format
+change: it replaces history with a shorter history, it does not change how a record is
+written. What differs is what the recovery path holds while it reads those bytes.
+
+| 100 commits, `compact_every = 0` | `2321b6a` | this build |
+| --- | --- | --- |
+| journal bytes / frames | 38,609,257 / 202 | 38,609,257 / 202 |
+| decoded state bytes | 757,448 | 757,448 |
+| recovery peak bytes | 217,091,031 | 4,228,144 |
+| peak ÷ decoded state | 286.61× | 5.58× |
+| peak ÷ journal | 5.62× | 0.11× |
+| recovery latency (median of 5) | 1,866.8 ms | 712.1 ms |
+| commit rate | 51.3/s | 42.3/s |
+
+| 250 commits, `compact_every = 0` | `2321b6a` | this build |
+| --- | --- | --- |
+| journal bytes / frames | 445,964,182 / 502 | 445,964,182 / 502 |
+| decoded state bytes | 3,540,248 | 3,540,248 |
+| recovery peak bytes | 2,477,855,412 | 19,607,898 |
+| peak ÷ decoded state | 699.91× | 5.54× |
+| peak ÷ journal | 5.56× | 0.04× |
+| recovery latency (median of 5) | 6,920.3 ms | 4,114.9 ms |
+| commit rate | 29.7/s | 31.9/s |
+
+Peak memory at `2321b6a` tracks the file, not the state: 286.61× the decoded state at 100
+commits and 699.91× at 250, i.e. it grew 11.4× while the state grew 4.7×. In an earlier
+`commits + 1` series, where the journal reached 22,234,307,296 bytes at 1000 commits, that
+recovery never completed in this environment (it was still allocating when the run was
+stopped). This build's peak is 5.54–5.58× the decoded state at both sizes and 0.04× the file
+at 250, and the ratio is flat in the size that grows: 51.3× less peak memory at 100 commits
+and 126.4× less at 250, on byte-identical inputs.
+
+A third point tests the claim where the old path could not be measured at all. At 500 commits
+the journal is 3,156,839,057 bytes over 1002 frames and the state it decodes to is 12,578,248
+bytes; `2321b6a` was not run at that size, because its own ratio implies a peak near 8.7 GB on
+top of a 3.16 GB file, and the earlier 1000-commit run of that build never finished. This
+build recovers the file at 69,427,968 bytes — 5.52× the state, 0.02× the file — in 28,858.7 ms
+(median of five), and compacts it to 12,578,324 bytes in 522.2 ms. Across 100, 250 and 500
+commits the peak is 5.58×, 5.54× and 5.52× the decoded state while the file grows 81.8×: the
+retention is a function of the state, not of the file. Latency is the opposite shape — 712.1,
+4,114.9 and 28,858.7 ms for 38.6 MB, 446 MB and 3.16 GB, linear at roughly 110 MB/s of decoded
+history, because every body is still validated.
+
+**Compaction.** `host.compact()` replaces the journal with the committed state at the tip and
+nothing else. Both sizes, same protocol:
+
+| | 100 commits | 250 commits | 500 commits |
+| --- | --- | --- | --- |
+| `compact_ms` | 72.897 | 117.831 | 522.219 |
+| journal bytes before → after | 38,609,257 → 757,524 | 445,964,182 → 3,540,324 | 3,156,839,057 → 12,578,324 |
+| frames before → after | 202 → 2 | 502 → 2 | 1002 → 2 |
+| frames removed | 200 | 500 | 1000 |
+| shrink ratio | 50.97× | 125.97× | 250.97× |
+
+The cost of a checkpoint is one encode of the state plus a write, a read-back and two
+`fsync`s: 72.9, 117.8 and 522.2 ms as the state grows 757 KB → 3.5 MB → 12.6 MB, i.e. wall time
+tracking the state rather than the file it replaces.
+
+The surviving payload is byte-identical to the live state (`same_payload` in the tests), so a
+checkpoint is a rewrite of the same state, not a re-encoding. Recovery after it, on a journal
+that has since grown a 50-commit tail: at 150 commits, 48,205,899 bytes, peak 6,308,878 bytes
+(5.57× the 1,132,898-byte state) in 939.5 ms; at 300 commits, 198,543,699 bytes, peak
+23,503,632 bytes (5.54× the 4,245,698-byte state) in 1,769.7 ms; at 550 commits,
+673,506,699 bytes, peak 76,348,702 bytes (5.52× the 13,833,698-byte state) in 6,417.7 ms. The
+300-commit journal recovers in 1.77 s where the 250-commit append-only journal took 4.11 s,
+and the 550-commit one in 6.42 s where its own pre-compaction file of 3.16 GB took 28.9 s.
+
+**What the numbers do and do not say.** Streaming bounds memory; it does not by itself make
+recovery fast. Every payload body is still read, checksummed and decoded so that revision
+contiguity, payload-versus-commit pairing and the store identity are validated against what
+the file actually holds — only the retention changed, which is why the 250-commit latency
+improves 1.68× and the segment is not skipped. Compaction is the lever for both size and
+latency, because after it there is one state to decode instead of 251. The write path is
+unchanged: a commit still stores a whole state (3,900,067.5 bytes per commit in the
+250-commit run's tail phase, 13,218,567.5 at 500), so checkpointing bounds the file of a store
+that has been running, not the cost of any single commit — a delta or copy-on-write codec is a
+separate, unmade change. Recovery latency on this host is also swap-sensitive: the 250-commit baseline
+ran while the box held 9.6 GB in swap, so its 6,920.3 ms is an upper bound for that build here
+rather than a device-independent constant; the peak-memory figures, which are the claim, do
+not depend on that.
+
+**Still open** — and repeated in `docs/durable-store.md` §7 so the two do not drift:
+compaction is manual (nothing in the crate decides *when*, and no caller here compacts on a
+schedule); a checkpoint is a snapshot replacement, not a segment rotation, so there is no
+replay from an older snapshot and no concurrent compaction; recovery holds one decoded state
+and at most one frame body at a time, which bounds memory by the state rather than by the
+file; the single-writer assumption is unchanged, so two processes still cannot share a
+journal; and no power-loss claim is made anywhere in this section — the interruption results
+are injected faults and real truncations of real files (`docs/durable-store.md` §6.2), not a
+power cut.

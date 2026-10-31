@@ -271,8 +271,10 @@ run_mutant "S7-frame-accepts-unknown-flags" $FRAME \
   '    if flags != 0 {' '    if false {' "$STORE_TESTS"
 run_mutant "S8-frame-ignores-a-broken-record-checksum" $FRAME \
   '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], body) != declared {' '    if false {' "$STORE_TESTS"
-run_mutant "S9-frame-treats-a-damaged-prefix-as-a-tail" $FRAME \
-  '    if find_valid_frame(bytes, at + 1).is_some() {' '    if false {' "$STORE_TESTS"
+STREAM=store/stream.rs
+run_mutant "S9-scan-treats-a-damaged-prefix-as-a-tail" $STREAM \
+  '                if find_valid_frame(reader, at + 1, file_len).map_err(ScanError::Store)?.is_some() {' \
+  '                if false {' "$STORE_TESTS"
 run_mutant "S10-frame-accepts-a-foreign-payload" $FRAME \
   '        Kind::Payload { state } if state.store != store => {' \
   '        Kind::Payload { state } if false => {' "$STORE_TESTS"
@@ -281,9 +283,8 @@ run_mutant "S11-frame-reads-a-short-commit-body" $FRAME \
   '            None => Ok(Kind::Commit { commit_rev: CommitRev(0) }),' "$STORE_TESTS"
 run_mutant "S12-frame-overlooks-reserved-header-bits" $FRAME \
   '    if header[9] != 0 || header[10] != 0 || header[11] != 0 {' '    if false {' "$STORE_TESTS"
-run_mutant "S13-scan-finds-a-commit-boundary-in-every-record" $FRAME \
-  '                if matches!(records.last().map(|record| &record.kind), Some(Kind::Commit { .. })) {' \
-  '                if true {' "$STORE_TESTS"
+run_mutant "S13-scan-finds-a-commit-boundary-in-every-record" $STREAM \
+  '                if is_commit {' '                if true {' "$STORE_TESTS"
 # This restores the kind predicate the first review removed: the look-ahead must
 # be able to see a record it cannot interpret, or a future format's record after
 # damage is silently truncated instead of refused.
@@ -313,8 +314,8 @@ run_mutant "S21-append-accepts-a-foreign-store" $FILE \
 # --- store/host.rs: the durability gate and the identity contract -------------
 HOST=store/host.rs
 run_mutant "S22-recovery-ignores-the-rollback-floor" $HOST \
-  '        let recovered = crate::identity::recover(point, history, log, incarnation)?;' \
-  '        let recovered = crate::identity::recover(RecoveryPoint::fencing_only(point.store), history, log, incarnation)?;' \
+  '        let kernel = crate::identity::recover_state(point, &history, state, incarnation)?;' \
+  '        let kernel = crate::identity::recover_state(RecoveryPoint::fencing_only(point.store), &history, state, incarnation)?;' \
   "$STORE_TESTS"
 run_mutant "S23-the-durability-gate-skips-the-next-revision" $HOST \
   '        if candidate.commit_rev.0 != next {' '        if false {' "$STORE_TESTS"
@@ -341,6 +342,29 @@ run_mutant "S29-floor-update-skips-the-directory-sync" $FLOOR \
 run_mutant "S30-append-writes-the-commit-before-the-payload-is-durable" $FILE \
   '        self.sync_or_fault(FaultPoint::PayloadSync)?;' \
   '        self.write_all_or_fault(commit, FaultPoint::CommitWrite)?;' "$STORE_TESTS"
+
+# --- checkpoint replacement: the only write that removes history --------------
+run_mutant "S31-compaction-accepts-a-state-that-is-not-the-durable-tip" $FILE \
+  '        if self.last_commit_rev != Some(tip.commit_rev) {' '        if false {' "$STORE_TESTS"
+run_mutant "S32-checkpoint-verification-accepts-a-different-state" $FILE \
+  '        if encode_state(payload) != encode_state(tip) {' '        if false {' "$STORE_TESTS"
+run_mutant "S33-checkpoint-verification-accepts-a-different-revision" $FILE \
+  '            Kind::Commit { commit_rev } if *commit_rev == tip.commit_rev => Ok(()),' \
+  '            Kind::Commit { commit_rev: _ } => Ok(()),' "$STORE_TESTS"
+run_mutant "S34-compaction-keeps-a-stale-temporary-file" $FILE \
+  '        self.remove_stale_temp(&temp);' \
+  '        // mutant: the stale temporary file is left in place' "$STORE_TESTS"
+run_mutant "S35-compaction-keeps-the-unlinked-handle" $FILE \
+  '        *self = fresh;' '        let _ = fresh;' "$STORE_TESTS"
+run_mutant "S36-compaction-hides-a-failed-directory-sync" $FILE \
+  '        if self.take_fault(FaultPoint::CompactDirSync) {' '        if false {' "$STORE_TESTS"
+
+# --- one-pass recovery: the sink rules the record list used to hold -----------
+run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \
+  '                if let Some((at, pending)) = self.pending.take() {' '                if false {' "$STORE_TESTS"
+run_mutant "S38-latest-sink-accepts-a-commit-without-a-payload" $STREAM \
+  '                None => Err(RecoverError::OrphanCommit { at: index, commit_rev }),' \
+  '                None => Ok(()),' "$STORE_TESTS"
 
 # --- adapter: the host-side obligations (run against the real binary) ----------
 # These are not kernel properties: the kernel records that a block is eligible for

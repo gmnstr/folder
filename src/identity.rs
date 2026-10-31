@@ -26,7 +26,7 @@
 
 use crate::history::History;
 use crate::journal::{Host, Log, RecoverError};
-use crate::kernel::{Fault, Kernel};
+use crate::kernel::{Fault, Kernel, State};
 use crate::{Incarnation, RollbackSeq, StoreId};
 
 /// What a host persists outside the journal to be able to say, after a restart,
@@ -133,9 +133,26 @@ pub fn recover(
     log: Log,
     incarnation: Incarnation,
 ) -> Result<Host, RecoverError> {
-    let recovered = Kernel::from_state(log.recover()?).map_err(RecoverError::InvalidState)?;
+    let state = log.recover()?;
+    let kernel = recover_state(point, &history, state, incarnation)?;
+    Ok(Host { kernel, history, log })
+}
+
+/// The identity half of recovery, from a state the store already recovered.
+///
+/// Split out because a file-backed host never builds a [`Log`]: it streams the
+/// journal and adopts the last committed state directly. Both paths must run the
+/// same checks in the same order, so they share this function rather than
+/// reimplementing "adopt, but only after fencing" beside each other.
+pub(crate) fn recover_state(
+    point: RecoveryPoint,
+    history: &History,
+    state: State,
+    incarnation: Incarnation,
+) -> Result<Kernel, RecoverError> {
+    let recovered = Kernel::from_state(state).map_err(RecoverError::InvalidState)?;
     check(&point, &recovered, incarnation)?;
     let kernel = adopt(recovered, incarnation)?;
-    kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
-    Ok(Host { kernel, history, log })
+    kernel.check_binding(history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;
+    Ok(kernel)
 }

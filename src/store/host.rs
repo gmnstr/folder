@@ -26,11 +26,11 @@ use std::path::Path;
 
 use crate::history::History;
 use crate::identity::RecoveryPoint;
-use crate::journal::{DurabilityError, Log};
+use crate::journal::{DurabilityError, RecoverError};
 use crate::kernel::{AcceptOutcome, Fault, Kernel, Prepared, Reconciliation, State};
 use crate::{CommitRev, Incarnation, RollbackSeq, StoreId};
 
-use super::file::Journal;
+use super::file::{Compaction, Journal};
 use super::floor::{FloorError, FloorFile};
 use super::StoreError;
 
@@ -129,11 +129,28 @@ impl DurableHost {
         history: History,
         incarnation: Incarnation,
     ) -> Result<DurableHost, super::OpenError> {
-        let scanned = Journal::read(path, point.store)?;
-        let log = Log { records: scanned.records };
-        let recovered = crate::identity::recover(point, history, log, incarnation)?;
-        let journal = Journal::open_for_append(path, recovered.kernel.state().store)?;
-        Ok(DurableHost { journal, kernel: recovered.kernel, history: recovered.history })
+        // The streamed scan keeps one state, not the whole history: a store with a
+        // million commits recovers in the memory one state needs.
+        let latest = Journal::read_latest(path, point.store)?;
+        let state = latest.state.ok_or(RecoverError::Empty)?;
+        let kernel = crate::identity::recover_state(point, &history, state, incarnation)?;
+        let journal = Journal::open_for_append(path, kernel.state().store)?;
+        Ok(DurableHost { journal, kernel, history })
+    }
+
+    /// Replace the journal with a single committed pair holding the current state.
+    ///
+    /// Compaction moves bytes, not state: the kernel keeps the exact state it
+    /// already holds, the revision does not move, and the rollback floor keeps its
+    /// value. What changes is how much history has to be read to reach that state.
+    ///
+    /// Refused when the journal is poisoned or when its durable tip is not the
+    /// state the kernel holds (`StoreError::NotTheTip`): a checkpoint of any other
+    /// state would either drop an acknowledged commit or claim a revision the file
+    /// never made durable.
+    pub fn compact(&mut self) -> Result<Compaction, DurableError> {
+        let tip = self.kernel.state().clone();
+        Ok(self.journal.compact(&tip)?)
     }
 
     /// The point to persist outside the journal now that this state is durable.

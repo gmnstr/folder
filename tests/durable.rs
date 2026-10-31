@@ -18,10 +18,10 @@ use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, Kind, Log, RecoverError};
 use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Kernel, Op, Prepared, ProposalDef, State};
 use acp_txn::store::crc::{crc32, crc32_pair};
-use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT};
+use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
 use acp_txn::store::{
-    DurableError, DurableHost, FaultPoint, FloorError, FloorFile, FrameDefect, Journal, OpenError, StoreError,
-    TailKind, FORMAT_MAJOR, FORMAT_MINOR, FRAME_HEADER_LEN, PREAMBLE_LEN,
+    encode_state, DurableError, DurableHost, FaultPoint, FloorError, FloorFile, FrameDefect, Journal,
+    OpenError, StoreError, TailKind, FORMAT_MAJOR, FORMAT_MINOR, FRAME_HEADER_LEN, PREAMBLE_LEN,
 };
 use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId, ViewId};
 
@@ -753,6 +753,11 @@ fn a_journal_that_cannot_roll_back_refuses_all_further_writes() {
 
     assert_eq!(host.accept(&prepared), Err(DurableError::Store(StoreError::WriteRefused)));
     assert_eq!(host.accept(&prepared), Err(DurableError::Store(StoreError::WriteRefused)));
+    assert_eq!(
+        host.compact(),
+        Err(DurableError::Store(StoreError::WriteRefused)),
+        "a journal whose end is unknown is not checkpointed either"
+    );
     assert_eq!(host.kernel.state(), &before);
 
     let recovered = open(&path, &h, 2).expect("recover");
@@ -1295,4 +1300,349 @@ fn injected_commit_sync_failure_reports_and_never_publishes() {
     assert_eq!(scanned.tail, None);
     let recovered = open(&path, &h, 2).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
+}
+
+// ---------------------------------------------------------------------------
+// compaction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compaction_replaces_the_journal_with_the_committed_state() {
+    // Discriminates: the file after a compaction is one committed pair, and that
+    // pair is the state the caller had durable — not an earlier one, not a merged
+    // one. The offsets are asserted too, because a checkpoint whose commit frame
+    // did not land would still leave the pair readable but uncommitted.
+    let s = Scratch::new("compact-collapses");
+    let h = hist(6);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    fold_once(&mut host, &h, 2, 1, 1, "two");
+    let tip = host.kernel.state().clone();
+    let before = fs::metadata(&path).expect("metadata").len() as usize;
+    assert_eq!(host.journal.records(), 6, "the bootstrap pair plus two appends");
+
+    let compacted = host.compact().expect("compacted");
+    assert_eq!(compacted.commit_rev, tip.commit_rev);
+    assert_eq!(compacted.bytes_before, before);
+    assert_eq!(compacted.records_removed, 4);
+    assert!(compacted.bytes_after < compacted.bytes_before);
+    assert_eq!(host.journal.records(), 2);
+    assert_eq!(host.journal.last_commit_rev(), Some(tip.commit_rev));
+    assert_eq!(fs::metadata(&path).expect("metadata").len() as usize, compacted.bytes_after);
+    assert!(!s.path("journal.compact.tmp").exists(), "the temporary file is gone");
+
+    let scanned = Journal::read(&path, store()).expect("read back");
+    assert_eq!(scanned.records.len(), 2);
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.valid_len, compacted.bytes_after);
+    assert_eq!(scanned.committed_len, compacted.bytes_after);
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert!(same_payload(recovered.kernel.state(), &tip));
+}
+
+#[test]
+fn a_checkpoint_of_any_state_but_the_tip_is_refused() {
+    // Discriminates: compaction rewrites committed history, so the candidate must
+    // be exactly the durable tip. An older state would drop an acknowledged commit;
+    // a later one would claim a revision the file never made durable.
+    let s = Scratch::new("compact-not-tip");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let older = host.kernel.state().clone();
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    let before = fs::read(&path).expect("bytes");
+
+    assert_eq!(
+        host.journal.compact(&older),
+        Err(StoreError::NotTheTip { durable: Some(CommitRev(1)), candidate: CommitRev(0) })
+    );
+    let mut ahead = host.kernel.state().clone();
+    ahead.commit_rev = CommitRev(7);
+    assert_eq!(
+        host.journal.compact(&ahead),
+        Err(StoreError::NotTheTip { durable: Some(CommitRev(1)), candidate: CommitRev(7) })
+    );
+    let mut foreign = host.kernel.state().clone();
+    foreign.store = StoreId::new(4);
+    assert!(matches!(host.journal.compact(&foreign), Err(StoreError::MixedStore { .. })));
+
+    assert_eq!(fs::read(&path).expect("bytes"), before, "a refused compaction writes nothing");
+    assert!(!s.path("journal.compact.tmp").exists());
+    fold_once(&mut host, &h, 2, 1, 1, "two");
+    assert_eq!(host.kernel.state().commit_rev, CommitRev(2));
+}
+
+#[test]
+fn an_interrupted_compaction_leaves_the_journal_recoverable() {
+    // Discriminates: every step before the rename must leave the long journal as
+    // the only file that exists. If a torn or unsynced temporary file could be
+    // renamed, or if a failed write left the journal's position moved, an
+    // interruption would be able to lose the tip.
+    for point in [FaultPoint::CompactWrite, FaultPoint::CompactSync, FaultPoint::CompactRename] {
+        let s = Scratch::new(&format!("compact-fault-{point:?}"));
+        let h = hist(4);
+        let path = s.path("journal");
+        let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+        fold_once(&mut host, &h, 1, 0, 0, "one");
+        let before = fs::read(&path).expect("bytes");
+        let bytes_before = before.len();
+
+        host.journal.inject(point);
+        assert_eq!(host.compact().err(), Some(DurableError::Store(StoreError::Injected { at: point })));
+        assert_eq!(host.journal.armed(), 0, "{point:?}: the injected fault is what failed");
+        assert_eq!(fs::read(&path).expect("bytes"), before, "{point:?}: the journal is untouched");
+        assert!(!s.path("journal.compact.tmp").exists(), "{point:?}: no temporary file is left");
+        assert_eq!(host.journal.valid_len(), bytes_before, "{point:?}");
+        assert_eq!(host.journal.records(), 4, "{point:?}");
+        drop(host);
+
+        let mut recovered = open(&path, &h, 2).expect("recover");
+        assert_eq!(recovered.kernel.state().commit_rev, CommitRev(1), "{point:?}");
+        fold_once(&mut recovered, &h, 2, 1, 1, "two");
+        assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2), "{point:?}");
+    }
+}
+
+#[test]
+fn a_replacement_whose_directory_sync_failed_is_reported_and_still_valid() {
+    // Discriminates: once the rename has happened the caller may not be told that
+    // nothing changed. What it may be told is that the replacement is not yet known
+    // to survive a crash — and the file it has is a valid checkpoint of the tip,
+    // so the journal stays usable instead of being poisoned.
+    let s = Scratch::new("compact-dirsync");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    let tip = host.kernel.state().clone();
+
+    host.journal.inject(FaultPoint::CompactDirSync);
+    assert_eq!(
+        host.compact().err(),
+        Some(DurableError::Store(StoreError::Injected { at: FaultPoint::CompactDirSync }))
+    );
+    assert_eq!(host.journal.armed(), 0);
+    assert_eq!(Journal::read(&path, store()).expect("read").records.len(), 2, "the checkpoint is in place");
+    let recovered = open(&path, &h, 3).expect("recover");
+    assert!(same_payload(recovered.kernel.state(), &tip));
+}
+
+#[test]
+fn an_append_after_compaction_lands_in_the_replaced_file() {
+    // Discriminates: the rename replaces the inode. A journal that kept the old
+    // descriptor would keep appending to a file nobody can open again, so the
+    // commit would be durable for the writer and invisible to every reader.
+    let s = Scratch::new("compact-reopen");
+    let h = hist(4);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    host.compact().expect("compacted");
+    fold_once(&mut host, &h, 2, 1, 1, "two");
+
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.records.len(), 4, "the checkpoint pair plus the append");
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
+}
+
+#[test]
+fn compaction_keeps_the_spent_ledger_and_the_floor() {
+    // Discriminates: a checkpoint carries the whole state, so the guarantee that a
+    // dead lifetime cannot come back must survive it — and the revision does not
+    // move, so the floor keeps its value and keeps fencing.
+    let s = Scratch::new("compact-identity");
+    let h = hist(3);
+    let path = s.path("journal");
+    let floor = FloorFile::new(&s.path("floor"), store());
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    assert_eq!(host.persist_floor(&floor).expect("floor"), RollbackSeq(1));
+
+    host.compact().expect("compacted");
+    assert_eq!(host.kernel.state().commit_rev, CommitRev(1));
+    assert_eq!(host.recovery_point().rollback_floor, Some(RollbackSeq(1)));
+    assert_eq!(floor.read().expect("floor read"), Some(RollbackSeq(1)));
+    drop(host);
+
+    assert_eq!(
+        open(&path, &h, 1).err(),
+        Some(OpenError::Recover(RecoverError::IdentityReuse { incarnation: Incarnation::new(1) }))
+    );
+    let recovered = open_with_floor(&path, &h, 2, 1).expect("recover under the floor");
+    assert_eq!(recovered.kernel.state().commit_rev, CommitRev(1));
+    assert!(recovered.kernel.state().spent.contains(&Incarnation::new(1)));
+    assert!(matches!(
+        open_with_floor(&path, &h, 3, 2),
+        Err(OpenError::Recover(RecoverError::RollbackDetected { .. }))
+    ));
+}
+
+#[test]
+fn recovery_after_compaction_writes_nothing() {
+    // Discriminates: making recovery cheap must not have made it a writer. The
+    // bytes are compared before and after a recovery, so any repair (truncating a
+    // tail, rewriting a preamble) shows up as a failure.
+    let s = Scratch::new("compact-readonly");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    host.compact().expect("compacted");
+    drop(host);
+
+    let before = fs::read(&path).expect("bytes");
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(fs::read(&path).expect("bytes"), before, "recovery is still read-only after a compaction");
+    assert_eq!(recovered.journal.valid_len(), before.len());
+    assert_eq!(recovered.journal.records(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// streaming recovery
+// ---------------------------------------------------------------------------
+
+/// The committed state as the materialising path reaches it: read every record,
+/// then replay the pair rules over them.
+fn committed_via_records(path: &Path, expected: StoreId) -> Result<Option<State>, OpenError> {
+    let scanned = Journal::read(path, expected).map_err(OpenError::Store)?;
+    let log = Log { records: scanned.records };
+    match log.recover() {
+        Ok(state) => Ok(Some(state)),
+        Err(RecoverError::Empty) => Ok(None),
+        Err(error) => Err(OpenError::Recover(error)),
+    }
+}
+
+/// The committed state as the streaming path reaches it.
+fn committed_via_stream(path: &Path, expected: StoreId) -> Result<Option<State>, OpenError> {
+    Ok(Journal::read_latest(path, expected)?.state)
+}
+
+/// Write `bytes` and require both readers to reach `expected`.
+fn both_readers_agree(s: &Scratch, name: &str, bytes: &[u8], expected: Result<Option<State>, OpenError>) {
+    let path = s.path(name);
+    fs::write(&path, bytes).expect("write case");
+    assert_eq!(committed_via_records(&path, store()), expected, "{name}: record scan");
+    assert_eq!(committed_via_stream(&path, store()), expected, "{name}: streaming scan");
+}
+
+#[test]
+fn the_streamed_scan_agrees_with_the_log_at_every_truncation() {
+    // Discriminates: streaming must not become a second, gentler reader. For every
+    // prefix of a real journal — every cut a crash could leave — both scans must
+    // reach the same verdict: the same state, or the same error, with the same
+    // offsets and the same tail.
+    let s = Scratch::new("stream-truncation");
+    let h = hist(4);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 1, "first two");
+    fold_once(&mut host, &h, 2, 2, 2, "third");
+    drop(host);
+    let bytes = fs::read(&path).expect("bytes");
+    let cut_path = s.path("cut");
+
+    for cut in 0..=bytes.len() {
+        fs::write(&cut_path, &bytes[..cut]).expect("write cut");
+        match (Journal::read(&cut_path, store()), Journal::read_latest(&cut_path, store())) {
+            (Ok(records), Ok(latest)) => {
+                assert_eq!(records.valid_len, latest.valid_len, "cut {cut}");
+                assert_eq!(records.committed_len, latest.committed_len, "cut {cut}");
+                assert_eq!(records.file_len, latest.file_len, "cut {cut}");
+                assert_eq!(records.tail, latest.tail, "cut {cut}");
+                assert_eq!(records.records.len(), latest.records, "cut {cut}");
+            }
+            (Err(_), Err(_)) => {}
+            (left, right) => panic!("cut {cut}: one scan refused what the other accepted: {left:?} / {right:?}"),
+        }
+        assert_eq!(
+            committed_via_records(&cut_path, store()),
+            committed_via_stream(&cut_path, store()),
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn the_streamed_scan_refuses_the_same_sequences_as_the_log() {
+    // Discriminates: the streaming sink applies the pair rules itself. An orphan
+    // commit, two payloads with no commit between them, and a duplicated pair must
+    // all fail closed, at the same record index, with the same error the in-memory
+    // replay produces.
+    let s = Scratch::new("stream-semantics");
+    let h = hist(2);
+    let path = s.path("journal");
+    DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let preamble = fs::read(&path).expect("preamble")[..PREAMBLE_LEN].to_vec();
+    let state = Kernel::with_identity(store(), Incarnation::new(1), &h).state().clone();
+    let rev = state.commit_rev;
+
+    let mut orphan = preamble.clone();
+    orphan.extend_from_slice(&commit_frame_bytes(rev.0));
+    both_readers_agree(
+        &s,
+        "orphan-commit",
+        &orphan,
+        Err(OpenError::Recover(RecoverError::OrphanCommit { at: 0, commit_rev: rev })),
+    );
+
+    let mut two_payloads = preamble.clone();
+    two_payloads.extend_from_slice(&frame_bytes(KIND_PAYLOAD, &encode_state(&state)));
+    two_payloads.extend_from_slice(&frame_bytes(KIND_PAYLOAD, &encode_state(&state)));
+    both_readers_agree(
+        &s,
+        "payload-then-payload",
+        &two_payloads,
+        Err(OpenError::Recover(RecoverError::PayloadMismatch {
+            at: 0,
+            expected: None,
+            found: Some(rev),
+        })),
+    );
+
+    let mut duplicated = preamble.clone();
+    for _ in 0..2 {
+        duplicated.extend_from_slice(&frame_bytes(KIND_PAYLOAD, &encode_state(&state)));
+        duplicated.extend_from_slice(&commit_frame_bytes(rev.0));
+    }
+    both_readers_agree(
+        &s,
+        "duplicated-pair",
+        &duplicated,
+        Err(OpenError::Recover(RecoverError::PayloadMismatch {
+            at: 2,
+            expected: Some(CommitRev(rev.0 + 1)),
+            found: Some(rev),
+        })),
+    );
+}
+
+#[test]
+fn a_stale_checkpoint_temporary_file_is_removed_before_the_write() {
+    // Discriminates: a temporary file left behind by a process that died before
+    // its rename is garbage, not a checkpoint. It is deleted rather than adopted,
+    // and its presence must not stop the next compaction from running.
+    let s = Scratch::new("stale-temp");
+    let h = hist(3);
+    let path = s.path("journal");
+    let temp = s.path("journal.compact.tmp");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "fold 0");
+    let before = fs::read(&path).expect("journal bytes");
+
+    fs::write(&temp, vec![0xAB; 4096]).expect("stale temporary file");
+    assert!(temp.exists());
+
+    let compaction = host.compact().expect("compact");
+    assert!(!temp.exists(), "the stale temporary file is gone");
+    assert_eq!(compaction.commit_rev, host.kernel.state().commit_rev);
+    assert_eq!(fs::read(&path).expect("journal bytes").len(), compaction.bytes_after);
+    assert_ne!(fs::read(&path).expect("journal bytes"), before, "the journal was replaced");
+
+    let scan = Journal::read(&path, store()).expect("scan");
+    assert_eq!(scan.records.len(), 2);
 }

@@ -369,14 +369,43 @@ integrity, not authentication: a writer who can modify the file can forge a
 self-consistent history, which still has to pass `Kernel::from_state` and the
 identity checks.
 
-Two scale limits are stated rather than solved: the journal is append-only with
-no compaction, so every commit stores a full state, and recovery reads the whole
-file into memory before scanning it. `docs/durable-store.md` §7 carries both.
+Two mechanisms make the store scale, both under the same protocol rather than
+beside it.
+
+* **Streaming recovery** (`src/store/stream.rs`). One pass over the file in file
+  order hands each record to a sink; `Journal::read_latest` and
+  `DurableHost::recover` keep only the last committed state
+  (`LatestSink` + `CommittedChain`), so peak memory is one frame body plus one
+  decoded state instead of the whole file and every payload in it. The
+  materialising reader (`Journal::read`, `RecordsSink`) still exists for tests and
+  callers that want the records, and runs through the same framing code, so there
+  is one scan implementation and not two
+  (`the_streamed_scan_agrees_with_the_log_at_every_truncation` compares them at
+  every byte offset of a real journal).
+* **Checkpoint replacement** (`Journal::compact`). The journal is rewritten as a
+  single committed pair holding the current tip: write `<path>.compact.tmp`,
+  `fsync`, read it back and require it to decode to exactly that state at exactly
+  that revision, `rename` it over the journal, reopen, then sync the directory.
+  Before the rename the journal is untouched; after it both the old inode and the
+  new file hold the same committed state, so an interruption anywhere in between
+  is state-preserving. Compaction is refused for any state that is not the
+  durable tip (`NotTheTip`), which is what makes "compaction cannot drop an
+  acknowledged commit" a property of the API rather than of the caller's
+  discipline. It is manual: nothing decides *when* to compact.
+
+Neither changes what a commit means: a checkpoint carries the whole `State`,
+including the incarnation and the spent-lifetime ledger, so a compaction cannot
+revive a recovered-away capability, and it does not move `commit_rev`, so the
+floor keeps fencing. What is still open is discussed in `docs/durable-store.md`
+§7: compaction is manual, a checkpoint is a snapshot rather than a segment
+rotation (there is no replay from an older snapshot), and recovery memory is
+bounded by one frame plus the full decoded state rather than by nothing.
 
 [`docs/durable-store.md`](docs/durable-store.md) is the reference for the wire
 format, the recovery classification rule, the full evidence boundary and the
-residual limitations (no compaction, no cross-process lock, no authentication,
-device flush semantics assumed, trusted-assembler surface unchanged).
+residual limitations (manual compaction only, no segment rotation, no
+cross-process lock, no authentication, device flush semantics assumed,
+trusted-assembler surface unchanged).
 
 ## Explicit limits
 

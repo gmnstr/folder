@@ -83,7 +83,63 @@ impl From<Fault> for HostError {
 enum Pair {
     /// A payload with no commit decision: an uncommitted candidate.
     Uncommitted,
-    Committed { state: State, rev: u64 },
+    /// A payload that its commit decision binds: it became history.
+    Committed,
+}
+
+/// The committed chain as it is built: the last state that became durable, and the
+/// revision that must come next.
+///
+/// One implementation of the pair rules, used by the in-memory log's recovery and
+/// by the streaming scan of a journal file. Both must answer the same question —
+/// does this payload pair with the commit beside it, and does it continue the
+/// chain — and a second implementation would be a second answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CommittedChain {
+    last: Option<State>,
+    next_rev: Option<u64>,
+}
+
+impl CommittedChain {
+    pub(crate) fn new() -> CommittedChain {
+        CommittedChain::default()
+    }
+
+    /// The revision the next commit must name, once one commit exists.
+    pub(crate) fn next_rev(&self) -> Option<u64> {
+        self.next_rev
+    }
+
+    /// The last state that became durable, if any did.
+    pub(crate) fn into_state(self) -> Option<State> {
+        self.last
+    }
+
+    /// Accept `payload` as the state committed at `commit_rev`.
+    ///
+    /// Two independent checks, in this order: the pair must describe one state (the
+    /// payload's own revision is what the commit frame names), and the pair must
+    /// continue the chain (revisions are contiguous from the first commit). A
+    /// payload whose revision disagrees with its commit is a damaged pair; a pair
+    /// that continues from neither is a misordered or duplicated one.
+    pub(crate) fn commit(
+        &mut self,
+        at: usize,
+        payload: State,
+        commit_rev: CommitRev,
+    ) -> Result<(), RecoverError> {
+        if payload.commit_rev != commit_rev {
+            return Err(mismatch(at, Some(commit_rev), Some(payload.commit_rev)));
+        }
+        if let Some(n) = self.next_rev {
+            if commit_rev.0 != n {
+                return Err(mismatch(at, Some(CommitRev(n)), Some(commit_rev)));
+            }
+        }
+        self.last = Some(payload);
+        self.next_rev = Some(commit_rev.0 + 1);
+        Ok(())
+    }
 }
 
 /// A damaged pair: the payload does not pair with the commit decision beside it.
@@ -156,27 +212,22 @@ impl Log {
     /// does not pair with its commit, or a commit with no payload is a damaged
     /// committed prefix: recovery fails closed instead of falling back.
     pub fn recover(&self) -> Result<State, RecoverError> {
-        let mut last: Option<State> = None;
-        let mut next_rev: Option<u64> = None;
+        let mut chain = CommittedChain::new();
         let mut i = 0usize;
         while i < self.records.len() {
-            match self.record_pair(i, next_rev)? {
+            match self.record_pair(i, &mut chain)? {
                 Pair::Uncommitted => break,
-                Pair::Committed { state, rev } => {
-                    last = Some(state);
-                    next_rev = Some(rev + 1);
-                    i += 2;
-                }
+                Pair::Committed => i += 2,
             }
         }
-        let state = last.ok_or(RecoverError::Empty)?;
+        let state = chain.into_state().ok_or(RecoverError::Empty)?;
         Kernel::from_state(state.clone()).map_err(RecoverError::InvalidState)?;
         Ok(state)
     }
 
     /// Classify the records at `i` (and the one after) as a committed pair or an
     /// uncommitted candidate. Damage inside the committed prefix is an error.
-    fn record_pair(&self, i: usize, next_rev: Option<u64>) -> Result<Pair, RecoverError> {
+    fn record_pair(&self, i: usize, chain: &mut CommittedChain) -> Result<Pair, RecoverError> {
         let rec = &self.records[i];
         if rec.torn {
             // A torn record is only tolerable as part of the tail: either it is
@@ -202,7 +253,7 @@ impl Log {
             None => return Ok(Pair::Uncommitted),
             Some(next) => next,
         };
-        self.classify_next(i, payload, next, next_rev)
+        self.classify_next(i, payload, next, chain)
     }
 
     /// Classify the record after a payload: either the commit decision that
@@ -212,12 +263,13 @@ impl Log {
         i: usize,
         payload: &State,
         next: &Record,
-        next_rev: Option<u64>,
+        chain: &mut CommittedChain,
     ) -> Result<Pair, RecoverError> {
-        let before = next_rev.map(CommitRev);
+        let before = chain.next_rev().map(CommitRev);
         match (&next.kind, next.torn) {
             (Kind::Commit { commit_rev }, false) => {
-                self.committed_pair(i, payload, *commit_rev, next_rev)
+                chain.commit(i, payload.clone(), *commit_rev)?;
+                Ok(Pair::Committed)
             }
             // A torn commit directly after this payload is an uncommitted tail
             // only when nothing follows it.
@@ -226,25 +278,6 @@ impl Log {
         }
     }
 
-    /// The payload and the commit decision must describe the same state, and
-    /// commit revisions must be contiguous.
-    fn committed_pair(
-        &self,
-        i: usize,
-        payload: &State,
-        commit_rev: CommitRev,
-        next_rev: Option<u64>,
-    ) -> Result<Pair, RecoverError> {
-        if payload.commit_rev != commit_rev {
-            return Err(mismatch(i, Some(commit_rev), Some(payload.commit_rev)));
-        }
-        if let Some(n) = next_rev {
-            if commit_rev.0 != n {
-                return Err(mismatch(i, Some(CommitRev(n)), Some(commit_rev)));
-            }
-        }
-        Ok(Pair::Committed { state: payload.clone(), rev: commit_rev.0 })
-    }
 
     /// True when the torn record at `i` is the uncommitted tail rather than
     /// damage inside the committed prefix.

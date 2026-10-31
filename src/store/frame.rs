@@ -32,12 +32,15 @@
 //! mistake — calling damage a tail and truncating committed history — cannot
 //! happen that way.
 
+use std::io::Cursor;
+
 use crate::journal::{Kind, Record};
 use crate::kernel::State;
 use crate::{CommitRev, StoreId};
 
 use super::codec::decode_state;
 use super::crc::{crc32, crc32_pair};
+use super::stream::{drive, RecordsSink, ScanError};
 use super::StoreError;
 
 /// The format generation this build writes and the only one it reads.
@@ -62,7 +65,7 @@ const PREAMBLE_FIELDS: usize = 32;
 pub const PREAMBLE_LEN: usize = PREAMBLE_FIELDS + 4;
 
 /// Header bytes before the checksum: magic, body length, kind, reserved.
-const FRAME_HEADER_FIELDS: usize = 12;
+pub(crate) const FRAME_HEADER_FIELDS: usize = 12;
 /// The whole frame header, fields plus checksum.
 pub const FRAME_HEADER_LEN: usize = 16;
 
@@ -142,16 +145,7 @@ impl JournalScan {
     /// damage is the fact a caller must act on, and the candidate is still visible
     /// in [`records`](JournalScan::records).
     pub fn tail_kind(&self) -> TailKind {
-        if let Some(damage) = &self.tail {
-            return TailKind::Damaged(damage.clone());
-        }
-        if self.committed_len < self.valid_len {
-            return TailKind::UncommittedPayload {
-                at: self.committed_len,
-                len: self.valid_len - self.committed_len,
-            };
-        }
-        TailKind::Clean
+        tail_kind(self.committed_len, self.valid_len, self.tail.as_ref())
     }
 }
 
@@ -179,30 +173,42 @@ pub enum FrameDefect {
 /// first: this is not a journal at all, then this is a journal this build cannot
 /// read, then this journal is not ours, and only then the frames. A caller
 /// diagnosis of "wrong file" should not depend on the frames being intact.
+///
+/// This is the materialising view of one scan; [`super::stream`] drives the same
+/// framing rules over a reader, so the rules live in one place and a caller that
+/// only wants the last committed state never holds the whole file.
 pub fn scan(bytes: &[u8], expected: StoreId) -> Result<JournalScan, StoreError> {
-    let store = check_preamble(bytes, expected)?;
-    let mut records: Vec<Record> = Vec::new();
-    let mut committed_len = PREAMBLE_LEN;
-    let mut at = PREAMBLE_LEN;
-    while at < bytes.len() {
-        match inspect_frame(&bytes[at..]) {
-            Probe::Complete { kind, body_len } => {
-                check_frame_store(&kind, at, store)?;
-                records.push(Record { seq: records.len() as u32, torn: false, kind: *kind });
-                at += FRAME_HEADER_LEN + body_len;
-                if matches!(records.last().map(|record| &record.kind), Some(Kind::Commit { .. })) {
-                    committed_len = at;
-                }
-            }
-            Probe::Semantic(defect) => return Err(StoreError::CorruptFrame { at, defect }),
-            Probe::Physical => return register_damage(bytes, at, records, committed_len),
-        }
+    let mut sink = RecordsSink::default();
+    let mut reader = Cursor::new(bytes);
+    match drive(&mut reader, expected, &mut sink) {
+        Ok(scanned) => Ok(JournalScan {
+            records: sink.records,
+            valid_len: scanned.valid_len,
+            committed_len: scanned.committed_len,
+            file_len: scanned.file_len,
+            tail: scanned.tail,
+        }),
+        Err(ScanError::Store(error)) => Err(error),
+        Err(ScanError::Sink(never)) => match never {},
     }
-    Ok(JournalScan { records, valid_len: at, committed_len, file_len: bytes.len(), tail: None })
+}
+
+/// Classify what follows the last committed pair.
+///
+/// Shared by both scan shapes so a streaming caller and a materialising caller
+/// cannot disagree about whether the file ends clean, on a candidate, or in damage.
+pub(crate) fn tail_kind(committed_len: usize, valid_len: usize, tail: Option<&TailDamage>) -> TailKind {
+    if let Some(damage) = tail {
+        return TailKind::Damaged(damage.clone());
+    }
+    if committed_len < valid_len {
+        return TailKind::UncommittedPayload { at: committed_len, len: valid_len - committed_len };
+    }
+    TailKind::Clean
 }
 
 /// The preamble's store, or a refusal.
-fn check_preamble(bytes: &[u8], expected: StoreId) -> Result<StoreId, StoreError> {
+pub(crate) fn check_preamble(bytes: &[u8], expected: StoreId) -> Result<StoreId, StoreError> {
     let preamble = fixed::<PREAMBLE_LEN>(bytes).ok_or(StoreError::TruncatedPreamble { len: bytes.len() })?;
     let mut magic = [0u8; 8];
     magic.copy_from_slice(&preamble[..8]);
@@ -235,7 +241,7 @@ fn check_preamble(bytes: &[u8], expected: StoreId) -> Result<StoreId, StoreError
 /// A payload is allowed to carry any state *except* one that names another store:
 /// the preamble is the namespace of the whole file, and two namespaces in one log
 /// would mean recovery decided which store it was reading twice.
-fn check_frame_store(kind: &Kind, at: usize, store: StoreId) -> Result<(), StoreError> {
+pub(crate) fn check_frame_store(kind: &Kind, at: usize, store: StoreId) -> Result<(), StoreError> {
     match kind {
         Kind::Payload { state } if state.store != store => {
             Err(StoreError::MixedStore { at, expected: store, found: state.store })
@@ -244,70 +250,8 @@ fn check_frame_store(kind: &Kind, at: usize, store: StoreId) -> Result<(), Store
     }
 }
 
-/// A physical failure at `at` is a tail only when nothing valid follows it.
-fn register_damage(
-    bytes: &[u8],
-    at: usize,
-    records: Vec<Record>,
-    committed_len: usize,
-) -> Result<JournalScan, StoreError> {
-    if find_valid_frame(bytes, at + 1).is_some() {
-        return Err(StoreError::DamagedPrefix { at });
-    }
-    let tail = TailDamage { at, len: bytes.len() - at };
-    Ok(JournalScan { records, valid_len: at, committed_len, file_len: bytes.len(), tail: Some(tail) })
-}
-
-/// What one frame looks like at the current offset.
-enum Probe {
-    /// Header and body are present, the checksum covers both, and the frame is
-    /// structurally valid.
-    ///
-    /// The record is boxed because a payload record carries a whole `State`: the
-    /// interesting probes on a damaged file are the cheap ones, and paying the
-    /// allocation only for a frame that is actually complete keeps the failure
-    /// paths allocation-free.
-    Complete { kind: Box<Kind>, body_len: usize },
-    /// Damage an interrupted write can cause: something is missing or the bytes do
-    /// not match their checksum.
-    Physical,
-    /// The bytes match their checksum but do not describe a frame this format has.
-    Semantic(FrameDefect),
-}
-
-fn inspect_frame(rest: &[u8]) -> Probe {
-    let header = match fixed::<FRAME_HEADER_LEN>(rest) {
-        Some(header) => header,
-        None => return Probe::Physical,
-    };
-    if header[..4] != FRAME_MAGIC {
-        return Probe::Physical;
-    }
-    let body_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    let end = match FRAME_HEADER_LEN.checked_add(body_len as usize) {
-        Some(end) => end,
-        None => return Probe::Physical,
-    };
-    let body = match rest.get(FRAME_HEADER_LEN..end) {
-        Some(body) => body,
-        None => return Probe::Physical,
-    };
-    let declared = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-    if crc32_pair(&header[..FRAME_HEADER_FIELDS], body) != declared {
-        return Probe::Physical;
-    }
-    if header[9] != 0 || header[10] != 0 || header[11] != 0 {
-        return Probe::Semantic(FrameDefect::ReservedBits { reserved: [header[9], header[10], header[11]] });
-    }
-    let kind = match classify(header[8], body) {
-        Ok(kind) => kind,
-        Err(defect) => return Probe::Semantic(defect),
-    };
-    Probe::Complete { kind: Box::new(kind), body_len: body_len as usize }
-}
-
 /// Interpret a checksum-valid body by its kind tag.
-fn classify(tag: u8, body: &[u8]) -> Result<Kind, FrameDefect> {
+pub(crate) fn classify(tag: u8, body: &[u8]) -> Result<Kind, FrameDefect> {
     match tag {
         KIND_PAYLOAD => match decode_state(body) {
             Ok(state) => Ok(Kind::Payload { state }),
@@ -323,43 +267,6 @@ fn classify(tag: u8, body: &[u8]) -> Result<Kind, FrameDefect> {
         },
         kind => Err(FrameDefect::UnknownKind { kind }),
     }
-}
-
-/// True when a complete, checksum-valid frame starts at `from`.
-///
-/// The payload body is deliberately not decoded here, and neither is the kind
-/// interpreted: this search only has to answer "is there more frame-shaped data
-/// after the damage", and being generous is safe because a false positive ends in
-/// [`StoreError::DamagedPrefix`] rather than in a truncated log. Detection is
-/// kind-agnostic; interpretation is not — [`classify`] is what rejects a kind this
-/// format does not have, and it must get the chance to, instead of the frame being
-/// written off as damage.
-fn find_valid_frame(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut at = from;
-    while at + FRAME_HEADER_LEN <= bytes.len() {
-        if is_whole_frame(&bytes[at..]) {
-            return Some(at);
-        }
-        at += 1;
-    }
-    None
-}
-
-fn is_whole_frame(rest: &[u8]) -> bool {
-    let header = match fixed::<FRAME_HEADER_LEN>(rest) {
-        Some(header) => header,
-        None => return false,
-    };
-    if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 {
-        return false;
-    }
-    let body_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    let body = match FRAME_HEADER_LEN.checked_add(body_len).and_then(|end| rest.get(FRAME_HEADER_LEN..end)) {
-        Some(body) => body,
-        None => return false,
-    };
-    let declared = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-    crc32_pair(&header[..FRAME_HEADER_FIELDS], body) == declared
 }
 
 /// The first `N` bytes as a fixed-size array, or `None`.
