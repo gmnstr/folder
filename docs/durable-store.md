@@ -424,9 +424,10 @@ reopened journal still owes and `S50` lets the floor be decoded at whatever leng
 catching test for each is listed in `README.md` and recorded with the tree digest in
 `MUTATION-EVIDENCE.log`; all 47 are killed.
 
-Three kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
-`S47` (two blocks may stand at one anchor) and `S48` (covered messages rebuild their block on every
-check, caught by `tests/projection_cost.rs`). The position rule now lives at the gate as well as in
+Four kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
+`S47` (two blocks may stand at one anchor), `S48` (covered messages rebuild their block on every
+check, caught by `tests/projection_cost.rs`) and `S51` (the renderer rebuilds a block on every
+message, caught by the two rendering bounds in the same file). The position rule now lives at the gate as well as in
 the renderer, so the renderer's own duplicate-anchor arm is defence in depth: a state that would trip
 it is already refused by `Kernel::from_state`, by the recorders' gate and by `Kernel::accept`. Its
 old mutant, `M36`, therefore cannot be killed by any test that reaches the renderer, and it was
@@ -446,21 +447,28 @@ would have left.
 
 ### 6.5 Bounded work, not bounded latency
 
-Validation of a covered message is a per-message check inside a per-block walk. Done naively it
-walks the block's transitive sources once per covered message, so a single wide block makes
-`Kernel::projection` quadratic in its own width — the kind of defect a functional test cannot see,
-because every such test passes, only later. `tests/projection_cost.rs` measures allocations rather
-than time (a timing bound on a shared machine is a flake, and the property is structural): a counting
-global allocator brackets `Kernel::projection()` on a kernel holding one range-folded block, and the
-test asserts a **growth ratio** between two widths, not an absolute count. Caching each block's source
-set and walking it once gives 105 allocations at width 64, 117 at 256 and 447 at 1024; the per-message
-walk gives 177,599 at 1024, roughly 173 per message. The bound is deliberately loose (`wide < 6 ×
-narrow` and `count < 32 × width`) so it pins the shape of the algorithm, not the allocator's exact
-behaviour; `S48` re-introduces the per-message walk and is killed by it.
+Validating a covered message is a per-message check inside a per-block walk. Done naively it walks
+the block's transitive sources once per covered message, so a single wide block makes the pass
+quadratic in its own width — the kind of defect a functional test cannot see, because every such
+test passes, only later. `tests/projection_cost.rs` measures allocations rather than time (a timing
+bound on a shared machine is a flake, and the property is structural): a counting global allocator
+brackets `Kernel::projection()` and `Kernel::render()` on a kernel holding one range-folded block,
+and the tests assert a **growth ratio** between two widths, not an absolute count. The counter is
+per thread, because the harness runs these tests in parallel and a process-wide counter let one
+test charge another.
 
-What this does not prove: anything about wall-clock time, throughput or the cost of *rendering* a
-large projection — only that the validation pass no longer multiplies by the width of the block it
-validates.
+Caching each block's source set and walking it once gives, for projection, 35 allocations at width
+64, 117 at 256 and 447 at 1024; the per-message walk gives 867, 11,637 and 178,623, roughly 174 per
+message at the widest point. Rendering has the same shape and its own numbers: 101 at width 64, 331
+at 256, 1,251 at 1024, against 920, 11,806 and 179,253 when the walk is rebuilt per message. `Kernel::projection` and
+`Kernel::render` share nothing but the question, so each needed its own cache and each has its own
+test; the first round of this repair covered only `projection`, and the review found rendering still
+quadratic. The bounds are deliberately loose (`wide < 6 × narrow` and `count < 32 × width`) so they
+pin the shape of the algorithm, not the allocator's exact behaviour. `S48` re-introduces the
+per-message walk in the validation pass, `S51` in the renderer, and both are killed.
+
+What this does not prove: anything about wall-clock time or throughput — only that neither pass
+multiplies by the width of the block it walks.
 
 ## 7. Residual limitations
 

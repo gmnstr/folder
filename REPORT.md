@@ -3,11 +3,11 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 224 executable tests (37 library + 64 conformance + 28
+Evidence depth: 226 executable tests (37 library + 64 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 50
-file-backed store + 2 process-abort durability + 1 tail-memory bound + 2
+file-backed store + 2 process-abort durability + 1 tail-memory bound + 4
 projection-cost bounds) plus one
-`compile_fail` doctest — 225 test runs in total — and 111/111 killed mutants (61
+`compile_fail` doctest — 227 test runs in total — and 112/112 killed mutants (62
 kernel mutants, 47 file-backed-store mutants and three adapter mutants run against
 the real host binary; see §10 and README).
 
@@ -133,14 +133,14 @@ cargo test --offline
 # test result: ok. 50 passed; … (file-backed store)
 # test result: ok. 2 passed;  … (process-abort durability)
 # test result: ok. 1 passed;  … (tail-memory bound)
-# test result: ok. 2 passed;  … (projection-cost bounds)
+# test result: ok. 4 passed;  … (projection-cost bounds)
 # test result: ok. 28 passed; … (reversible lifecycle)
 # test result: ok. 11 passed; … (finding reproductions)
 # test result: ok. 29 passed; … (compression slice)
 # doctest: ok. 1 passed; … (the compile_fail identity bound)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 111 mutants, 111 killed, 0 survivors, 0 compile failures
+# 112 mutants, 112 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -466,7 +466,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 111 mutants, 111 killed, 0 survivors, 0 compile failures (61 kernel, 47 store, 3
+Result: 112 mutants, 112 killed, 0 survivors, 0 compile failures (62 kernel, 47 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from. `M36` was retired in the same round: the
 duplicate-anchor rule it disabled in `render_plan` is now enforced at the write gate and at
@@ -759,3 +759,33 @@ identity is *carried but not derived*, so `Kernel::new`'s fixed `StoreId(0)`/`In
 makes two stores bootstrapped through the default collide. Historical records — `docs/assessment.md`,
 `docs/store-identity-and-view-fencing.md`, this report's earlier rounds — keep their dated claims and
 are marked as records, not current guarantees.
+
+## 15. The renderer carried the same quadratic walk
+
+Round five reviewed the artifact at `fe25fe0` blind and returned **PASS WITH FINDINGS** with one
+Medium: the position rule, the directory sync, the floor bound and the validation pass all held, but
+`RenderWalk::push` (`src/kernel/fold.rs`) asked `Kernel::check_cover` once per emitted message, and
+that wrapper built a fresh source set for the block on every call. So `Kernel::projection` had been
+made linear while `Kernel::render` — the path a reader actually takes to see the accepted projection
+— still walked a block's sources once per covered message: `O(N² log N)` in the width of a block.
+The round-four test measured only `projection`, which is why the review question "is covered-message
+validation proportional to block width" could be answered with a yes that did not cover rendering.
+
+The count now lives in `RenderWalk` (`sources: BTreeMap<BlockId, BTreeSet<MsgId>>`) and is passed to
+`State::check_cover`; the two-argument `Kernel::check_cover` wrapper is gone. `tests/projection_cost.rs`
+brackets `Kernel::render()` as well as `Kernel::projection()` on the same wide-block fixture and
+asserts the same growth ratio. Measured allocations:
+
+| width | projection, cached | projection, per message | render, cached | render, per message |
+| --- | --- | --- | --- | --- |
+| 64 | 35 | 867 | 101 | 920 |
+| 256 | 117 | 11,637 | 331 | 11,806 |
+| 1024 | 447 | 178,623 | 1,251 | 179,253 |
+
+`S51` re-introduces the per-message source set in the renderer and is killed by the two rendering
+bounds (`2 passed; 2 failed`), exactly as `S48` is killed by the validation bounds.
+
+One harness-level lesson came out of this: the allocation counter had been process-wide, and because
+`cargo test` runs these tests in parallel one test could charge another — a run reported 357,429
+allocations at width 1024 instead of 179,253, and the ratio assertion passed on a defective build.
+The counter is thread-local now, and each measurement runs on its own thread's count alone.

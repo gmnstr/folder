@@ -131,7 +131,7 @@ predicate, `src/kernel.rs:417-435`):
   withdraws coverage while every message keeps its own disposition; a commit may
   not *create* a coverless block (`Defect::UncoveredBlock`);
 * a cover names an active block of this epoch that transitively represents the
-  message (existing `check_cover`, `src/kernel.rs:456-470`).
+  message (`check_cover`, `src/kernel.rs:1699-1718`, sharing one cached source set per block).
 
 ### D4 — Nested folds are declared, not inferred
 
@@ -465,9 +465,9 @@ the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
 Suite: 37 lib + 64 conformance + 28 lifecycle + 11 findings + 29 slice + 50 store +
-2 process-abort + 1 tail-memory + 2 projection-cost = 224 tests, plus one `compile_fail`
+2 process-abort + 1 tail-memory + 4 projection-cost = 226 tests, plus one `compile_fail`
 doctest guarding
-`identity::adopt`, so `cargo test` reports 225 runs; 111/111 mutants killed (`mutants.sh`,
+`identity::adopt`, so `cargo test` reports 227 runs; 112/112 mutants killed (`mutants.sh`,
 evidence in `MUTATION-EVIDENCE.log`) — 61 kernel mutants, 47 file-backed-store mutants and
 three adapter mutants driven through `demo/codex-live/checks/lifecycle.ts`.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
