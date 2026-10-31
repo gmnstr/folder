@@ -424,15 +424,18 @@ and a replacement containing `|` broke `sed`'s own delimiter, so the mutation si
 not apply while the run still printed a passing summary. The escaper now covers `|` as well
 as `&` and `\`, and the filter takes `[a-z0-9_:]`.
 
-A review of the harness as an instrument added three more, all fixed before the recorded
+A review of the harness as an instrument added four more, all fixed before the recorded
 run. The pristine baseline was re-copied from `src/` at every start, so a run interrupted
 mid-mutant seeded its own mutation as the next run's baseline; it is now seeded once,
-restored from thereafter, and `src/` is compared against `HEAD` before any mutant runs, with
-a refusal and non-zero exit if they differ. The verdict was keyed on the caught-by name
-list, so a failing test whose name fell outside the filter's charset printed as a survivor;
-it is now keyed on the suites' reported failure count, and the name list is attribution
-only. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now a
-non-zero exit, because a run that cannot put the tree back is not evidence for anything.
+restored from thereafter, and `src/` is compared against `HEAD` on all three sides —
+worktree, index and untracked files, so a staged mutation is refused as well as an
+unstaged one — with a refusal and non-zero exit if they differ. The verdict was keyed on
+the caught-by name list, so a failing test whose name fell outside the filter's charset
+printed as a survivor; it is now keyed on the suites' reported failure count, and the name
+list is attribution only. A test binary that aborts emits no `test result:` line at all, so
+a non-zero cargo exit also counts as a kill, which is how an abort is told apart from a
+survivor. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now
+a non-zero exit, because a run that cannot put the tree back is not evidence for anything.
 The recorded log is generated with the log path outside the checkout, so its `TREE` block
 names a clean tree at the commit it was run against.
 

@@ -30,7 +30,12 @@ if [ -d "$PRISTINE" ]; then
 else
   cp -a src "$PRISTINE"
 fi
-if ! git diff --quiet -- src 2>/dev/null || [ -n "$(git ls-files -o --exclude-standard -- src)" ]; then
+# The baseline must be the committed source on all three sides: worktree vs index,
+# index vs HEAD, and no untracked files under src/. A staged mutation is as wrong a
+# baseline as an unstaged one, and `git diff` alone would not see it.
+if ! git diff --quiet -- src 2>/dev/null \
+  || ! git diff --quiet --cached HEAD -- src 2>/dev/null \
+  || [ -n "$(git ls-files -o --exclude-standard -- src)" ]; then
   echo "refusing: src/ does not match HEAD after seeding $PRISTINE" >&2
   exit 1
 fi
@@ -78,8 +83,9 @@ run_mutant() { # name file marker replacement [test targets]
   esc=${esc//&/\\&}
   esc=${esc//|/\\|}
   sed -i "${line}s|.*|${esc}|" "src/${file}"
-  local out
+  local out status
   out=$(cargo test $targets --no-fail-fast 2>&1)
+  status=$?
   if echo "$out" | grep -q "could not compile\|^error\[E"; then
     echo "MUTANT $name: did not compile"
     echo "$out" | grep -E "^error" | head -3
@@ -87,21 +93,25 @@ run_mutant() { # name file marker replacement [test targets]
   fi
   # The first line that reports a failure names the suite that caught it; on a
   # survivor every line says zero, so the last one is as good as any.
-  # The verdict is keyed on the failure counts the suites report, not on the name
-  # list: a failing test whose name falls outside the charset below would
-  # otherwise be printed as a survivor.
+  # The verdict is keyed on the failure counts the suites report and on cargo's own
+  # exit status, not on the name list: a failing test whose name falls outside the
+  # charset below would otherwise print as a survivor, and a binary that aborts
+  # emits no result line at all.
   local summary failed count
   summary=$(echo "$out" | grep "^test result:" | grep -v " 0 failed" | head -1 | sed 's/^test result: //')
   [ -z "$summary" ] && summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
   summary=$(echo "$summary" | sed 's/^FAILED\. //; s/^ok\. //')
   count=$(echo "$out" | grep "^test result:" | grep -oE '[0-9]+ failed' | awk '{s+=$1} END{print s+0}')
   failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z0-9_:]+$' | sed 's/^    //' | sort -u | paste -sd, -)
-  if [ "${count:-0}" -gt 0 ]; then
+  if [ "${count:-0}" -gt 0 ] || [ "${status:-0}" -ne 0 ]; then
     echo "MUTANT $name -> FAILED. ${summary}"
   else
     echo "MUTANT $name -> SURVIVED. ${summary}"
   fi
   echo "  caught by: ${failed:-<none>}"
+  if [ "${status:-0}" -ne 0 ] && [ -z "$failed" ]; then
+    echo "  cargo exited ${status} without naming a failing test"
+  fi
 }
 
 # --- kernel.rs: binding, identity, acceptance ---------------------------------

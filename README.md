@@ -165,11 +165,13 @@ aborts loudly if a marker is missing or matches more than one line, and escapes
 `&`, `\` and `|` in replacements, so a source shift or a sed metacharacter cannot
 turn a mutant into a different mutation. The baseline it restores from is the
 committed source: the pristine copy is seeded once, reused after that (so an
-interrupted run cannot seed its own mutation as the next baseline), and `src/` is
-checked against `HEAD` before any mutant runs. A mutant counts as killed when a
-suite reports a non-zero failure count — the list of catching tests is printed for
+interrupted run cannot seed its own mutation as the next baseline), and `src/` must
+match `HEAD` on three sides — worktree, index and absence of untracked files — or the
+run refuses to start. A mutant counts as killed when a suite reports a non-zero
+failure count or cargo exits non-zero; the list of catching tests is printed for
 attribution but never decides the verdict. The harness edits and restores `src/` in
-place — run it in a scratch copy of the crate.
+place, so run it in a clean checkout of the crate — a copy without git history is
+refused rather than measured.
 
 A kill log is evidence only for the tree it was produced from, so the harness
 prints the branch, head commit and digests of the index, the working tree and the
