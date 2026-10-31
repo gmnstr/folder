@@ -7,7 +7,7 @@ use acp_txn::history::{Authored, GroupError, History};
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, HostError, Kind, Log, RecoverError};
 use acp_txn::kernel::{
-    AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, Kernel, OmitReason, Op, Prepared,
+    AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
     Accounted, BlockStatus, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation,
     Retirement, State, View, ViewError,
 };
@@ -45,6 +45,19 @@ fn fold(view: &View, ids: &[MsgId], children: Vec<BlockId>, summary: &str) -> Op
         children,
         summary: summary.to_string(),
         tier: 1,
+    }
+}
+
+/// The same fold selected by explicit range endpoints.
+fn range_op(view: &View, start: usize, end: usize, summary: &str, tier: u8) -> Op {
+    Op::FoldRange {
+        range: FoldRange {
+            start: view.msg_ref_at(start).expect("start ref").into(),
+            end: view.msg_ref_at(end).expect("end ref").into(),
+        },
+        children: vec![],
+        summary: summary.to_string(),
+        tier,
     }
 }
 
@@ -666,6 +679,92 @@ fn invalidating_a_consuming_parent_drops_the_retired_child_that_names_it() {
         "reconciliation must never leave a state the recovery path would refuse: {:?}",
         k.state().validate_provenance()
     );
+}
+
+#[test]
+fn a_range_fold_refuses_a_parent_below_its_child_tier() {
+    // Discriminates: the explicit-list form checks the child's tier and the range
+    // form did not, so a range could bury a tier-2 block under a tier-1 parent and
+    // reach only the provenance `debug_assert!` that a release build skips.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+
+    let view0 = host.kernel.issue_view(&h).unwrap();
+    let inner_op = range_op(host.kernel.view(view0).unwrap(), 1, 2, "inner", 2);
+    let inner_covered: Vec<MsgId> = h.items()[1..=2].iter().map(|m| m.id).collect();
+    let p0 = host
+        .kernel
+        .prepare(&h, def(1, view0, vec![inner_op], cover_with(&h, &inner_covered)))
+        .unwrap();
+    let inner = match host.kernel.accept(&h, &p0).unwrap() {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
+
+    let view = host.kernel.issue_view(&h).unwrap();
+    let mut outer = range_op(host.kernel.view(view).unwrap(), 0, 3, "outer", 1);
+    if let Op::FoldRange { children, .. } = &mut outer {
+        children.push(inner);
+    }
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| match i {
+            0 | 3 => Disposition::cover(m.id, 0),
+            1 | 2 => Disposition::carry(m.id),
+            _ => Disposition::retain(m.id),
+        })
+        .collect();
+    let err = host.kernel.prepare(&h, def(2, view, vec![outer], dispositions)).unwrap_err();
+    assert_eq!(
+        err,
+        Fault::Defect(Defect::TierBelowChild { op: 0, child: inner, tier: 1, child_tier: 2 }),
+        "a range parent must be at least as high as every child it consumes"
+    );
+}
+
+#[test]
+fn a_restore_before_a_range_shifts_the_cover_ordinal() {
+    // Discriminates: `cover` indexes the block-producing ops of the proposal, while
+    // range coverage compared it with the index among *all* ops. A restore ahead of
+    // the range therefore shifted every cover by one and a valid batch was rejected.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+
+    let view0 = host.kernel.issue_view(&h).unwrap();
+    let first = range_op(host.kernel.view(view0).unwrap(), 0, 1, "first pair", 1);
+    let first_covered: Vec<MsgId> = h.items()[0..=1].iter().map(|m| m.id).collect();
+    let p0 = host
+        .kernel
+        .prepare(&h, def(1, view0, vec![first], cover_with(&h, &first_covered)))
+        .unwrap();
+    let block = match host.kernel.accept(&h, &p0).unwrap() {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
+
+    let view = host.kernel.issue_view(&h).unwrap();
+    let restore = Op::Restore { block: host.kernel.block_ref(block).expect("live block") };
+    let second = range_op(host.kernel.view(view).unwrap(), 2, 3, "tail pair", 1);
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| match i {
+            0 | 1 => Disposition::carry(m.id),
+            2 | 3 => Disposition::cover(m.id, 0),
+            _ => Disposition::retain(m.id),
+        })
+        .collect();
+    let p = host
+        .kernel
+        .prepare(&h, def(2, view, vec![restore, second], dispositions))
+        .expect("the range is block-producing op 0 even though it is op 1");
+    match host.kernel.accept(&h, &p).unwrap() {
+        AcceptOutcome::Committed { blocks, .. } => assert_eq!(blocks.len(), 1),
+        other => panic!("expected a commit, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1517,11 +1616,12 @@ fn a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing() {
 
 #[test]
 fn documented_boundary_cross_store_refs_collide_without_a_store_id() {
-    // Two stores initialised from identical bytes. Identity is (epoch, view,
-    // message) plus content and carries no store component, so the same reference
-    // is structurally valid in both. Isolating stores, imports, or rollbacks needs
-    // a durable StoreId folded into every epoch/view id, which this prototype
-    // deliberately does not model (see REPORT.md, limits).
+    // Two stores initialised from identical bytes through the *default* identity:
+    // `Kernel::new` fixes StoreId(0)/Incarnation(0), so both sides issue equal
+    // references even though every reference now carries a store id and
+    // `check_scope` would refuse a mismatched one. Deriving a store id from the
+    // durable bytes is what this prototype deliberately does not model (see
+    // REPORT.md limits and docs/store-identity-and-view-fencing.md).
     let h_a = hist(3);
     let h_b = hist(3);
     let mut k_a = Kernel::new(&h_a);

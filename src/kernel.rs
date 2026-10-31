@@ -592,15 +592,13 @@ impl Kernel {
     /// A caller that builds a kernel straight from a log skips the fence that makes
     /// a dead lifetime's capabilities dead.
     pub fn from_state(mut state: State) -> Result<Kernel, Fault> {
-        state.validate_provenance().map_err(Fault::Defect)?;
+        state.check_recoverable()?;
         state.next_block = state.next_block.max(state.blocks.keys().map(|b| b.0 + 1).max().unwrap_or(1));
         state.next_view = state
             .next_view
             .max(state.views.keys().map(|v| v.0 + 1).max().unwrap_or(0))
             .max(state.rendered.keys().map(|v| v.0 + 1).max().unwrap_or(0));
-        let kernel = Kernel { store: state.store, incarnation: state.incarnation, state };
-        kernel.check_accounting_state().map_err(Fault::Projection)?;
-        Ok(kernel)
+        Ok(Kernel { store: state.store, incarnation: state.incarnation, state })
     }
 
     /// Load-time check of the accepted projection: internal consistency *and* the
@@ -610,57 +608,20 @@ impl Kernel {
     /// message outside the committed binding, or a contradictory entry is never
     /// legal — a durable record that could not have been accepted proves damage.
     fn check_accounting_state(&self) -> Result<(), ProjectionError> {
-        let bound: BTreeSet<MsgId> = self.state.binding.items.iter().map(|m| m.id).collect();
-        for (msg, accounted) in &self.state.accounting {
-            if !bound.contains(msg) {
-                return Err(ProjectionError::UnboundAccounting { msg: *msg });
-            }
-            Self::check_disposition(*msg, accounted)?;
-            if let Some(block) = accounted.cover {
-                self.check_cover(*msg, block)?;
-            }
-        }
-        // A block that no disposition covers any more is inert rather than
-        // contradictory: an explicit retain withdraws coverage by design, and the
-        // material is still accounted for verbatim. Losing *content* is impossible
-        // here because every bound message carries its own disposition.
-        Ok(())
+        self.state.check_accounting_state()
     }
 
     /// One entry on its own: the same contradiction and emptiness rules that apply
     /// when a disposition arrives, so a forged payload cannot hold a projection
     /// that acceptance would have refused.
     fn check_disposition(msg: MsgId, accounted: &Accounted) -> Result<(), ProjectionError> {
-        if accounted.retain && accounted.omit.is_some() {
-            return Err(ProjectionError::Contradictory(msg));
-        }
-        if accounted.cover.is_some() && accounted.omit.is_some() {
-            return Err(ProjectionError::Contradictory(msg));
-        }
-        if !accounted.retain && accounted.cover.is_none() && accounted.omit.is_none() {
-            return Err(ProjectionError::Unaccounted(msg));
-        }
-        if accounted.omit == Some(OmitReason::Unspecified) {
-            return Err(ProjectionError::OmittedWithoutReason(msg));
-        }
-        Ok(())
+        State::check_disposition(msg, accounted)
     }
 
     /// A cover must name a block of this epoch that transitively represents the
     /// message; anything else is a claim the commit could not have produced.
     fn check_cover(&self, msg: MsgId, block: BlockId) -> Result<(), ProjectionError> {
-        match self.state.blocks.get(&block) {
-            None => return Err(ProjectionError::DanglingCover { msg, block }),
-            Some(b) if b.epoch != self.state.epoch => {
-                return Err(ProjectionError::DanglingCover { msg, block })
-            }
-            Some(b) if !b.is_active() => return Err(ProjectionError::CoverOnRetiredBlock { msg, block }),
-            Some(_) => {}
-        }
-        if !self.transitive_sources(block).contains(&msg) {
-            return Err(ProjectionError::CoverNotInBlock { msg, block });
-        }
-        Ok(())
+        self.state.check_cover(msg, block)
     }
 
     /// The current accepted projection, reconstructed from committed state: one
@@ -1591,19 +1552,7 @@ impl Kernel {
     }
 
     pub fn transitive_sources(&self, id: BlockId) -> BTreeSet<MsgId> {
-        let mut out = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![id];
-        while let Some(b) = stack.pop() {
-            if !seen.insert(b) {
-                continue;
-            }
-            if let Some(blk) = self.state.blocks.get(&b) {
-                out.extend(blk.sources.iter().map(|s| s.id));
-                stack.extend(blk.children.iter().copied());
-            }
-        }
-        out
+        self.state.transitive_sources(id)
     }
 
     /// The inclusive order-token span a block represents, transitively. `None`
@@ -1643,6 +1592,93 @@ impl State {
             check_retirement_status(*id, b, &self.blocks)?;
         }
         check_acyclic(&self.blocks)
+    }
+
+    /// Every structural check recovery performs on a state it reads back:
+    /// provenance, then the projection invariants acceptance guarantees.
+    ///
+    /// Gaps are legal — a rewrite can invalidate coverage and demand fresh
+    /// planning — but a dangling cover, a cover by a block that does not represent
+    /// the message, a disposition outside the committed binding, or a contradictory
+    /// entry is never legal. A record that could not have been accepted proves
+    /// damage, and a state refused here is refused on recovery too, because both
+    /// paths run this one function.
+    pub fn check_recoverable(&self) -> Result<(), Fault> {
+        self.validate_provenance().map_err(Fault::Defect)?;
+        self.check_accounting_state().map_err(Fault::Projection)
+    }
+
+    /// Load-time check of the accepted projection: internal consistency *and* the
+    /// same coverage predicate acceptance applies.
+    fn check_accounting_state(&self) -> Result<(), ProjectionError> {
+        let bound: BTreeSet<MsgId> = self.binding.items.iter().map(|m| m.id).collect();
+        for (msg, accounted) in &self.accounting {
+            if !bound.contains(msg) {
+                return Err(ProjectionError::UnboundAccounting { msg: *msg });
+            }
+            Self::check_disposition(*msg, accounted)?;
+            if let Some(block) = accounted.cover {
+                self.check_cover(*msg, block)?;
+            }
+        }
+        // A block that no disposition covers any more is inert rather than
+        // contradictory: an explicit retain withdraws coverage by design, and the
+        // material is still accounted for verbatim. Losing *content* is impossible
+        // here because every bound message carries its own disposition.
+        Ok(())
+    }
+
+    /// One entry on its own: the same contradiction and emptiness rules that apply
+    /// when a disposition arrives, so a forged payload cannot hold a projection
+    /// that acceptance would have refused.
+    fn check_disposition(msg: MsgId, accounted: &Accounted) -> Result<(), ProjectionError> {
+        if accounted.retain && accounted.omit.is_some() {
+            return Err(ProjectionError::Contradictory(msg));
+        }
+        if accounted.cover.is_some() && accounted.omit.is_some() {
+            return Err(ProjectionError::Contradictory(msg));
+        }
+        if !accounted.retain && accounted.cover.is_none() && accounted.omit.is_none() {
+            return Err(ProjectionError::Unaccounted(msg));
+        }
+        if accounted.omit == Some(OmitReason::Unspecified) {
+            return Err(ProjectionError::OmittedWithoutReason(msg));
+        }
+        Ok(())
+    }
+
+    /// A cover must name a block of this epoch that transitively represents the
+    /// message; anything else is a claim the commit could not have produced.
+    fn check_cover(&self, msg: MsgId, block: BlockId) -> Result<(), ProjectionError> {
+        match self.blocks.get(&block) {
+            None => return Err(ProjectionError::DanglingCover { msg, block }),
+            Some(b) if b.epoch != self.epoch => {
+                return Err(ProjectionError::DanglingCover { msg, block })
+            }
+            Some(b) if !b.is_active() => return Err(ProjectionError::CoverOnRetiredBlock { msg, block }),
+            Some(_) => {}
+        }
+        if !self.transitive_sources(block).contains(&msg) {
+            return Err(ProjectionError::CoverNotInBlock { msg, block });
+        }
+        Ok(())
+    }
+
+    /// Every source a block represents, following child edges.
+    pub fn transitive_sources(&self, id: BlockId) -> BTreeSet<MsgId> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            if let Some(blk) = self.blocks.get(&b) {
+                out.extend(blk.sources.iter().map(|s| s.id));
+                stack.extend(blk.children.iter().copied());
+            }
+        }
+        out
     }
 }
 

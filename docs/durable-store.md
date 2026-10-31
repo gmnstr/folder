@@ -125,12 +125,18 @@ in-memory kernel at the previous state.
 
 The gate also refuses a state recovery would reject: before appending, both recorders —
 `DurableHost::durably_record` here and `Host::durably_record` over the in-memory log — call the
-same `journal::check_candidate`, which runs `State::validate_provenance` and returns `DurabilityError::InvalidState(Fault::Defect(..))` when the
-block graph is incoherent (`check_block_shape`, `check_retirement_status`, `check_acyclic`). Recovery
-validates every state it reads back, and the journal is the only copy that survives a process, so a
-state refused on the way in must be refused on the way out — otherwise the host records a journal it
-can never open again. One function serves both paths so a second recorder cannot drift from the first. This is deliberately fail-closed rather than a repair: the gate reports the
-candidate it was handed and writes nothing rather than guessing which blocks to drop.
+same `journal::check_candidate`, which runs `State::check_recoverable` and returns
+`DurabilityError::InvalidState(Fault::..)` when the state is one `Kernel::from_state` would refuse.
+That is two predicates, not one: `State::validate_provenance` for the block graph
+(`check_block_shape`, `check_retirement_status`, `check_acyclic`) and the projection invariants
+acceptance applies (`UnboundAccounting`, `Contradictory`, `Unaccounted`, `OmittedWithoutReason`,
+`DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`). An empty accounting map stays legal —
+after an invalidating rewrite the projection is a declared gap, and a re-projection is what fills
+it. Recovery validates every state it reads back, and the journal is the only copy that survives a
+process, so a state refused on the way in must be refused on the way out — otherwise the host
+records a journal it can never open again. One function serves both paths so a second recorder
+cannot drift from the first. This is deliberately fail-closed rather than a repair: the gate
+reports the candidate it was handed and writes nothing rather than guessing which blocks to drop.
 
 Bootstrap is the one write that does not pass the gate, and it does not need to: the state it
 records is constructed by the kernel from a fresh history rather than handed in by a caller, so the
@@ -399,11 +405,13 @@ EPERM on the vault host). They must not be cited as measured.
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 44 mutants (`S1`–`S44`) cover the codec's
+guard at a time and requires the store suites to fail: 45 mutants (`S1`–`S45`) cover the codec's
 canonicality rules, the preamble and frame checks, the append protocol and its rollback, the
 recovery classification, the checkpoint replacement, the one-pass sink's pairing rules, the floor
-and the provenance gate both recorders share. The catching test for each is listed in `README.md`
-and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 44 are killed.
+and the recovery-compatible validity gate both recorders share — provenance and, since the first
+whole-artifact review, the projection invariants as well (`S45`). The catching test for each is
+listed in `README.md` and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 45 are
+killed.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
 worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both

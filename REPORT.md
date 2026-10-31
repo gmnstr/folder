@@ -3,11 +3,11 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 215 executable tests (36 library + 61 conformance + 28
-reversible-lifecycle + 11 finding reproductions + 29 compression slice + 47
+Evidence depth: 219 executable tests (37 library + 63 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice + 48
 file-backed store + 2 process-abort durability + 1 tail-memory bound) plus one
-`compile_fail` doctest — 216 test runs in total — and 104/104 killed mutants (57
-kernel mutants, 44 file-backed-store mutants and three adapter mutants run against
+`compile_fail` doctest — 220 test runs in total — and 107/107 killed mutants (59
+kernel mutants, 45 file-backed-store mutants and three adapter mutants run against
 the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -461,7 +461,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 104 mutants, 104 killed, 0 survivors, 0 compile failures (57 kernel, 44 store, 3
+Result: 107 mutants, 107 killed, 0 survivors, 0 compile failures (59 kernel, 45 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from.
 
@@ -700,3 +700,53 @@ pinned on both paths rather than by accident.
 The first review of this round found the in-memory recorder missing that gate. It is now one function,
 `journal::check_candidate`, called by both recorders, and the unit test
 `the_in_memory_host_refuses_a_state_recovery_would_reject` covers the path that has no filesystem behind it.
+
+## 14. What the whole-artifact review found, and what closed it
+
+The first review of the complete artifact (`f7c288a`, 350 files, blind, `openai/gpt-6.1-sol#low`)
+returned **FAIL — four findings**. Two were behavioural, one was a soundness gap in the durability
+boundary that §13 had claimed closed, and one was documentation drift. All four are fixed and each
+behavioural one has a test that fails against `f7c288a` itself, so the finding is reproduced rather
+than merely believed.
+
+**FR-1 (High), the gate was weaker than recovery.** `journal::check_candidate` called
+`State::validate_provenance` only, while `Kernel::from_state` also ran the projection invariants
+(`check_accounting_state`: `UnboundAccounting`, `Contradictory`, `Unaccounted`,
+`OmittedWithoutReason`, `DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`). A caller-supplied
+next-revision candidate with an intact block graph and a dangling cover was therefore appended and
+then refused on recovery — exactly the persist-then-refuse failure the gate exists to prevent, and a
+direct contradiction of §13's sentence "the gate also refuses a state recovery would reject". The
+repair is not a second check beside the first: `State::check_recoverable` now holds both predicates
+(`validate_provenance` then `check_accounting_state`), `Kernel::from_state` calls it, and
+`check_candidate` calls it, so the write side and the read side run one function and cannot drift.
+A legal post-rewrite gap stays legal — an empty accounting map is a declared gap, not damage — which
+the third assertion of `the_durability_gate_refuses_a_projection_recovery_would_reject` pins.
+`S45` removes the projection half and is caught by both recorders' tests.
+
+**FR-2 (Medium), the range spelling skipped the tier guard.** `expand_range` never called
+`check_tier_above_children`, which the list spelling calls, so a `FoldRange` parent could consume a
+higher-tier child. `Kernel::accept` only `debug_assert!`s provenance, so a release build could accept
+it and then the durable recorder would refuse the result. The range now applies the same guard.
+`a_range_fold_refuses_a_parent_below_its_child_tier` fails at `f7c288a` by *preparing successfully*
+(`called Result::unwrap_err() on an Ok value`), and `M58` removes the guard.
+
+**FR-3 (Medium), the cover ordinal used the wrong index.** `Disposition.cover` indexes the
+block-producing ops of the proposal, but `check_range_coverage` compared it with the ordinal among
+all ops, so any non-producing op before a range — a `Restore`, an `Unfold`, a `Refold` — shifted
+every cover by one and the valid batch was rejected. The check now takes the pending-block index
+separately and keeps the op ordinal for diagnostics. `a_restore_before_a_range_shifts_the_cover_ordinal`
+fails at `f7c288a` with `Range { op: 1, err: NotContiguous { at: MsgId(3) } }` on a batch that is
+correct, and `M59` restores the confusion.
+
+**FR-4 (Medium), the documents contradicted the code.** Four current-facing claims were false:
+`README.md` said "no filesystem code" while `src/store/` writes and syncs real files; the "Explicit
+limits" bullet said references carry "no store component" while every `MsgRef`, `BlockRef` and
+`RenderView` carries `store` and `incarnation` and `Kernel::check_scope` refuses a foreign one with
+`RefError::WrongStore`; `docs/kernel-v2-contract.md` required every active block to have a cover
+while its own projection rules permit inert coverless blocks after an explicit retain; and its
+residual section still listed compaction as unavailable while `Journal::compact` implements it. All
+four are reconciled in place, and the residual that does remain is stated as what it is: the store
+identity is *carried but not derived*, so `Kernel::new`'s fixed `StoreId(0)`/`Incarnation(0)` still
+makes two stores bootstrapped through the default collide. Historical records — `docs/assessment.md`,
+`docs/store-identity-and-view-fencing.md`, this report's earlier rounds — keep their dated claims and
+are marked as records, not current guarantees.

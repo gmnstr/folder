@@ -206,9 +206,10 @@ impl Kernel {
         self.check_span_blocks(oi, start, end, children)?;
         let ids: Vec<MsgId> = span.iter().map(|m| m.id).collect();
         self.check_overlap(oi, &ids, children)?;
-        check_range_coverage(oi, &span, dispositions, children, self)?;
+        check_range_coverage(oi, index, &span, dispositions, children, self)?;
         check_range_summary(oi, summary, &span)?;
         self.check_children(oi, children, index, consumed)?;
+        self.check_tier_above_children(oi, children, tier)?;
         let items: Vec<ViewItem> = span.iter().map(|m| ViewItem::of(m)).collect();
         Ok(PendingBlock {
             epoch: history.epoch(),
@@ -451,8 +452,12 @@ struct RenderPlan {
 /// The span must name every message it folds: either one `cover` disposition for
 /// this op, or a carried disposition whose accepted cover is a block this op
 /// consumes. Skipping a message here would fold text the caller never named.
+///
+/// `oi` is the operation ordinal and only labels diagnostics; `cover` indexes the
+/// block-producing operations, so the block this op will become is `produced`.
 fn check_range_coverage(
     oi: usize,
+    produced: usize,
     span: &[&Message],
     dispositions: &[Disposition],
     children: &[BlockId],
@@ -466,7 +471,7 @@ fn check_range_coverage(
             if d.carry {
                 return kernel.state.accounting.get(&m.id).and_then(|a| a.cover).map(|b| children.contains(&b)).unwrap_or(false);
             }
-            d.cover == Some(oi)
+            d.cover == Some(produced)
         });
         if !named {
             return Err(Fault::Range { op: oi, err: RangeError::NotContiguous { at: m.id } });

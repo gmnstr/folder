@@ -126,7 +126,10 @@ Invariants (checked at acceptance *and* at load, like every other projection
 predicate, `src/kernel.rs:417-435`):
 
 * one message has at most one cover (structural: one map entry);
-* an active block has at least one cover, a retired block has none;
+* a retired block has none, and an active block may have none — a coverless
+  active block is inert, never rendered (I2 below), because an explicit `retain`
+  withdraws coverage while every message keeps its own disposition; a commit may
+  not *create* a coverless block (`Defect::UncoveredBlock`);
 * a cover names an active block of this epoch that transitively represents the
   message (existing `check_cover`, `src/kernel.rs:456-470`).
 
@@ -340,11 +343,13 @@ the state machine; `journal.rs` uses it.
 1. **Durability is now file-backed, with named limits.** `src/store/` writes the
    typed log to a real file: versioned preamble, CRC-framed payload/commit
    records, a canonical byte codec for `State`, `sync_data` between payload and
-   commit, and an optional atomically replaced rollback floor. It does not
-   provide authentication (CRC-32 is integrity), compaction, a cross-process
-   lock or any proof about device flush behaviour or torn sectors; it assumes
-   one writer and one filesystem. Ordering claims that rest on call order rather
-   than measurement are listed in `docs/durable-store.md` §6.3.
+   commit, an optional atomically replaced rollback floor, and checkpoint
+   replacement (`Journal::compact`, `docs/durable-store.md` §4.1). It does not
+   provide authentication (CRC-32 is integrity), automatic or scheduled
+   compaction, segment rotation, a cross-process lock or any proof about device
+   flush behaviour or torn sectors; it assumes one writer and one filesystem.
+   Ordering claims that rest on call order rather than measurement are listed in
+   `docs/durable-store.md` §6.3.
 2. **One-shot nested folds** are two commits (D5 residual).
 3. **`render` is O(history)** and allocates every string; the render view is a
    snapshot, not a cache.
@@ -459,10 +464,10 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 36 lib + 61 conformance + 28 lifecycle + 11 findings + 29 slice + 47 store +
-2 process-abort + 1 tail-memory = 215 tests, plus one `compile_fail` doctest guarding
-`identity::adopt`, so `cargo test` reports 216 runs; 104/104 mutants killed (`mutants.sh`, evidence in
-`MUTATION-EVIDENCE.log`) — 57 kernel mutants, 44 file-backed-store mutants and three
+Suite: 37 lib + 63 conformance + 28 lifecycle + 11 findings + 29 slice + 48 store +
+2 process-abort + 1 tail-memory = 219 tests, plus one `compile_fail` doctest guarding
+`identity::adopt`, so `cargo test` reports 220 runs; 107/107 mutants killed (`mutants.sh`, evidence in
+`MUTATION-EVIDENCE.log`) — 59 kernel mutants, 45 file-backed-store mutants and three
 adapter mutants driven through `demo/codex-live/checks/lifecycle.ts`.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
 `366c7fe` and passes here.

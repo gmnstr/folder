@@ -255,6 +255,14 @@ run_mutant "M57-a-retired-child-survives-the-consumer-that-retired-it" kernel.rs
   '            if dropped.contains(&parent) || !self.state.blocks.contains_key(&parent) {' \
   '            if false {'
 
+run_mutant "M58-a-range-fold-skips-the-child-tier-guard" kernel/fold.rs \
+  '        self.check_tier_above_children(oi, children, tier)?;' \
+  '        let _ = (oi, children, tier);'
+
+run_mutant "M59-a-range-cover-is-indexed-by-the-op-ordinal" kernel/fold.rs \
+  '            d.cover == Some(produced)' \
+  '            d.cover == Some(oi)'
+
 # --- store/codec.rs: canonical encoding, untrusted lengths, total decode ------
 CODEC=store/codec.rs
 STREAM=store/stream.rs
@@ -373,11 +381,14 @@ run_mutant "S42-an-append-writes-past-a-pending-directory-sync" $FILE \
   '        if !self.dir_sync_pending {' '        if true {' "$STORE_TESTS"
 
 run_mutant "S43-the-durability-gate-writes-a-state-recovery-would-refuse" journal.rs \
-  '    let provenance = candidate.validate_provenance();' \
-  '    let provenance: Result<(), crate::kernel::Defect> = Ok(());' "$STORE_TESTS"
+  '    candidate.check_recoverable().map_err(DurabilityError::InvalidState)' \
+  '    let _ = candidate; Ok(())' "$STORE_TESTS"
 run_mutant "S44-the-in-memory-recorder-skips-the-provenance-gate" journal.rs \
   '        check_candidate(candidate)?;' \
-  '        check_candidate(candidate).ok();' "$STORE_TESTS"
+  '        check_candidate(candidate).ok();'
+run_mutant "S45-the-shared-gate-ignores-the-projection-invariants" kernel.rs \
+  '        self.check_accounting_state().map_err(Fault::Projection)' \
+  '        Ok(())' "$STORE_TESTS" "$STORE_TESTS"
 
 # --- one-pass recovery: the sink rules the record list used to hold -----------
 run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \

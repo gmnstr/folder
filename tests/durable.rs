@@ -17,8 +17,8 @@ use acp_txn::history::History;
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, Kind, Log, RecoverError};
 use acp_txn::kernel::{
-    AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FoldRange, Kernel, Op, Prepared, ProposalDef,
-    Reconciliation, Retirement, State,
+    AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
+    ProjectionError, ProposalDef, Reconciliation, Retirement, State,
 };
 use acp_txn::store::crc::{crc32, crc32_pair};
 use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
@@ -1803,6 +1803,65 @@ fn an_invalidating_rewrite_of_a_consumer_drops_the_retired_child_and_recovers() 
     assert_eq!(recovered.kernel.state().blocks.len(), 1);
     assert!(recovered.kernel.state().blocks.contains_key(&again));
     assert_eq!(recovered.kernel.state().accounting.len(), h.items().len());
+}
+
+#[test]
+fn the_durability_gate_refuses_a_projection_recovery_would_reject() {
+    // Discriminates: the gate checked provenance only, while recovery also checks
+    // the projection. A caller-supplied candidate with a dangling cover or a
+    // contradictory entry therefore passed the gate and was written, and the next
+    // process could not open the journal it had acknowledged.
+    let s = Scratch::new("projection-gate");
+    let path = s.path("journal");
+    let h = hist(4);
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let block = fold_once(&mut host, &h, 1, 0, 1, "the pair");
+    assert_eq!(host.journal.last_commit_rev(), Some(CommitRev(1)));
+
+    let dangling = {
+        let mut candidate = host.kernel.state().clone();
+        candidate.commit_rev = CommitRev(candidate.commit_rev.0 + 1);
+        candidate.accounting.get_mut(&MsgId(1)).expect("accounted").cover = Some(BlockId(99));
+        candidate
+    };
+    let before = fs::read(&path).expect("journal bytes");
+    let refused = host.durably_record(&dangling).expect_err("a dangling cover must not be written");
+    assert_eq!(
+        refused,
+        DurableError::NotDurable(DurabilityError::InvalidState(Fault::Projection(
+            ProjectionError::DanglingCover { msg: MsgId(1), block: BlockId(99) }
+        ))),
+        "the gate must apply the check recovery applies"
+    );
+    assert_eq!(fs::read(&path).expect("journal bytes"), before, "a refused state writes nothing");
+
+    let contradictory = {
+        let mut candidate = host.kernel.state().clone();
+        candidate.commit_rev = CommitRev(candidate.commit_rev.0 + 1);
+        let entry = candidate.accounting.get_mut(&MsgId(2)).expect("accounted");
+        entry.retain = true;
+        entry.omit = Some(OmitReason::PolicyBudget);
+        candidate
+    };
+    let refused = host.durably_record(&contradictory).expect_err("a contradictory entry must not be written");
+    assert_eq!(
+        refused,
+        DurableError::NotDurable(DurabilityError::InvalidState(Fault::Projection(
+            ProjectionError::Contradictory(MsgId(2))
+        )))
+    );
+    assert_eq!(fs::read(&path).expect("journal bytes"), before, "a refused state writes nothing");
+
+    // A legal post-rewrite gap is still writable: refusing gaps would make the
+    // re-projection path impossible.
+    let gapped = {
+        let mut candidate = host.kernel.state().clone();
+        candidate.commit_rev = CommitRev(candidate.commit_rev.0 + 1);
+        candidate.accounting.clear();
+        candidate
+    };
+    assert!(host.durably_record(&gapped).is_ok(), "an empty accounting map is a legal gap, not damage");
+    assert!(host.kernel.state().blocks.contains_key(&block));
 }
 
 #[test]

@@ -14,6 +14,14 @@ amendments 13 and 14 in `docs/assessment.md`). This note records what a minimal
 implementation would have to do, at what cost, and why it is a separate round
 rather than a patch to this prototype.
 
+Later note (current code, not the record above): references and views now *do*
+carry `store: StoreId` and `incarnation: Incarnation`, and `Kernel::check_scope`
+refuses a foreign one with `RefError::WrongStore`. The collision below survives
+only because the identity itself is still caller-supplied and defaults to the
+fixed pair `StoreId(0)`/`Incarnation(0)`; nothing derives it from durable bytes.
+The §1 table therefore describes the mechanism that remains, not the reference
+shape that has since changed.
+
 ## 1. What is actually broken today
 
 Both failures are already executable, not hypothetical:

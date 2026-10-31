@@ -5,9 +5,13 @@ context protocol) kernel correctness contract: identity epochs, model-view
 identities, commit revisions, append-safe reference validation, rewrite
 reconciliation/invalidation, and a crash-recoverable host/kernel binding.
 
-`std`-only Rust. No dependencies. No provider delivery and no filesystem code:
-durability is a typed in-memory log that models an ordered append with an atomic
-commit gate. Compression policy, token budgeting, tier growth and retrieval are
+`std`-only Rust. No dependencies. No provider delivery. Durability has two
+spellings over the same typed log: `Host` keeps it in memory and models an
+ordered append with an atomic commit gate, while `DurableHost` in `src/store/`
+writes that same log to a real file — versioned preamble, CRC-framed
+payload/commit records, a canonical byte codec, fsync ordering and checkpoint
+replacement. Both recorders run the same validity gate before a commit becomes
+durable. Compression policy, token budgeting, tier growth and retrieval are
 shipped as pure functions in their own modules, outside the kernel; the kernel
 never calls them.
 
@@ -25,13 +29,13 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `36 passed` in the library
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `37 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
-`src/store/` unit tests), `61 passed` in `tests/conformance.rs`, `28 passed` in
+`src/store/` and `src/journal.rs` unit tests), `63 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `47 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 215 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 216 runs.
+`tests/slice.rs`, `48 passed` in `tests/durable.rs`, `2 passed` in
+`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 219 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 220 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -47,8 +51,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **104/104 mutants killed**, no survivor
-(57 kernel/identity/tier mutants, 44 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **107/107 mutants killed**, no survivor
+(59 kernel/identity/tier mutants, 45 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -109,6 +113,10 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | M53 | a lifetime abandoned one recovery ago is handed back | `a_lifetime_from_an_earlier_recovery_is_not_handed_back` |
 | M54 | the summary generation wraps instead of refusing | `a_block_at_the_refold_limit_is_refused_rather_than_wrapped` |
 | M55 | a payload may wear a lifetime its own ledger never recorded | `a_payload_whose_current_lifetime_is_unrecorded_is_refused` |
+| M56 | a post-reconcile all-retain re-projection is swallowed as a no-op | `an_all_retain_reprojection_after_reconciliation_is_a_commit` |
+| M57 | a retired child survives the consumer that retired it | `invalidating_a_consuming_parent_drops_the_retired_child_that_names_it` |
+| M58 | a range fold skips the child-tier guard | `a_range_fold_refuses_a_parent_below_its_child_tier` |
+| M59 | a range cover is indexed by the op ordinal | `a_restore_before_a_range_shifts_the_cover_ordinal` |
 
 Thirty mutants cover the file-backed store in `src/store/` — the canonical codec,
 the frame and preamble, the append protocol and its rollback, the recovery
@@ -159,6 +167,9 @@ store check has no business being caught by a conformance test:
 | S40 | a small record body's checksum is not verified | `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
 | S41 | compaction accepts a candidate at the durable revision in a different state | `a_checkpoint_of_a_different_state_at_the_same_revision_is_refused` |
 | S42 | an append writes past a pending directory sync | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid`, `an_append_after_a_failed_directory_sync_completes_it_before_writing` |
+| S43 | the durability gate writes a state recovery would refuse | `the_durability_gate_refuses_a_state_that_recovery_would_reject`, `journal::tests::the_in_memory_host_refuses_a_state_recovery_would_reject` |
+| S44 | the in-memory recorder skips the provenance gate | `journal::tests::the_in_memory_host_refuses_a_state_recovery_would_reject` |
+| S45 | the shared gate ignores the projection invariants | `the_durability_gate_refuses_a_projection_recovery_would_reject`, `journal::tests::the_in_memory_host_refuses_a_projection_recovery_would_reject` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
@@ -455,14 +466,19 @@ trusted-assembler surface unchanged).
   commit even though view issuance alone commits nothing.
 - Equality is exact structural equality, not a hash. It detects drift and
   accidental corruption; it is not a defence against a malicious writer.
-- **Single history lineage per kernel.** Identity is `(epoch, view, message)` plus
-  content, with no store component, so two stores initialised from identical bytes
-  issue equal references and a foreign reference validates structurally
+- **Store identity is carried, not derived.** Every message and block reference
+  and every render view carries `store: StoreId` and `incarnation: Incarnation`,
+  and `Kernel::check_scope` refuses a foreign one with `RefError::WrongStore`
+  (`src/kernel.rs:817-821`). What remains open is *provenance of the identity
+  itself*: `Kernel::new` uses the fixed pair `StoreId(0)`/`Incarnation(0)`, and
+  nothing derives a store id from the durable bytes, so two stores bootstrapped
+  through the default issue equal references and validate each other's
   (`documented_boundary_cross_store_refs_collide_without_a_store_id`). Isolating
-  stores, imports, backups or rollbacks requires a durable `StoreId` folded into
-  every epoch and view id; that is not modelled here and must not be assumed.
-  Both open gaps (store identity, view fencing) are evaluated with options,
-  estimates and proposed contract wording in
+  stores, imports, backups or rollbacks therefore requires a caller-supplied
+  identity on both sides — supported through `Kernel::with_identity` and
+  `Host::bootstrap_with`, not enforced by the kernel. View fencing over a live
+  recovery lifetime is the other half of that gap; both are evaluated with
+  options, estimates and proposed contract wording in
   [`docs/store-identity-and-view-fencing.md`](docs/store-identity-and-view-fencing.md).
 - `Host::reconcile` records a rewrite transition durably. A reconciliation attempt
   before a rewrite is a *verdict*, not a durability failure: it returns

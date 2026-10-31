@@ -78,16 +78,16 @@ pub enum HostError {
     NotDurable(DurabilityError),
 }
 
-/// The provenance gate both recorders apply, so a second recorder cannot drift
+/// The validity gate both recorders apply, so a second recorder cannot drift
 /// from the first.
 ///
-/// Recovery validates every state it reads back (`State::validate_provenance`),
-/// and a journal is the only copy that survives a process, so a state recovery
-/// refuses must never become a durable record. Fail-closed: the gate reports the
-/// defect and never repairs the candidate.
+/// Recovery runs `State::check_recoverable` on every state it reads back —
+/// provenance plus the projection invariants acceptance guarantees — and a
+/// journal is the only copy that survives a process, so a state recovery refuses
+/// must never become a durable record. Fail-closed: the gate reports the defect
+/// and never repairs the candidate.
 pub(crate) fn check_candidate(candidate: &State) -> Result<(), DurabilityError> {
-    let provenance = candidate.validate_provenance();
-    provenance.map_err(|defect| DurabilityError::InvalidState(Fault::Defect(defect)))
+    candidate.check_recoverable().map_err(DurabilityError::InvalidState)
 }
 
 impl From<Fault> for HostError {
@@ -474,6 +474,38 @@ mod tests {
             error,
             DurabilityError::InvalidState(Fault::Defect(Defect::LifetimeUnrecorded {
                 incarnation: candidate.incarnation
+            }))
+        );
+        assert_eq!(host.log.last_commit_rev(), before, "the log must not move");
+    }
+
+    /// The gate is the same function recovery runs, so it catches projection
+    /// damage too, not only a broken provenance graph.
+    #[test]
+    fn the_in_memory_host_refuses_a_projection_recovery_would_reject() {
+        use crate::kernel::{Accounted, ProjectionError};
+        use crate::BlockId;
+        let mut h = History::new();
+        h.append("one".to_string());
+        h.append("two".to_string());
+        let mut host = Host::bootstrap(h).expect("bootstrap");
+        let before = host.log.last_commit_rev();
+
+        let mut candidate = host.kernel.state().clone();
+        candidate.commit_rev = CommitRev(candidate.commit_rev.0 + 1);
+        let msg = candidate.binding.items[0].id;
+        candidate
+            .accounting
+            .insert(msg, Accounted { retain: false, cover: Some(BlockId(7)), omit: None });
+
+        let error = host
+            .durably_record(&candidate)
+            .expect_err("a dangling cover is refused on recovery, so it must be refused here");
+        assert_eq!(
+            error,
+            DurabilityError::InvalidState(Fault::Projection(ProjectionError::DanglingCover {
+                msg,
+                block: BlockId(7)
             }))
         );
         assert_eq!(host.log.last_commit_rev(), before, "the log must not move");
