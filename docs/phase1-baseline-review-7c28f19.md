@@ -154,3 +154,57 @@ inventory identifies 106 affected scripts, including 100 not attributable to
 that worker, now mode `755`; prior execute bits are unknown. Read/write bits
 and contents were unchanged. The full inventory is in §8 of the revision
 evidence; no permission restoration was attempted.
+
+## Closure (2026-10-31)
+
+The review proceeded through successive passes, including passes after the
+remediation commit `540188a` (child of the frozen baseline `d2de1e8`). Coverage
+accounting across the passes:
+
+- Pass 1 (`judge.first-review`, pinned fixture): ~15% by lines — `src/identity.rs`,
+  `src/tiers.rs`, both kernel/recovery contracts fully; `src/kernel.rs` partial.
+  Confirmed A2/A3 ordering, equal-tier legality, tier saturation.
+- Pass 2 (coverage completion): `src/store/*` all files, `src/journal.rs` full,
+  `src/kernel.rs` 1-800/860-1339/1785-1967, `tests/findings.rs` full. No Defect.
+- Passes 3–4 (test delta + assertions): `tests/conformance.rs` precedence matrix,
+  `tests/findings.rs`, contract row mapping; produced the REVISE round that
+  landed in `540188a`.
+- Pass 5 (C3 focus): confirmed the C3 retrieval gap that drove the remediation.
+- Pass 6a (durable/durable_crash, 1-1942/1-244): no contradiction; S49 dir-sync
+  claim confirmed against code, mutant record and `CompactDirSync` test.
+- Pass 6b (lifecycle/slice/conformance 1250+/projection_cost/tail_memory/demos):
+  no Defect.
+- Final gap pass: `src/kernel.rs:1520-1584`, `src/retrieval.rs` mapping
+  (`kernel-v2-contract.md:455` ↔ test at `src/retrieval.rs:192`, discriminating),
+  journal/file-backed sync ordering vs `durable-store.md` §4/§4.1 — consistent.
+
+The C3 test-coverage gap was identified as Medium and remediated in `540188a`;
+the subsequent scoped passes reported no outstanding Defect-, High- or
+Medium-class findings. Baseline verdict: **PASS with the limitations below**;
+this is not a production-readiness or complete blind-review claim. Test outcomes on
+`540188a` were verified by a clean CT 104 run (232 runs, 0 failed); the tracked
+tree was verified equal to the commit. slop-gate 0.7.4 was additionally run as
+supplementary structural evidence (baseline index clean; one Low `near_clone`
+in test scaffolding on the remediation delta).
+
+Residual Low findings at closure, deferred to a follow-up slice (none blocked
+this baseline):
+
+1. The new C3 test is one-sided — no unrestored-absence assertion (optional
+   strengthening; C3 as written does not require it).
+2. `tests/projection_cost.rs` and `tests/tail_memory.rs` have no §6 rows
+   (traceability gap only).
+3. near-clone test-scaffolding duplication flagged by slop-gate
+   (`tests/lifecycle.rs:174` vs `:360`).
+4. Evidence-citation staleness: `docs/evidence/2026-10-31-ct104-baseline-7c28f19-cargo-test.log`
+   cites `7c28f19`; the `540188a` suite was verified separately.
+5. Doc clarity: §6 row `kernel-v2-contract.md:455` names its test without a
+   runnable path; in-memory `src/journal.rs` is easy to mistake for the store.
+
+Limitations carried forward: the review could not be fully blind (the kernel
+contract embeds prior review history); reviewers did not execute Rust; this is
+a synthesis of scoped passes, not a single complete blind whole-artifact review;
+`durable-store.md` §5 recovery and the full S-claim-to-mutant mapping were not
+cross-checked by a dedicated pass (S49 was; the rest are mapped historically in
+`MUTATION-EVIDENCE.log`). No claim of physical power-loss behaviour, semantic
+correctness beyond the contracts, or scalability is made by this baseline.
