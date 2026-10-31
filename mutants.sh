@@ -64,6 +64,10 @@ restore() {
 
 KERNEL_TESTS="--lib --test conformance --test findings --test lifecycle --test slice"
 STORE_TESTS="--lib --test durable --test durable_crash --test tail_memory"
+# Both sets name the library, so a mutant that needs both must not concatenate
+# them: cargo refuses a repeated `--lib` and exits before running a single test,
+# which reads as a kill with no catcher instead of as the harness error it is.
+ALL_TESTS="$KERNEL_TESTS ${STORE_TESTS#--lib }"
 
 run_mutant() { # name file marker replacement [test targets]
   local name="$1" file="$2" marker="$3" repl="$4" targets="${5:-$KERNEL_TESTS}"
@@ -98,6 +102,13 @@ run_mutant() { # name file marker replacement [test targets]
   # charset below would otherwise print as a survivor, and a binary that aborts
   # emits no result line at all.
   local summary failed count
+  # No result line at all and a failed exit means cargo never got as far as
+  # running a test (bad flags, a missing target). That is not a kill.
+  if [ "${status:-0}" -ne 0 ] && ! echo "$out" | grep -q "^test result:"; then
+    echo "MUTANT $name: harness error, cargo ran no test"
+    echo "$out" | head -3
+    return
+  fi
   summary=$(echo "$out" | grep "^test result:" | grep -v " 0 failed" | head -1 | sed 's/^test result: //')
   [ -z "$summary" ] && summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
   summary=$(echo "$summary" | sed 's/^FAILED\. //; s/^ok\. //')
@@ -425,11 +436,21 @@ run_mutant "S51-rendering-rebuilds-a-block-on-every-message" kernel/fold.rs \
   '        self.kernel.state.check_cover(m.id, block, &mut self.sources)?;' \
   '        self.kernel.state.check_cover(m.id, block, &mut BTreeMap::new())?;' \
   "$KERNEL_TESTS --test projection_cost"
+# Loading a state is the recovery side of the same rule, and a separate call: the
+# gate can be intact while the load never asks it.
+run_mutant "S53-loading-a-state-skips-the-projection-gate" kernel.rs \
+  '        state.check_recoverable()?;' \
+  '        let _ = &state;' "$ALL_TESTS"
 run_mutant "S49-a-reopened-journal-skips-the-directory-sync" $FILE \
   '            dir_sync_pending: true,' \
   '            dir_sync_pending: false,' "$STORE_TESTS"
 run_mutant "S50-the-floor-is-decoded-at-whatever-length-the-file-has" $FLOOR \
   '        if len > FLOOR_LEN {' '        if false {' "$STORE_TESTS"
+# The call, not the gate's body: the gate can be intact while a recorder never
+# asks it, which would record a state recovery refuses.
+run_mutant "S52-the-durable-recorder-skips-the-shared-gate" $HOST \
+  '        crate::journal::check_candidate(candidate)?;' \
+  '        let _ = candidate;' "$STORE_TESTS"
 
 # --- adapter: the host-side obligations (run against the real binary) ----------
 # These are not kernel properties: the kernel records that a block is eligible for

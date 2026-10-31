@@ -464,11 +464,11 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 37 lib + 64 conformance + 28 lifecycle + 11 findings + 29 slice + 50 store +
-2 process-abort + 1 tail-memory + 4 projection-cost = 226 tests, plus one `compile_fail`
+Suite: 37 lib + 65 conformance + 28 lifecycle + 11 findings + 29 slice + 50 store +
+2 process-abort + 1 tail-memory + 4 projection-cost = 227 tests, plus one `compile_fail`
 doctest guarding
-`identity::adopt`, so `cargo test` reports 227 runs; 112/112 mutants killed (`mutants.sh`,
-evidence in `MUTATION-EVIDENCE.log`) — 61 kernel mutants, 47 file-backed-store mutants and
+`identity::adopt`, so `cargo test` reports 228 runs; 114/114 mutants killed (`mutants.sh`,
+evidence in `MUTATION-EVIDENCE.log`) — 63 kernel mutants, 48 file-backed-store mutants and
 three adapter mutants driven through `demo/codex-live/checks/lifecycle.ts`.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
 `366c7fe` and passes here.

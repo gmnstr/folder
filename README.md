@@ -31,11 +31,11 @@ cargo test
 
 Observed with `cargo 1.99.1` / `rustc 1.99.1`: `37 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
-`src/store/` and `src/journal.rs` unit tests), `64 passed` in `tests/conformance.rs`, `28 passed` in
+`src/store/` and `src/journal.rs` unit tests), `65 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
 `tests/slice.rs`, `50 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs`, `4 passed` in `tests/projection_cost.rs` and `1 passed` in `tests/tail_memory.rs` — 226 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 227 runs.
+`tests/durable_crash.rs`, `4 passed` in `tests/projection_cost.rs` and `1 passed` in `tests/tail_memory.rs` — 227 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 228 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -51,8 +51,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **112/112 mutants killed**, no survivor
-(62 kernel/identity/tier mutants, 47 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **114/114 mutants killed**, no survivor
+(63 kernel/identity/tier mutants, 48 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -121,6 +121,7 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | S47 | two blocks may stand at one anchor | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
 | S48 | covered messages rebuild their block on every check | `validating_a_wide_block_costs_work_proportional_to_its_width`, `validating_a_wide_block_stays_within_a_small_multiple_of_its_width` |
 | S51 | rendering rebuilds a block on every message | `rendering_a_wide_block_costs_work_proportional_to_its_width`, `rendering_a_wide_block_stays_within_a_small_multiple_of_its_width` |
+| S53 | loading a state skips the projection gate | `recovery_rejects_a_committed_projection_that_dangles`, `recovery_rejects_accounting_for_a_message_outside_the_binding`, `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message` |
 
 Forty-seven mutants cover the file-backed store in `src/store/` — the canonical codec,
 the frame and preamble, the append protocol and its rollback, the recovery
@@ -176,6 +177,7 @@ store check has no business being caught by a conformance test:
 | S45 | the shared gate ignores the projection invariants | `the_durability_gate_refuses_a_projection_recovery_would_reject`, `journal::tests::the_in_memory_host_refuses_a_projection_recovery_would_reject` |
 | S49 | a reopened journal skips the directory sync it still owes | `a_reopened_journal_discharges_the_directory_sync_before_it_acknowledges` |
 | S50 | the floor is decoded at whatever length the file has | `a_floor_record_with_trailing_bytes_is_refused_before_it_is_read`, `a_damaged_floor_fails_closed_instead_of_reading_as_absent` |
+| S52 | the durable recorder skips the shared gate | `the_durability_gate_refuses_a_projection_recovery_would_reject`, `the_durability_gate_refuses_a_state_that_recovery_would_reject` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*

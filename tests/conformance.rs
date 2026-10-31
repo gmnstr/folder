@@ -822,6 +822,25 @@ fn two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded()
     assert_eq!(host.kernel.render(&h).map(|r| r.len()).is_ok(), true, "the accepted projection still renders");
 }
 
+/// The durable host reports "nothing new became durable" when an accept moved no
+/// commit revision, and the in-memory host treats that as unreachable. The
+/// premise is this test's claim: a commit that reached history always advanced
+/// the revision, and a duplicate submission never did.
+#[test]
+fn every_accepted_commit_advances_the_commit_revision() {
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let before = host.kernel.state().commit_rev;
+    let ids: Vec<MsgId> = vec![h.items()[0].id, h.items()[1].id];
+    let p = fold_candidate(&mut host, &h, 1, &ids, cover_with(&h, &ids));
+    assert!(matches!(host.accept(&p).unwrap().0, AcceptOutcome::Committed { .. }));
+    let after = host.kernel.state().commit_rev;
+    assert!(after.0 > before.0, "an accepted commit must advance the revision: {before:?} -> {after:?}");
+
+    assert!(matches!(host.accept(&p).unwrap().0, AcceptOutcome::Duplicate { .. }));
+    assert_eq!(host.kernel.state().commit_rev, after, "a duplicate submission moves nothing");
+}
+
 #[test]
 fn reordering_preserved_identities_invalidates_the_block() {
     let mut h = hist(3);

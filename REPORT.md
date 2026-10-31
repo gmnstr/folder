@@ -3,12 +3,12 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 226 executable tests (37 library + 64 conformance + 28
+Evidence depth: 227 executable tests (37 library + 65 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 50
 file-backed store + 2 process-abort durability + 1 tail-memory bound + 4
 projection-cost bounds) plus one
-`compile_fail` doctest — 227 test runs in total — and 112/112 killed mutants (62
-kernel mutants, 47 file-backed-store mutants and three adapter mutants run against
+`compile_fail` doctest — 228 test runs in total — and 114/114 killed mutants (63
+kernel mutants, 48 file-backed-store mutants and three adapter mutants run against
 the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -129,7 +129,7 @@ Commands (exact):
 ```
 cargo test --offline
 # test result: ok. 37 passed; … (library, 20 of them src/store)
-# test result: ok. 64 passed; … (conformance)
+# test result: ok. 65 passed; … (conformance)
 # test result: ok. 50 passed; … (file-backed store)
 # test result: ok. 2 passed;  … (process-abort durability)
 # test result: ok. 1 passed;  … (tail-memory bound)
@@ -140,7 +140,7 @@ cargo test --offline
 # doctest: ok. 1 passed; … (the compile_fail identity bound)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 112 mutants, 112 killed, 0 survivors, 0 compile failures
+# 114 mutants, 114 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -466,7 +466,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 112 mutants, 112 killed, 0 survivors, 0 compile failures (62 kernel, 47 store, 3
+Result: 114 mutants, 114 killed, 0 survivors, 0 compile failures (63 kernel, 48 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from. `M36` was retired in the same round: the
 duplicate-anchor rule it disabled in `render_plan` is now enforced at the write gate and at

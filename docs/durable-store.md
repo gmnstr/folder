@@ -360,8 +360,10 @@ Cost is not a claim in this section. The suite establishes behaviour; the measur
 builds — peak bytes held during recovery, recovery latency, checkpoint duration and shrink ratio, this
 build against the commit before it. In short: recovery peak fell from 699.91× the decoded state and
 5.56× the file at 250 commits to 5.54× the state and 0.04× the file on a byte-identical journal, and a
-checkpoint replaced that journal (445,964,182 bytes, 502 frames) with the 3,540,324-byte tip in
-117.8 ms; at 500 commits the same build recovers a 3,156,839,057-byte journal at 5.52× its
+checkpoint replaced that journal (445,964,182 bytes, 502 frames) with a tip that occupies 3,540,324
+bytes on disk — the 36-byte preamble, the 16-byte payload header and its 3,540,248-byte body, and the
+16-byte commit header and its 8-byte body, the same state this section elsewhere calls the
+3,540,248-byte state — in 117.8 ms; at 500 commits the same build recovers a 3,156,839,057-byte journal at 5.52× its
 12,578,248-byte state (0.02× the file), so the ratio is flat while the file grows. The same run
 separates the multiple: `Journal::read_latest` alone peaks at 19,552,141 bytes (5.52×) and
 `DurableHost::recover`, which adopts its result, at 19,607,898 bytes (5.54×), while the checkpoint
@@ -411,29 +413,41 @@ EPERM on the vault host). They must not be cited as measured.
   and recovery would fail closed (`PayloadMismatch`) rather than merge them, but the last writer's
   `valid_len` view could truncate a concurrent tail. This is a documented single-writer assumption,
   not an enforced lock.
+* **Acceptance moves the commit revision.** The durable host reports "nothing new became durable"
+  when an accept left `commit_rev` where it was, and it checks that with `debug_assert!` — absent in
+  a release build. The premise, that a commit reaching history always advanced the revision, is
+  held by `every_accepted_commit_advances_the_commit_revision` in `tests/conformance.rs` rather than
+  by a runtime branch: the branch would be unreachable by construction and therefore unkillable,
+  which would make the mutant record claim more than the code does.
 
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 47 mutants (`S1`–`S45`, `S49`, `S50`) cover
-the codec's canonicality rules, the preamble and frame checks, the append protocol and its rollback,
-the recovery classification, the checkpoint replacement, the one-pass sink's pairing rules, the floor
-and the recovery-compatible validity gate both recorders share — provenance and, since the first
-whole-artifact review, the projection invariants as well (`S45`). `S49` disables the directory sync a
-reopened journal still owes and `S50` lets the floor be decoded at whatever length the file has. The
-catching test for each is listed in `README.md` and recorded with the tree digest in
-`MUTATION-EVIDENCE.log`; all 47 are killed.
+guard at a time and requires the store suites to fail: 48 mutants (`S1`–`S45`, `S49`, `S50`, `S52`)
+cover the codec's canonicality rules, the preamble and frame checks, the append protocol and its
+rollback, the recovery classification, the checkpoint replacement, the one-pass sink's pairing rules,
+the floor and the recovery-compatible validity gate both recorders share — provenance and, since the
+first whole-artifact review, the projection invariants as well (`S45`). `S49` disables the directory
+sync a reopened journal still owes, `S50` lets the floor be decoded at whatever length the file has,
+and `S52` removes the durable recorder's *call* to the shared gate, which the gate's own body mutant
+`S43` cannot show: the gate can be intact while nobody asks it. The catching test for each is listed
+in `README.md` and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 48 are killed.
 
-Four kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
+Five kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
 `S47` (two blocks may stand at one anchor), `S48` (covered messages rebuild their block on every
-check, caught by `tests/projection_cost.rs`) and `S51` (the renderer rebuilds a block on every
-message, caught by the two rendering bounds in the same file). The position rule now lives at the gate as well as in
+check, caught by `tests/projection_cost.rs`), `S51` (the renderer rebuilds a block on every message,
+caught by the two rendering bounds in the same file) and `S53` (loading a state skips the
+projection gate, the recovery side of the same rule). The position rule now lives at the gate as well as in
 the renderer, so the renderer's own duplicate-anchor arm is defence in depth: a state that would trip
 it is already refused by `Kernel::from_state`, by the recorders' gate and by `Kernel::accept`. Its
 old mutant, `M36`, therefore cannot be killed by any test that reaches the renderer, and it was
 retired rather than kept as a survivor; the rule it aimed at stays pinned by `S47` and by
 `recovery_refuses_two_blocks_that_claim_one_position`. A retired mutant is a guard whose only
-remaining catch is a later bypass of the gate — not a rule that went unchecked.
+remaining catch is a later bypass of the gate — not a rule that went unchecked. Neither of
+`render_plan`'s duplicate arms — the per-token one (`src/kernel/fold.rs:346-349`) and the per-anchor
+one (`src/kernel/fold.rs:357-364`) — has a mutant of its own, for the same reason: no test can reach
+either with a state the gate admits, so the omission is stated here rather than left to look like an
+oversight.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
 worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both
