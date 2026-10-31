@@ -192,9 +192,8 @@ impl DurableHost {
         }
         // Recovery validates the graph it reads back (`State::validate_provenance`),
         // so the write side must apply the same rule: a state recovery refuses must
-        // never become the only durable copy.
-        let provenance = candidate.validate_provenance();
-        provenance.map_err(|defect| DurabilityError::InvalidState(Fault::Defect(defect)))?;
+        // never become the only durable copy. Both recorders share the gate.
+        crate::journal::check_candidate(candidate)?;
         Ok(self.journal.append(candidate)?)
     }
 

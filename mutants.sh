@@ -372,9 +372,12 @@ run_mutant "S41-compaction-accepts-a-candidate-original-state-at-the-durable-rev
 run_mutant "S42-an-append-writes-past-a-pending-directory-sync" $FILE \
   '        if !self.dir_sync_pending {' '        if true {' "$STORE_TESTS"
 
-run_mutant "S43-the-durability-gate-writes-a-state-recovery-would-refuse" $HOST \
-  '        let provenance = candidate.validate_provenance();' \
-  '        let provenance: Result<(), crate::kernel::Defect> = Ok(());' "$STORE_TESTS"
+run_mutant "S43-the-durability-gate-writes-a-state-recovery-would-refuse" journal.rs \
+  '    let provenance = candidate.validate_provenance();' \
+  '    let provenance: Result<(), crate::kernel::Defect> = Ok(());' "$STORE_TESTS"
+run_mutant "S44-the-in-memory-recorder-skips-the-provenance-gate" journal.rs \
+  '        check_candidate(candidate)?;' \
+  '        check_candidate(candidate).ok();' "$STORE_TESTS"
 
 # --- one-pass recovery: the sink rules the record list used to hold -----------
 run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \

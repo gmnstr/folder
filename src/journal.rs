@@ -78,6 +78,18 @@ pub enum HostError {
     NotDurable(DurabilityError),
 }
 
+/// The provenance gate both recorders apply, so a second recorder cannot drift
+/// from the first.
+///
+/// Recovery validates every state it reads back (`State::validate_provenance`),
+/// and a journal is the only copy that survives a process, so a state recovery
+/// refuses must never become a durable record. Fail-closed: the gate reports the
+/// defect and never repairs the candidate.
+pub(crate) fn check_candidate(candidate: &State) -> Result<(), DurabilityError> {
+    let provenance = candidate.validate_provenance();
+    provenance.map_err(|defect| DurabilityError::InvalidState(Fault::Defect(defect)))
+}
+
 impl From<Fault> for HostError {
     fn from(f: Fault) -> HostError {
         HostError::Rejected(f)
@@ -384,6 +396,7 @@ impl Host {
         if candidate.commit_rev.0 != next {
             return Err(DurabilityError::NotNextCommit { last: last.0, candidate: candidate.commit_rev.0 });
         }
+        check_candidate(candidate)?;
         self.log.push(Kind::Payload { state: candidate.clone() });
         self.log.push(Kind::Commit { commit_rev: CommitRev(next) });
         Ok(CommitRev(next))
@@ -429,5 +442,33 @@ impl Host {
         let durable = self.durably_record(staged.state())?;
         self.kernel = staged;
         Ok((outcome, Some(durable)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::Defect;
+
+    /// The in-memory recorder is a second write path, so it carries the same gate.
+    /// A state the recovery path would refuse must never enter its log either.
+    #[test]
+    fn the_in_memory_host_refuses_a_state_recovery_would_reject() {
+        let mut host = Host::bootstrap(History::new()).expect("bootstrap");
+        let before = host.log.last_commit_rev();
+        let mut candidate = host.kernel.state().clone();
+        candidate.commit_rev = CommitRev(candidate.commit_rev.0 + 1);
+        candidate.spent.remove(&candidate.incarnation);
+
+        let error = host
+            .durably_record(&candidate)
+            .expect_err("a state recovery would refuse must not be recorded");
+        assert_eq!(
+            error,
+            DurabilityError::InvalidState(Fault::Defect(Defect::LifetimeUnrecorded {
+                incarnation: candidate.incarnation
+            }))
+        );
+        assert_eq!(host.log.last_commit_rev(), before, "the log must not move");
     }
 }

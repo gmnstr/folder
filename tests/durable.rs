@@ -1813,7 +1813,7 @@ fn the_durability_gate_refuses_a_state_that_recovery_would_reject() {
     // refusing the commit that asked for it.
     let s = Scratch::new("invalid-gate");
     let path = s.path("journal");
-    let mut h = hist(6);
+    let h = hist(6);
     let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
     let child = fold_once(&mut host, &h, 1, 0, 1, "the child");
     let parent = fold_consuming(&mut host, &h, 2, 2, 3, vec![child], "the parent");
