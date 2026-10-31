@@ -5,8 +5,8 @@ Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
 Evidence depth: 210 executable tests (35 library + 59 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 45
-file-backed store + 2 process-abort durability + 1 tail-memory bound) + 98/98
-killed mutants (55 kernel mutants, 40 file-backed-store mutants and three adapter
+file-backed store + 2 process-abort durability + 1 tail-memory bound) + 100/100
+killed mutants (55 kernel mutants, 42 file-backed-store mutants and three adapter
 mutants run against the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -136,7 +136,7 @@ cargo test --offline
 # test result: ok. 29 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 98 mutants, 98 killed, 0 survivors, 0 compile failures
+# 100 mutants, 100 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -390,7 +390,7 @@ child process with `std::process::abort()` after a durable accept and recover in
 parent. `docs/durable-store.md` §6 splits the claims into what real files establish, what
 injected faults establish, and what is argued from call order.
 
-Mutant coverage for the store is §11: forty mutants (S1–S40) disable one store guard at a
+Mutant coverage for the store is §11: forty-two mutants (S1–S42) disable one store guard at a
 time and are all killed, with the catching test recorded for each.
 
 Residual, stated rather than hidden: no power-loss measurement is possible here (no
@@ -404,7 +404,7 @@ are closed in §12, with the measurements that show it.
 
 ## 11. Mutation coverage for the file-backed store
 
-`mutants.sh` grew a store section: forty mutants (S1–S40) that each disable one guard in
+`mutants.sh` grew a store section: forty-two mutants (S1–S42) that each disable one guard in
 `src/store/`, plus a per-mutant test set. A kernel mutant now runs the kernel suites and a
 store mutant runs the store suites (`--lib --test durable --test durable_crash --test tail_memory`); the
 harness prints the test set it used so the log shows which suites had the chance to catch
@@ -453,9 +453,17 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 98 mutants, 98 killed, 0 survivors, 0 compile failures (55 kernel, 40 store, 3
-adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which now carries the
+Result: 100 mutants, 100 killed, 0 survivors, 0 compile failures (55 kernel, 42 store, 3
+adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from.
+
+One run recorded a provenance mismatch that the run itself did not cause: this checkout is
+shared, and another session created and rebuilt an untracked `demo/oc2-plugin/` tree inside it
+while the harness was running, so the closing `TREE-AFTER untracked=` digest differed from the
+opening one. The digests that cover the crate — `index` and `worktree` — are identical in both
+blocks and were re-computed independently after the run, and `src/` is byte-identical to the
+commit under test. The mismatch line names an untracked foreign directory, and the kill record
+above it is complete.
 
 What this does not establish: a killed mutant shows that some test fails when a guard is
 removed; it does not show that the *failure is the one the guard promises*. The store

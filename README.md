@@ -47,8 +47,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **98/98 mutants killed**, no survivor
-(55 kernel/identity/tier mutants, 40 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **100/100 mutants killed**, no survivor
+(55 kernel/identity/tier mutants, 42 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -157,6 +157,8 @@ store check has no business being caught by a conformance test:
 | S38 | the latest sink accepts a commit without a payload | `a_commit_without_a_payload_fails_closed`, `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
 | S39 | the tail search buffers the length a damaged header declares | `a_damaged_tail_cannot_make_recovery_allocate_its_declared_length` |
 | S40 | a small record body's checksum is not verified | `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
+| S41 | compaction accepts a candidate at the durable revision in a different state | `a_checkpoint_of_a_different_state_at_the_same_revision_is_refused` |
+| S42 | an append writes past a pending directory sync | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid`, `an_append_after_a_failed_directory_sync_completes_it_before_it_writing` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
