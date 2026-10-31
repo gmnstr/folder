@@ -213,12 +213,15 @@ from another.
 | a commit without a payload fails closed | `a_commit_without_a_payload_fails_closed` |
 | an interrupted bootstrap fails closed as empty | `a_preamble_only_journal_fails_closed_as_empty` |
 | an unsupported format version is refused explicitly | `an_unsupported_major_version_is_refused_explicitly` |
+| every incompatible preamble or frame shape is refused by name | `every_incompatible_format_is_refused_by_name` |
 | an unknown frame kind with a valid checksum is refused explicitly | `an_unknown_frame_kind_with_a_valid_checksum_is_refused_explicitly` |
 | a foreign store is refused, at the preamble and inside a payload | `a_preamble_for_another_store_is_refused_and_so_is_a_foreign_payload` |
 | an unknown record behind damage is not swallowed as a tail | `an_unknown_kind_frame_after_damage_fails_closed` |
 | a duplicated commit pair (a replayed revision) is refused | `a_duplicated_commit_pair_is_refused` |
 | an append behind an uncommitted payload resumes at the last commit boundary | `an_append_after_an_uncommitted_payload_truncates_to_the_last_commit_boundary` |
 | the durable host and the in-memory host agree commit for commit | `durable_host_matches_the_in_memory_host_commit_for_commit` |
+| a revision that is not the next one is refused before it reaches the file | `the_durability_gate_refuses_a_revision_that_is_not_the_next_one` |
+| a journal with no committed state cannot take a write | `a_journal_without_a_committed_state_cannot_take_a_write` |
 | a floor written for another store is refused | `a_floor_for_another_store_is_refused_by_the_journal` |
 | a spent incarnation is refused and the journal is unchanged | `recovered_host_refuses_the_spent_incarnation` |
 | a fresh lifetime is adopted and the spent ledger survives a restart | `a_fresh_lifetime_is_adopted_and_the_spent_ledger_is_durable` |
@@ -244,6 +247,8 @@ simulations: the operating system still holds every byte the program wrote, so t
 | --- | --- |
 | a failed payload sync commits nothing and leaves both layers at the previous commit | `injected_payload_sync_failure_commits_nothing` |
 | a failed commit write leaves at most an uncommitted payload, and recovery discards it | `injected_commit_write_failure_leaves_only_an_uncommitted_candidate` |
+| a failed commit sync reports and never publishes | `injected_commit_sync_failure_reports_and_never_publishes` |
+| the pair reaches the payload sync before the commit write | `a_payload_sync_failure_never_leaves_a_commit_behind` |
 | a journal that cannot roll back refuses further writes | `a_journal_that_cannot_roll_back_refuses_all_further_writes` |
 | a failed floor replacement keeps the previous floor | `an_interrupted_floor_update_keeps_the_previous_floor` |
 | a failed commit never advances the floor | `the_floor_is_advanced_only_after_the_commit_is_durable` |
@@ -271,6 +276,24 @@ EPERM on the vault host). They must not be cited as measured.
   and recovery would fail closed (`PayloadMismatch`) rather than merge them, but the last writer's
   `valid_len` view could truncate a concurrent tail. This is a documented single-writer assumption,
   not an enforced lock.
+
+### 6.4 Established by removing a guard
+
+A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
+guard at a time and requires the store suites to fail: 30 mutants (`S1`–`S30`) cover the codec's
+canonicality rules, the preamble and frame checks, the append protocol and its rollback, the
+recovery classification and the floor. The catching test for each is listed in `README.md` and
+recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 30 are killed.
+
+What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
+worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both
+are caught by the injected-fault tests that assert the specific `Injected` fault and the unchanged
+kernel. `S30` writes the commit frame before the payload is durable — a mutation the read-back
+tests catch twice over, because inverting the pair also changes the bytes on disk. The order of the
+*calls* is therefore pinned by `a_payload_sync_failure_never_leaves_a_commit_behind`, which arms the
+payload sync and the commit write together and asserts which of the two the pair reaches first; the
+file contents alone cannot show that, because a rollback truncates the very prefix a dead process
+would have left.
 
 ## 7. Residual limitations
 

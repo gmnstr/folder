@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use acp_txn::history::History;
 use acp_txn::identity::RecoveryPoint;
-use acp_txn::journal::{Host, Kind, Log, RecoverError};
-use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Op, Prepared, ProposalDef, State};
+use acp_txn::journal::{DurabilityError, Host, Kind, Log, RecoverError};
+use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Kernel, Op, Prepared, ProposalDef, State};
 use acp_txn::store::crc::{crc32, crc32_pair};
 use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT};
 use acp_txn::store::{
@@ -967,6 +967,13 @@ fn a_damaged_floor_fails_closed_instead_of_reading_as_absent() {
     fs::write(&path, &valid[..20]).expect("write short floor");
     assert!(matches!(floor.read(), Err(FloorError::Truncated { .. })));
 
+    // Longer than one record is damage too: a floor is exactly one fixed-size
+    // record, so surplus bytes mean this is not a floor this build wrote.
+    let mut long = valid.clone();
+    long.extend_from_slice(&[0u8; 4]);
+    fs::write(&path, &long).expect("write long floor");
+    assert_eq!(floor.read(), Err(FloorError::Trailing { len: 44 }));
+
     // A record that is internally consistent but names another store is a foreign
     // floor, not a damaged one, and still not `None`. The store field sits at
     // 12..28 (magic, major, minor, then the namespace) and the checksum is
@@ -1068,4 +1075,224 @@ fn a_floor_for_another_store_is_refused_by_the_journal() {
         Err(FloorError::ForeignStore { expected: store(), found: StoreId::new(9) })
     );
     assert_eq!(foreign.read(), Ok(None), "a refused persist writes nothing");
+}
+
+// ---------------------------------------------------------------------------
+// incompatible storage: every refusal is named, none of them falls back
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_incompatible_format_is_refused_by_name() {
+    // Discriminates: six different files that this build must not read, each with
+    // its own answer. The failure this pins is a single one: any of them being
+    // read as "empty", "as far as I got" or "my best guess". A journal that a
+    // newer build wrote is not a damaged journal of this build, and a record with
+    // a flag this build does not know is not a record whose kind is still true.
+    let s = Scratch::new("format-refusals");
+    let h = hist(2);
+    let path = s.path("journal");
+    DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let valid = fs::read(&path).expect("read journal");
+
+    // Shorter than a preamble: not a journal, and the length is reported.
+    fs::write(&path, &valid[..10]).expect("write short file");
+    assert_eq!(Journal::read(&path, store()), Err(StoreError::TruncatedPreamble { len: 10 }));
+
+    // A different magic is a different kind of file, not this format with damage.
+    let mut bad_magic = valid.clone();
+    bad_magic[0] ^= 0xff;
+    fs::write(&path, &bad_magic).expect("write bad magic");
+    assert!(matches!(Journal::read(&path, store()), Err(StoreError::BadPreamble { .. })));
+
+    // The preamble is one checksummed record: a flipped byte inside it is damage,
+    // and is reported as the checksum before anything in it is believed.
+    let mut bad_crc = valid.clone();
+    bad_crc[20] ^= 0xff;
+    fs::write(&path, &bad_crc).expect("write damaged preamble");
+    assert!(matches!(Journal::read(&path, store()), Err(StoreError::PreambleChecksum { .. })));
+
+    // A flag this build does not define changes what the records may mean, so a
+    // valid checksum does not make the file readable.
+    let mut flagged = valid.clone();
+    flagged[12..16].copy_from_slice(&1u32.to_le_bytes());
+    let crc = crc32(&flagged[..32]);
+    flagged[32..36].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, &flagged).expect("write flagged preamble");
+    assert_eq!(Journal::read(&path, store()), Err(StoreError::UnsupportedFlags { flags: 1 }));
+
+    // Reserved header bytes are set with the checksum recomputed, so this is a
+    // record a future format would write, not a torn one. Interpretation refuses
+    // it; the damage path must not get the chance to call it a tail.
+    let commit_at = valid.len() - (FRAME_HEADER_LEN + 8);
+    let mut reserved = valid.clone();
+    reserved[commit_at + 9] = 1;
+    let crc = crc32_pair(&reserved[commit_at..commit_at + 12], &reserved[commit_at + 16..]);
+    reserved[commit_at + 12..commit_at + 16].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, &reserved).expect("write reserved bits");
+    assert_eq!(
+        Journal::read(&path, store()),
+        Err(StoreError::CorruptFrame {
+            at: commit_at,
+            defect: FrameDefect::ReservedBits { reserved: [1, 0, 0] }
+        })
+    );
+
+    // A commit body is exactly one revision. Four bytes is a frame this format
+    // does not have, not a revision whose upper half went missing.
+    let mut extended = valid.clone();
+    let at = extended.len();
+    extended.extend_from_slice(&frame_bytes(KIND_COMMIT, &[1, 2, 3, 4]));
+    fs::write(&path, &extended).expect("write short commit body");
+    assert_eq!(
+        Journal::read(&path, store()),
+        Err(StoreError::CorruptFrame { at, defect: FrameDefect::CommitBodyLength { len: 4 } })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the durability gate: revision contiguity, namespace, and no committed state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_durability_gate_refuses_a_revision_that_is_not_the_next_one() {
+    // Discriminates: the gate is what keeps the log a chain. Without it a caller
+    // that skipped a revision would leave a hole recovery cannot distinguish from
+    // a lost commit, and a candidate from another store would put two namespaces
+    // in one file. The honest candidate below is accepted in the same test, so the
+    // refusals are not "this method always fails".
+    let s = Scratch::new("gate");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let before = host.kernel.state().clone();
+    let records_before = Journal::read(&path, store()).expect("read").records.len();
+
+    let mut skipped = before.clone();
+    skipped.commit_rev = CommitRev(before.commit_rev.0 + 2);
+    assert_eq!(
+        host.durably_record(&skipped),
+        Err(DurableError::NotDurable(DurabilityError::NotNextCommit {
+            last: before.commit_rev.0,
+            candidate: skipped.commit_rev.0
+        }))
+    );
+    assert_eq!(host.kernel.state(), &before);
+    assert_eq!(
+        Journal::read(&path, store()).expect("read").records.len(),
+        records_before,
+        "a refused revision writes nothing"
+    );
+
+    let mut next = before.clone();
+    next.commit_rev = CommitRev(before.commit_rev.0 + 1);
+    assert_eq!(host.durably_record(&next), Ok(next.commit_rev));
+    assert_eq!(host.journal.last_commit_rev(), Some(next.commit_rev));
+
+    let at = host.journal.valid_len();
+    let mut foreign = before.clone();
+    foreign.commit_rev = CommitRev(next.commit_rev.0 + 1);
+    foreign.store = StoreId::new(9);
+    assert_eq!(
+        host.durably_record(&foreign),
+        Err(DurableError::Store(StoreError::MixedStore { at, expected: store(), found: StoreId::new(9) }))
+    );
+}
+
+#[test]
+fn a_journal_without_a_committed_state_cannot_take_a_write() {
+    // Discriminates: `NoCommittedState` is the answer for a file that has a
+    // preamble and nothing else — a bootstrap that died before its first pair. It
+    // must be a refusal, not "the last revision is zero", because appending would
+    // make a log whose first pair claims to continue nothing.
+    let s = Scratch::new("no-commit");
+    let h = hist(1);
+    let path = s.path("journal");
+    Journal::create(&path, store()).expect("create");
+    let journal = Journal::open_for_append(&path, store()).expect("open");
+    assert_eq!(journal.last_commit_rev(), None);
+
+    let kernel = Kernel::with_identity(store(), Incarnation::new(1), &h);
+    let mut host = DurableHost { journal, kernel, history: h.clone() };
+    let mut candidate = host.kernel.state().clone();
+    candidate.commit_rev = CommitRev(1);
+    assert_eq!(
+        host.durably_record(&candidate),
+        Err(DurableError::NotDurable(DurabilityError::NoCommittedState))
+    );
+    assert_eq!(fs::read(&path).expect("read").len(), PREAMBLE_LEN, "a refused write leaves the preamble alone");
+}
+
+#[test]
+fn a_payload_sync_failure_never_leaves_a_commit_behind() {
+    // Discriminates the *order* of the pair, not just its two calls. Two faults are
+    // armed: the payload sync and the commit write. In the protocol the sync is
+    // reached first, so the error is the sync and the commit write is still armed
+    // — nothing has written, or even started writing, a commit frame that names a
+    // payload the device was not asked to keep. An implementation that wrote the
+    // commit first consumes the other fault and reports the wrong boundary.
+    let s = Scratch::new("pair-order");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let before = host.kernel.state().clone();
+    let valid_len = host.journal.valid_len();
+
+    let mut candidate = before.clone();
+    candidate.commit_rev = CommitRev(before.commit_rev.0 + 1);
+    host.journal.inject(FaultPoint::PayloadSync);
+    host.journal.inject(FaultPoint::CommitWrite);
+    assert_eq!(
+        host.durably_record(&candidate),
+        Err(DurableError::Store(StoreError::Injected { at: FaultPoint::PayloadSync })),
+        "the payload sync is the first boundary the pair reaches"
+    );
+    assert_eq!(
+        host.journal.armed(),
+        1,
+        "the commit write was never attempted, so its fault is still armed"
+    );
+    assert_eq!(host.kernel.state(), &before);
+    assert_eq!(host.journal.valid_len(), valid_len);
+
+    // The rollback succeeded, so the file is exactly what it was: one committed
+    // pair and no candidate behind it.
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.records.len(), 2, "the bootstrap pair only");
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.tail_kind(), TailKind::Clean);
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
+}
+
+#[test]
+fn injected_commit_sync_failure_reports_and_never_publishes() {
+    // Discriminates: the commit frame's sync is the step that makes the pair
+    // durable. A failure there must (a) reach the caller as a store error,
+    // (b) leave the kernel where it was, and (c) put the file back to the previous
+    // committed boundary rather than leaving a pair nobody vouched for. The armed
+    // fault is asserted to have fired, so this test fails if the sync is skipped,
+    // not only if it returns the wrong thing.
+    let s = Scratch::new("commit-sync");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let before = host.kernel.state().clone();
+    let valid_len = host.journal.valid_len();
+
+    let mut candidate = before.clone();
+    candidate.commit_rev = CommitRev(before.commit_rev.0 + 1);
+    host.journal.inject(FaultPoint::CommitSync);
+    assert_eq!(
+        host.durably_record(&candidate),
+        Err(DurableError::Store(StoreError::Injected { at: FaultPoint::CommitSync }))
+    );
+    assert_eq!(host.journal.armed(), 0, "the armed fault is the one that fired");
+    assert_eq!(host.kernel.state(), &before);
+    assert_eq!(host.journal.valid_len(), valid_len, "the pair was rolled back");
+
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.records.len(), 2, "only the bootstrap pair survives");
+    assert_eq!(scanned.tail, None);
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
 }

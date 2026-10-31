@@ -3,11 +3,11 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 191 executable tests (34 library + 59 conformance + 28
-reversible-lifecycle + 11 finding reproductions + 29 compression slice + 28
-file-backed store + 2 process-abort durability) + 58/58 killed mutants (55 code
-mutants plus three adapter mutants run against the real host binary; the
-file-backed store is not yet in the mutant harness — see §10 and README).
+Evidence depth: 196 executable tests (34 library + 59 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice + 33
+file-backed store + 2 process-abort durability) + 88/88 killed mutants (55 kernel
+mutants, 30 file-backed-store mutants and three adapter mutants run against the
+real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
 its verdict table is unchanged. The v2 phase — reversible lifecycle, rendered
@@ -125,12 +125,17 @@ and two failure classes the contract does not name turned out to be
 Commands (exact):
 
 ```
-cargo test
-# test result: ok. 58 passed; … (conformance)
+cargo test --offline
+# test result: ok. 34 passed; … (library, 19 of them src/store)
+# test result: ok. 59 passed; … (conformance)
+# test result: ok. 33 passed; … (file-backed store)
+# test result: ok. 2 passed;  … (process-abort durability)
+# test result: ok. 28 passed; … (reversible lifecycle)
+# test result: ok. 11 passed; … (finding reproductions)
 # test result: ok. 29 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 36 mutants, 36 killed, 0 survivors, 0 compile failures
+# 88 mutants, 88 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -375,21 +380,69 @@ recovery because the commit revision is not the next one — which until now was
 property of the in-memory log.
 
 Evidence for this round: `cargo test --offline` → 34 library (19 of them `src/store`
-unit tests) + 59 conformance + 28 durable + 2 process-abort + 11 finding reproductions +
-28 lifecycle + 29 slice = **191 passed**, 0 failed, plus one `compile_fail` doctest. Every
+unit tests) + 59 conformance + 33 durable + 2 process-abort + 11 finding reproductions +
+28 lifecycle + 29 slice = **196 passed**, 0 failed, plus one `compile_fail` doctest. Every
 durable test writes and re-reads real bytes in a scratch directory
 (`ACP_DURABLE_TEST_DIR`, default the process temp dir); the two abort tests kill a real
 child process with `std::process::abort()` after a durable accept and recover in the
 parent. `docs/durable-store.md` §6 splits the claims into what real files establish, what
 injected faults establish, and what is argued from call order.
 
+Mutant coverage for the store is §11: thirty mutants (S1–S30) disable one store guard at a
+time and are all killed, with the catching test recorded for each.
+
 Residual, stated rather than hidden: no power-loss measurement is possible here (no
 `dm-flakey`, no device removal, `unshare` is EPERM), so ordering guarantees are arguments
 about the order of the calls; CRC-32 is integrity, not authentication; there is no
 compaction, so the journal grows one full state per commit, and recovery reads the whole
 file into memory before scanning it; there is no cross-process lock or lease; the
-trusted-assembler surface (§5.12) is unchanged. `mutants.sh` does not mutate `src/store`,
-and the structural-gate figures in the README predate this module and were not
-re-measured in this environment: the mutation log in the repository was captured at head
-`366c7fe`, which predates the reviewed tree, so it witnesses the earlier kernel rounds and
-nothing in this round.
+trusted-assembler surface (§5.12) is unchanged. The structural-gate figures in the README
+predate this module and were not re-measured in this environment.
+
+## 11. Mutation coverage for the file-backed store
+
+`mutants.sh` grew a store section: thirty mutants (S1–S30) that each disable one guard in
+`src/store/`, plus a per-mutant test set. A kernel mutant now runs the kernel suites and a
+store mutant runs the store suites (`--lib --test durable --test durable_crash`); the
+harness prints the test set it used so the log shows which suites had the chance to catch
+the mutant, and `--no-fail-fast` lets every suite in that set run, so a mutant records all
+the tests that catch it instead of only the first suite to fail.
+
+Coverage was aimed at the checks that had no discriminating test before this round, which
+a count of the error names in `tests/durable.rs` made visible: `UnsupportedFlags`,
+`ReservedBits`, `CommitBodyLength`, `TruncatedPreamble`, `BadPreamble`, `PreambleChecksum`,
+`NotNextCommit`, `NoCommittedState` and the floor's `Trailing` were each reachable in the
+implementation and asserted nowhere. They now have `every_incompatible_format_is_refused_by_name`,
+`the_durability_gate_refuses_a_revision_that_is_not_the_next_one`,
+`a_journal_without_a_committed_state_cannot_take_a_write`, a 44-byte floor case, and the
+ordering test below.
+
+Two defects in the harness itself came out of the first store run, and both were fixed:
+the failure-name filter accepted only `[a-z_:]`, so a caught test whose name contains
+digits (`a_two_is_not_a_bool_and_255_is_not_a_tag`) was reported as `caught by: <none>`,
+and a replacement containing `|` broke `sed`'s own delimiter, so the mutation silently did
+not apply while the run still printed a passing summary. The replacement escaper now
+covers `|` as well as `&` and `\`, the filter takes `[a-z0-9_:]`, and a run that reports a
+survivor or a non-compiling mutant is separated in the log from one that was killed.
+
+The ordering test took two attempts and the first is worth recording: it armed the payload
+sync and the rollback sync and asserted that the file kept a complete payload frame and no
+commit. It failed with `left: 2, right: 3`, because `Journal::roll_back` truncates with
+`set_len` *before* it syncs, so the written prefix is never observable through the file —
+the process that would have left those bytes behind is the one that died, and a live
+rollback erases them. The test now arms the payload sync and the *commit write* and asserts
+that the error names the sync and that the commit-write fault is still armed: the pair
+reaches its first boundary first, and an implementation that wrote the commit before the
+payload was durable would consume the other fault. That is the property S30 mutates.
+
+Result: 88 mutants, 88 killed, 0 survivors, 0 compile failures (55 kernel, 30 store, 3
+adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which now carries the
+tree digest of the run it was produced from.
+
+What this does not establish: a killed mutant shows that some test fails when a guard is
+removed; it does not show that the *failure is the one the guard promises*. The store
+mutants are aimed at guards whose failure mode is an error value or a missing write, so the
+caught-by test names in the table are the argument, and the tests themselves assert the
+specific error variant and the bytes on disk. No mutant can be run for a power-cut ordering
+because no power cut can be produced here (see §10 and `docs/durable-store.md` §6.3), and
+the structural gate still has not been re-measured for `src/store/`.

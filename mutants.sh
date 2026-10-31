@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Discrimination harness: disable exactly one kernel/journal check at a time and
-# record which conformance tests catch the mutant. Nothing here is part of the
+# Discrimination harness: disable exactly one kernel/journal/store check at a time
+# and record which test catches the mutant. Nothing here is part of the
 # deliverable; the crate is restored from a pristine copy before and after, and
 # mtimes are refreshed so cargo actually rebuilds (cp -a preserves mtimes).
 #
 # Targets are matched by a source *marker* (exact line content), not a line
 # number: a marker that is missing or not unique aborts that mutant loudly instead
 # of silently mutating the wrong line.
+#
+# A mutant names the test set that can possibly kill it. Kernel mutants run the
+# kernel suites; store mutants run the store suites, which is both cheaper and
+# more honest — a store check has no business being caught by a conformance test.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 # A build host can supply its own toolchain and scratch paths; the defaults are
@@ -39,8 +43,11 @@ restore() {
   find src -name '*.rs' -exec touch {} +
 }
 
-run_mutant() { # name file marker replacement
-  local name="$1" file="$2" marker="$3" repl="$4"
+KERNEL_TESTS="--lib --test conformance --test findings --test lifecycle --test slice"
+STORE_TESTS="--lib --test durable --test durable_crash"
+
+run_mutant() { # name file marker replacement [test targets]
+  local name="$1" file="$2" marker="$3" repl="$4" targets="${5:-$KERNEL_TESTS}"
   # ONLY=M8 runs the matching mutants only; a full run is still the record.
   if [ -n "${ONLY:-}" ] && [[ "$name" != *"$ONLY"* ]]; then return; fi
   restore
@@ -55,18 +62,27 @@ run_mutant() { # name file marker replacement
   # contains a reference does not silently become a different mutation.
   local esc=${repl//\\/\\\\}
   esc=${esc//&/\\&}
+  esc=${esc//|/\\|}
   sed -i "${line}s|.*|${esc}|" "src/${file}"
   local out
-  out=$(cargo test --lib --test conformance --test findings --test lifecycle --test slice 2>&1)
+  out=$(cargo test $targets --no-fail-fast 2>&1)
   if echo "$out" | grep -q "could not compile\|^error\[E"; then
     echo "MUTANT $name: did not compile"
     echo "$out" | grep -E "^error" | head -3
     return
   fi
+  # The first line that reports a failure names the suite that caught it; on a
+  # survivor every line says zero, so the last one is as good as any.
   local summary failed
-  summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
-  failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z_:]+$' | sed 's/^    //' | sort -u | paste -sd, -)
-  echo "MUTANT $name -> ${summary}"
+  summary=$(echo "$out" | grep "^test result:" | grep -v " 0 failed" | head -1 | sed 's/^test result: //')
+  [ -z "$summary" ] && summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
+  summary=$(echo "$summary" | sed 's/^FAILED\. //; s/^ok\. //')
+  failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z0-9_:]+$' | sed 's/^    //' | sort -u | paste -sd, -)
+  if [ -n "$failed" ]; then
+    echo "MUTANT $name -> FAILED. ${summary}"
+  else
+    echo "MUTANT $name -> SURVIVED. ${summary}"
+  fi
   echo "  caught by: ${failed:-<none>}"
 }
 
@@ -205,6 +221,99 @@ run_mutant "M54-the-summary-generation-wraps" kernel.rs \
 run_mutant "M55-load-accepts-an-unrecorded-lifetime" kernel.rs \
   '        if !self.spent.contains(&self.incarnation) {' '        if false {'
 
+# --- store/codec.rs: canonical encoding, untrusted lengths, total decode ------
+CODEC=store/codec.rs
+run_mutant "S1-codec-trusts-a-declared-count" $CODEC \
+  '        if declared as usize > remaining {' '        if false {' "$STORE_TESTS"
+run_mutant "S2-codec-accepts-unordered-map-keys" $CODEC \
+  '            if last >= &k {' '            if false {' "$STORE_TESTS"
+run_mutant "S3-codec-accepts-a-descending-lifetime-ledger" $CODEC \
+  '            if last >= incarnation {' '            if false {' "$STORE_TESTS"
+run_mutant "S4-codec-reads-any-byte-as-a-boolean" $CODEC \
+  '            value => Err(CodecError::InvalidBool { at, value }),' \
+  '            value => Ok(value != 0),' "$STORE_TESTS"
+run_mutant "S5-codec-ignores-trailing-bytes" $CODEC \
+  '        if self.at == self.buf.len() {' '        if true {' "$STORE_TESTS"
+
+# --- store/frame.rs: format identity and record integrity ---------------------
+FRAME=store/frame.rs
+run_mutant "S6-frame-accepts-a-newer-format" $FRAME \
+  '    if (major, minor) != (FORMAT_MAJOR, FORMAT_MINOR) {' '    if false {' "$STORE_TESTS"
+run_mutant "S7-frame-accepts-unknown-flags" $FRAME \
+  '    if flags != 0 {' '    if false {' "$STORE_TESTS"
+run_mutant "S8-frame-ignores-a-broken-record-checksum" $FRAME \
+  '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], body) != declared {' '    if false {' "$STORE_TESTS"
+run_mutant "S9-frame-treats-a-damaged-prefix-as-a-tail" $FRAME \
+  '    if find_valid_frame(bytes, at + 1).is_some() {' '    if false {' "$STORE_TESTS"
+run_mutant "S10-frame-accepts-a-foreign-payload" $FRAME \
+  '        Kind::Payload { state } if state.store != store => {' \
+  '        Kind::Payload { state } if false => {' "$STORE_TESTS"
+run_mutant "S11-frame-reads-a-short-commit-body" $FRAME \
+  '            None => Err(FrameDefect::CommitBodyLength { len: body.len() as u32 }),' \
+  '            None => Ok(Kind::Commit { commit_rev: CommitRev(0) }),' "$STORE_TESTS"
+run_mutant "S12-frame-overlooks-reserved-header-bits" $FRAME \
+  '    if header[9] != 0 || header[10] != 0 || header[11] != 0 {' '    if false {' "$STORE_TESTS"
+run_mutant "S13-scan-finds-a-commit-boundary-in-every-record" $FRAME \
+  '                if matches!(records.last().map(|record| &record.kind), Some(Kind::Commit { .. })) {' \
+  '                if true {' "$STORE_TESTS"
+# This restores the kind predicate the first review removed: the look-ahead must
+# be able to see a record it cannot interpret, or a future format's record after
+# damage is silently truncated instead of refused.
+run_mutant "S14-scan-lookahead-requires-a-known-kind" $FRAME \
+  '    if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 {' \
+  '    if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 || header[8] > KIND_COMMIT {' \
+  "$STORE_TESTS"
+
+# --- store/file.rs: append order, rollback, append point ----------------------
+FILE=store/file.rs
+run_mutant "S15-append-writes-no-payload" $FILE \
+  '        self.write_all_or_fault(payload, FaultPoint::PayloadWrite)?;' '        let _ = payload;' "$STORE_TESTS"
+run_mutant "S16-append-skips-the-payload-sync" $FILE \
+  '        self.sync_or_fault(FaultPoint::PayloadSync)?;' '        // mutant: the payload is not synced' "$STORE_TESTS"
+run_mutant "S17-append-skips-the-commit-sync" $FILE \
+  '        self.sync_or_fault(FaultPoint::CommitSync)' '        Ok(())' "$STORE_TESTS"
+run_mutant "S18-rollback-does-not-truncate" $FILE \
+  '        let truncated = self.file.set_len(self.valid_len as u64).map_err(|error| io_error("rollback", &error));' \
+  '        let truncated: Result<(), StoreError> = Ok(());' "$STORE_TESTS"
+run_mutant "S19-poisoned-journal-accepts-writes" $FILE \
+  '        if self.poisoned.is_some() {' '        if false {' "$STORE_TESTS"
+run_mutant "S20-append-starts-behind-an-uncommitted-payload" $FILE \
+  '        let at = scan.committed_len;' '        let at = scan.valid_len;' "$STORE_TESTS"
+run_mutant "S21-append-accepts-a-foreign-store" $FILE \
+  '        if state.store != self.store {' '        if false {' "$STORE_TESTS"
+
+# --- store/host.rs: the durability gate and the identity contract -------------
+HOST=store/host.rs
+run_mutant "S22-recovery-ignores-the-rollback-floor" $HOST \
+  '        let recovered = crate::identity::recover(point, history, log, incarnation)?;' \
+  '        let recovered = crate::identity::recover(RecoveryPoint::fencing_only(point.store), history, log, incarnation)?;' \
+  "$STORE_TESTS"
+run_mutant "S23-the-durability-gate-skips-the-next-revision" $HOST \
+  '        if candidate.commit_rev.0 != next {' '        if false {' "$STORE_TESTS"
+run_mutant "S24-durability-without-a-committed-state" $HOST \
+  '        let last = self.journal.last_commit_rev().ok_or(DurabilityError::NoCommittedState)?;' \
+  '        let last = CommitRev(0);' "$STORE_TESTS"
+
+# --- store/floor.rs: monotone, store-bound, atomic replacement ----------------
+FLOOR=store/floor.rs
+run_mutant "S25-floor-may-regress" $FLOOR \
+  '            if seq.0 < durable.0 {' '            if false {' "$STORE_TESTS"
+run_mutant "S26-floor-accepts-a-foreign-record" $FLOOR \
+  '        if found != self.store {' '        if false {' "$STORE_TESTS"
+run_mutant "S27-floor-ignores-its-checksum" $FLOOR \
+  '        if declared != computed {' '        if false {' "$STORE_TESTS"
+run_mutant "S28-floor-reads-a-longer-file" $FLOOR \
+  '        if bytes.len() > FLOOR_LEN {' '        if false {' "$STORE_TESTS"
+run_mutant "S29-floor-update-skips-the-directory-sync" $FLOOR \
+  '        for point in [FaultPoint::FloorRename, FaultPoint::FloorDirSync] {' \
+  '        for point in [FaultPoint::FloorRename] {' "$STORE_TESTS"
+# Writes the commit frame before the payload sync. The pair still ends with both
+# frames and the same bytes, so only a rollback that keeps the written prefix can
+# tell the order apart.
+run_mutant "S30-append-writes-the-commit-before-the-payload-is-durable" $FILE \
+  '        self.sync_or_fault(FaultPoint::PayloadSync)?;' \
+  '        self.write_all_or_fault(commit, FaultPoint::CommitWrite)?;' "$STORE_TESTS"
+
 # --- adapter: the host-side obligations (run against the real binary) ----------
 # These are not kernel properties: the kernel records that a block is eligible for
 # refold, it cannot know whether the host surfaced the text. A mutant here is only
@@ -240,10 +349,12 @@ run_adapter_mutant() { # name marker replacement
   # binary the mutant just built and cargo would leave that binary in place.
   touch "$ADAPTER"
   local failed count
-  failed=$(echo "$out" | grep '^FAIL ' | sed 's/^FAIL //' | head -3 | paste -sd'; ' -)
+  # bun prints a failing check as "FAIL <name> (undefined)"; the trailing marker is
+  # its own formatting, not part of the name, so it is trimmed for the log.
+  failed=$(echo "$out" | grep '^FAIL ' | sed 's/^FAIL //; s/ (undefined)$//' | head -3 | paste -sd';' -)
   count=$(echo "$out" | grep -c '^FAIL ')
   echo "MUTANT $name -> $([ -n "$failed" ] && echo FAILED || echo SURVIVED)"
-  echo "  caught by ($count failed): ${failed:-<none>}"
+  echo "  caught by ($count failed): ${failed//;/; }"
 }
 
 run_adapter_mutant "A1-restore-does-not-expose-material" \
@@ -257,5 +368,5 @@ run_adapter_mutant "A3-lifecycle-leaves-the-turn-cache-stale" \
 
 restore
 echo "--- restored ---"
-cargo test --lib --test conformance --test findings --test lifecycle --test slice 2>&1 | grep -E "^test result:"
+cargo test --lib --test conformance --test findings --test lifecycle --test slice --test durable --test durable_crash 2>&1 | grep -E "^test result:"
 tree_provenance TREE-AFTER

@@ -29,8 +29,8 @@ Observed with `cargo 1.99.1` / `rustc 1.99.1`: `34 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
 `src/store/` unit tests), `59 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `28 passed` in `tests/durable.rs` and `2 passed` in
-`tests/durable_crash.rs` — 191 in total, plus one `compile_fail` doctest.
+`tests/slice.rs`, `33 passed` in `tests/durable.rs` and `2 passed` in
+`tests/durable_crash.rs` — 196 in total, plus one `compile_fail` doctest.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -43,10 +43,13 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 
 ## Mutation check (do the tests discriminate?)
 
-`./mutants.sh` disables exactly one guard at a time, runs the suite (library,
-conformance, findings, lifecycle, slice), prints the catching tests, and restores
-`src/` from a pristine copy. Observed: **58/58 mutants killed**, no survivor (55
-kernel/identity/tier mutants plus the three adapter mutants below):
+`./mutants.sh` disables exactly one guard at a time, runs the test sets that can
+possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
+library, durable, durable_crash for the store), prints the catching tests, and
+restores `src/` from a pristine copy. Observed: **88/88 mutants killed**, no survivor
+(55 kernel/identity/tier mutants, 30 file-backed-store mutants and the three adapter
+mutants below). The tables name the check each mutant is aimed at catching;
+`MUTATION-EVIDENCE.log` lists every test that failed:
 
 | mutant | disabled guard | caught by |
 |---|---|---|
@@ -106,6 +109,44 @@ kernel/identity/tier mutants plus the three adapter mutants below):
 | M54 | the summary generation wraps instead of refusing | `a_block_at_the_refold_limit_is_refused_rather_than_wrapped` |
 | M55 | a payload may wear a lifetime its own ledger never recorded | `a_payload_whose_current_lifetime_is_unrecorded_is_refused` |
 
+Thirty mutants cover the file-backed store in `src/store/` — the canonical codec,
+the frame and preamble, the append protocol and its rollback, the recovery
+classification and the rollback floor. They run the store's own suites, because a
+store check has no business being caught by a conformance test:
+
+| mutant | disabled guard | caught by |
+|---|---|---|
+| S1 | a declared count may exceed the bytes left | `store::codec::tests::a_declared_length_beyond_the_buffer_is_refused_before_allocating` |
+| S2 | map keys need not ascend | `store::codec::tests::duplicate_map_keys_are_not_canonical`, `out_of_order_map_keys_are_not_canonical` |
+| S3 | the lifetime ledger may descend | `store::codec::tests::the_spent_ledger_must_ascend` |
+| S4 | any byte is a boolean | `store::codec::tests::a_two_is_not_a_bool_and_255_is_not_a_tag` |
+| S5 | trailing bytes are ignored | `store::codec::tests::trailing_bytes_are_refused` |
+| S6 | the preamble version is not compared | `an_unsupported_major_version_is_refused_explicitly` |
+| S7 | unknown preamble flags are accepted | `every_incompatible_format_is_refused_by_name` |
+| S8 | a record checksum is not verified | `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
+| S9 | a damaged prefix is read as a tail | `an_unknown_kind_frame_after_damage_fails_closed`, `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
+| S10 | a payload may name another store | `a_preamble_for_another_store_is_refused_and_so_is_a_foreign_payload` |
+| S11 | a commit body of any length is accepted | `every_incompatible_format_is_refused_by_name` |
+| S12 | reserved header bits are not checked | `every_incompatible_format_is_refused_by_name` |
+| S13 | every record closes a commit boundary | `a_payload_without_its_commit_recovers_the_previous_commit`, `an_append_after_an_uncommitted_payload_truncates_to_the_last_commit_boundary`, `store::frame::tests::a_complete_payload_without_a_commit_is_a_candidate_not_damage`, `torn_tail_is_discarded_before_the_next_append` |
+| S14 | the look-ahead requires a known record kind | `an_unknown_kind_frame_after_damage_fails_closed` |
+| S15 | the payload frame is never written | many (the pair no longer exists) |
+| S16 | the payload is not synced before the commit is written | `injected_payload_sync_failure_commits_nothing`, `a_payload_sync_failure_never_leaves_a_commit_behind` |
+| S17 | the commit is not synced | `injected_commit_sync_failure_reports_and_never_publishes` |
+| S18 | a failed append is not rolled back | `injected_payload_sync_failure_commits_nothing`, `injected_commit_sync_failure_reports_and_never_publishes`, `a_payload_sync_failure_never_leaves_a_commit_behind` |
+| S19 | a poisoned journal accepts writes | `a_journal_that_cannot_roll_back_refuses_all_further_writes` |
+| S20 | append resumes behind an uncommitted payload | `an_append_after_an_uncommitted_payload_truncates_to_the_last_commit_boundary`, `torn_tail_is_discarded_before_the_next_append` |
+| S21 | append accepts a state from another store | `the_durability_gate_refuses_a_revision_that_is_not_the_next_one` |
+| S22 | recovery ignores the rollback floor | `a_floor_ahead_of_the_journal_is_a_rollback` |
+| S23 | the durability gate skips the next revision | `the_durability_gate_refuses_a_revision_that_is_not_the_next_one` |
+| S24 | a journal with no committed state takes a write | `a_journal_without_a_committed_state_cannot_take_a_write`, `the_durability_gate_refuses_a_revision_that_is_not_the_next_one`, and the recovery/equivalence tests |
+| S25 | the floor may regress | `floor_write_is_atomic_and_monotone`, `store::floor::tests::a_record_round_trips_and_a_damaged_one_is_an_error` |
+| S26 | a floor record may belong to another store | `a_damaged_floor_fails_closed_instead_of_reading_as_absent`, `store::floor::tests::a_record_for_another_store_is_refused` |
+| S27 | the floor checksum is not verified | `a_damaged_floor_fails_closed_instead_of_reading_as_absent`, `store::floor::tests::a_record_round_trips_and_a_damaged_one_is_an_error` |
+| S28 | a longer floor file is read as a record | `a_damaged_floor_fails_closed_instead_of_reading_as_absent` |
+| S29 | the floor rename is not synced through the directory | `an_interrupted_floor_update_keeps_the_previous_floor` |
+| S30 | a commit may be written before the payload is durable | `a_payload_sync_failure_never_leaves_a_commit_behind` (the pair's byte order changes too, so the read-back tests catch it as well) |
+
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
 obligations of findings 2 and 3 are discriminated, not merely the kernel ones:
@@ -119,15 +160,11 @@ obligations of findings 2 and 3 are discriminated, not merely the kernel ones:
 `ONLY=<name-fragment>` runs a subset (used while re-anchoring a stale marker); a
 full run is the record.
 
-The harness predates `src/store/` and mutates nothing in it: the file-backed
-store is covered by `tests/durable.rs` and `tests/durable_crash.rs`, not yet by a
-mutant run, so no mutant-kill count is claimed for it.
-
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
-`&`/`\` in replacements, so a source shift or a sed metacharacter cannot turn a
-mutant into a different mutation. The harness edits and restores `src/` in place —
-run it in a scratch copy of the crate.
+`&`, `\` and `|` in replacements, so a source shift or a sed metacharacter cannot
+turn a mutant into a different mutation. The harness edits and restores `src/` in
+place — run it in a scratch copy of the crate.
 
 A kill log is evidence only for the tree it was produced from, so the harness
 prints the branch, head commit and digests of the index, the working tree and the

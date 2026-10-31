@@ -459,10 +459,11 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 15 lib + 59 conformance + 28 lifecycle + 11 findings + 29 slice = 142 tests,
-plus one `compile_fail` doctest guarding `identity::adopt`; 58/58 mutants killed
-(`mutants.sh`, evidence in `MUTATION-EVIDENCE.log`), including three adapter mutants
-driven through `demo/codex-live/checks/lifecycle.ts`.
+Suite: 34 lib + 59 conformance + 28 lifecycle + 11 findings + 29 slice + 33 store +
+2 process-abort = 196 tests, plus one `compile_fail` doctest guarding `identity::adopt`;
+88/88 mutants killed (`mutants.sh`, evidence in `MUTATION-EVIDENCE.log`) — 55 kernel
+mutants, 30 file-backed-store mutants and three adapter mutants driven through
+`demo/codex-live/checks/lifecycle.ts`.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
 `366c7fe` and passes here.
 `cargo run --bin acp-lifecycle-demo` prints the lifecycle end to end
@@ -559,7 +560,7 @@ remediated here, none of them a regression of the five findings above.
 | F1 | `for_children(&[u8::MAX])` returns a silent tie that contradicts the unqualified "strictly above" wording | `tiers::for_children_checked -> Option<u8>` reports the exhausted scale (`None`); `for_children` keeps its total signature, saturates and says so; `a_parent_sits_above_its_children` pins both | policy |
 | F2 | `identity::check` compared only the recovered state's *current* lifetime, so inc1 → inc2 → inc1 was accepted after an intervening recovery | `State.spent: BTreeSet<Incarnation>` records every lifetime the store wrote under; `check` refuses any member (`IdentityReuse`), `adopt` inserts the new one, `validate_provenance` refuses a state whose lifetime is unrecorded (`Defect::LifetimeUnrecorded`); pinned by `a_lifetime_from_an_earlier_recovery_is_not_handed_back` | kernel |
 | F3 | `docs/contract.md` C1 was still scoped to an epoch and the recovery spec's required C7–C9 were absent | C1 scoped to `(store, incarnation, epoch)` with the "an epoch is not a life" argument; C7 identity freshness, C8 ordered rollback state, C9 guarantee declaration added | contract text |
-| F4 | the adapter obligations of findings 2 and 3 had no mutant and no sandbox preset, so the kill table covered the kernel only | adapter mutants `A1`/`A2` run the built `acp-project` through `checks/lifecycle.ts`; the harness then reported 57/57 (54 code mutants — `M53` spent-lifetime reuse and `M54` summary-generation wrap added for that round — plus adapter `A1`, `A2` and `A3` from §7.4); §7.6 adds `M55`, so the current record is 58/58 | adapter |
+| F4 | the adapter obligations of findings 2 and 3 had no mutant and no sandbox preset, so the kill table covered the kernel only | adapter mutants `A1`/`A2` run the built `acp-project` through `checks/lifecycle.ts`; the harness then reported 57/57 (54 code mutants — `M53` spent-lifetime reuse and `M54` summary-generation wrap added for that round — plus adapter `A1`, `A2` and `A3` from §7.4); §7.6 adds `M55`, so the record at that round was 58/58 | adapter |
 | F5 | the lifecycle replay cache was body-keyed but ignored intervening turns, so a retry after another turn replayed a stale projection | a successful turn clears `last_lifecycle`; `a retry after an intervening turn is planned again, not replayed` shows the reply is a fresh refusal (`AlreadyRestored`) rather than the cached answer | adapter |
 | F6 | `refolds += 1` could wrap `u32` and re-validate superseded `summary_version`s | `Defect::RefoldLimit` refuses a refold at `u32::MAX` before planning; pinned by `a_block_at_the_refold_limit_is_refused_rather_than_wrapped` | kernel |
 | F7 | D2 required "every active ancestor" to be restored, which the code does not check | the clause is vacuous, not missing: a fold consumes its children, so any block with an active parent is retired and fails `RetiredBlock` at `validate_block_ref` before eligibility is asked; D2 now says exactly that | contract text |
