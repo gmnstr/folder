@@ -190,6 +190,11 @@ impl DurableHost {
         if candidate.commit_rev.0 != next {
             return Err(DurabilityError::NotNextCommit { last: last.0, candidate: candidate.commit_rev.0 }.into());
         }
+        // Recovery validates the graph it reads back (`State::validate_provenance`),
+        // so the write side must apply the same rule: a state recovery refuses must
+        // never become the only durable copy.
+        let provenance = candidate.validate_provenance();
+        provenance.map_err(|defect| DurabilityError::InvalidState(Fault::Defect(defect)))?;
         Ok(self.journal.append(candidate)?)
     }
 

@@ -123,6 +123,14 @@ clone only after the append returned `Ok`. A rejection (a fault, `NotARewrite`, 
 writes nothing. A gate failure (`DurabilityError::NotNextCommit`) writes nothing and leaves the
 in-memory kernel at the previous state.
 
+The gate also refuses a state recovery would reject: before appending, `durably_record` runs
+`State::validate_provenance` and returns `DurabilityError::InvalidState(Fault::Defect(..))` when the
+block graph is incoherent (`check_block_shape`, `check_retirement_status`, `check_acyclic`). Recovery
+validates every state it reads back, and the journal is the only copy that survives a process, so a
+state refused on the way in must be refused on the way out — otherwise the host records a journal it
+can never open again. This is deliberately fail-closed rather than a repair: the gate reports the
+candidate it was handed and writes nothing rather than guessing which blocks to drop.
+
 Consequences, by construction:
 
 * a commit frame can never exist on disk without its payload frame, because the payload write and

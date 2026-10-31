@@ -8,7 +8,8 @@ use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, HostError, Kind, Log, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, Kernel, OmitReason, Op, Prepared,
-    Accounted, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation, State, View, ViewError,
+    Accounted, BlockStatus, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation,
+    Retirement, State, View, ViewError,
 };
 use acp_txn::{BlockId, CommitRev, Epoch, GroupId, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId};
 
@@ -611,6 +612,60 @@ fn changed_content_under_an_unchanged_identity_invalidates_the_block() {
     assert!(kept.is_empty());
     assert_eq!(invalidated, vec![block]);
     assert!(k.state().blocks.is_empty(), "raw id equality must not preserve dependent state");
+}
+
+#[test]
+fn invalidating_a_consuming_parent_drops_the_retired_child_that_names_it() {
+    // Consumption is a one-way edge between two blocks: the child is retired and
+    // names the parent, the parent lists the child. If a rewrite invalidates the
+    // parent, dropping only the parent leaves the child retired under a parent
+    // that no longer exists, and that state is invalid — `validate_provenance`
+    // refuses it as `ConflictingBlockOps`. Invalidation therefore has to close
+    // over the edge in both directions.
+    let mut h = hist(6);
+    let mut k = Kernel::new(&h);
+    let v = k.issue_view(&h).unwrap();
+    let inner = vec![MsgId(1), MsgId(2)];
+    let ops = vec![fold(k.view(v).unwrap(), &inner, vec![], "inner")];
+    let p = k.prepare(&h, def(1, v, ops, cover_with(&h, &inner))).unwrap();
+    let AcceptOutcome::Committed { blocks, .. } = k.accept(&h, &p).unwrap() else { panic!() };
+    let child = blocks[0];
+
+    let outer = vec![MsgId(3), MsgId(4)];
+    let v = k.issue_view(&h).unwrap();
+    let ops = vec![fold(k.view(v).unwrap(), &outer, vec![child], "outer")];
+    let p = k.prepare(&h, def(2, v, ops, cover_with(&h, &outer))).unwrap();
+    let AcceptOutcome::Committed { blocks, .. } = k.accept(&h, &p).unwrap() else { panic!() };
+    let parent = blocks[0];
+    assert_eq!(
+        k.state().blocks[&child].status,
+        BlockStatus::Retired(Retirement::Consumed(parent)),
+        "consumption must be recorded on the child"
+    );
+    assert!(k.state().validate_provenance().is_ok());
+
+    // Rewrite the parent's own sources only: the child's material is untouched, so
+    // nothing except the consumption edge itself could invalidate the child.
+    let mut authored = h.carry_all();
+    authored[2].content = "rewritten under the parent".to_string();
+    h.rewrite(&authored).unwrap();
+
+    let Reconciliation::Reconciled { kept, invalidated, .. } = k.reconcile(&h) else { panic!() };
+    assert_eq!(
+        invalidated,
+        vec![child, parent],
+        "the rewritten parent is invalidated and the child it consumed goes with it"
+    );
+    assert!(
+        kept.is_empty(),
+        "the child cannot outlive the parent that consumed it: it is retired under a block that is gone"
+    );
+    assert!(k.state().blocks.is_empty(), "no block survives a rewrite that invalidates the only parent");
+    assert!(
+        k.state().validate_provenance().is_ok(),
+        "reconciliation must never leave a state the recovery path would refuse: {:?}",
+        k.state().validate_provenance()
+    );
 }
 
 #[test]

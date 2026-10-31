@@ -65,6 +65,11 @@ pub enum DurabilityError {
     /// The candidate's commit revision does not follow the durable one, so two
     /// different states would claim the same revision.
     NotNextCommit { last: u64, candidate: u64 },
+    /// The candidate is not a state recovery would accept: its blocks do not form
+    /// a coherent provenance graph. The journal is the only copy that survives a
+    /// process, so a state refused on the way back in must be refused on the way
+    /// out — otherwise the host records a journal it can never open again.
+    InvalidState(Fault),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

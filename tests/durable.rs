@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use acp_txn::history::History;
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, Kind, Log, RecoverError};
-use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Kernel, Op, Prepared, ProposalDef, State};
+use acp_txn::kernel::{
+    AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FoldRange, Kernel, Op, Prepared, ProposalDef,
+    Reconciliation, Retirement, State,
+};
 use acp_txn::store::crc::{crc32, crc32_pair};
 use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
 use acp_txn::store::{
@@ -1715,4 +1718,124 @@ fn a_stale_checkpoint_temporary_file_is_removed_before_the_write() {
 
     let scan = Journal::read(&path, store()).expect("scan");
     assert_eq!(scan.records.len(), 2);
+}
+
+/// Fold a span and name the blocks it consumes, so the parent records the edge.
+fn fold_consuming(
+    host: &mut DurableHost,
+    h: &History,
+    proposal: u64,
+    start: usize,
+    end: usize,
+    children: Vec<BlockId>,
+    summary: &str,
+) -> BlockId {
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let view = host.kernel.issue_view(h).expect("view");
+    let refs: Vec<_> = (start..=end)
+        .map(|i| host.kernel.view(view).expect("view exists").msg_ref_at(i).expect("ref"))
+        .collect();
+    let op = Op::Fold { sources: refs, children, summary: summary.to_string(), tier: 2 };
+    let prepared: Prepared =
+        host.kernel.prepare(h, def(proposal, view, vec![op], cover_with(h, &covered))).expect("prepared");
+    match host.accept(&prepared).expect("accepted").0 {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_invalidating_rewrite_of_a_consumer_drops_the_retired_child_and_recovers() {
+    // Discriminates: a retired block names the block that consumed it. When a
+    // rewrite invalidates the consumer, the child cannot be kept -- the name it
+    // carries would point at a block the same reconciliation removed, which is
+    // exactly the shape recovery refuses. The durable host must therefore write a
+    // state it can open again, and the rewritten history must still be
+    // projectable afterwards.
+    let s = Scratch::new("rewrite-consumer");
+    let path = s.path("journal");
+    let mut h = hist(6);
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let child = fold_once(&mut host, &h, 1, 0, 1, "the child");
+    let parent = fold_consuming(&mut host, &h, 2, 2, 3, vec![child], "the parent");
+    assert_eq!(host.kernel.state().blocks[&child].status, BlockStatus::Retired(Retirement::Consumed(parent)));
+
+    let mut authored = h.carry_all();
+    authored[2].content = "rewritten under the parent".to_string();
+    h.rewrite(&authored).expect("rewrite");
+    host.history = h.clone();
+
+    let (outcome, durable) = host.reconcile().expect("reconcile");
+    let commit_rev = match outcome {
+        Reconciliation::Reconciled { kept, invalidated, commit_rev, .. } => {
+            assert!(kept.is_empty(), "the child cannot outlive the parent that consumed it: {kept:?}");
+            let mut expected = vec![child, parent];
+            expected.sort();
+            assert_eq!(invalidated, expected, "the rewritten parent and the child it consumed both go");
+            commit_rev
+        }
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert_eq!(durable, Some(commit_rev));
+    assert!(host.kernel.state().blocks.is_empty());
+    assert!(host.kernel.state().validate_provenance().is_ok(), "the written state must be one recovery accepts");
+
+    drop(host);
+    let mut host = open(&path, &h, 2).expect("the rewritten state recovers");
+    assert_eq!(host.kernel.state().commit_rev, commit_rev);
+    assert!(host.kernel.state().blocks.is_empty());
+
+    // Explicit re-projection: the surviving messages are restated as retained.
+    let view = host.kernel.issue_view(&h).expect("view");
+    let prepared = host
+        .kernel
+        .prepare(&h, def(3, view, vec![], carry_all(&h)))
+        .expect("re-projection prepared");
+    match host.accept(&prepared).expect("re-projection accepted").0 {
+        AcceptOutcome::Committed { blocks, .. } => assert!(blocks.is_empty(), "retention only"),
+        other => panic!("a repair must commit, got {other:?}"),
+    }
+    assert_eq!(host.kernel.state().accounting.len(), h.items().len());
+
+    // And normal work continues on top of the repaired accounting.
+    let again = fold_once(&mut host, &h, 4, 0, 1, "the corrected span");
+    let recovered = open(&path, &h, 3).expect("recover after re-projection");
+    assert_eq!(recovered.kernel.state().blocks.len(), 1);
+    assert!(recovered.kernel.state().blocks.contains_key(&again));
+    assert_eq!(recovered.kernel.state().accounting.len(), h.items().len());
+}
+
+#[test]
+fn the_durability_gate_refuses_a_state_that_recovery_would_reject() {
+    // Discriminates: the journal is the only copy that survives the process, so a
+    // state whose provenance graph is incoherent must never reach it. Writing it
+    // would leave a journal no later process can open, which is worse than
+    // refusing the commit that asked for it.
+    let s = Scratch::new("invalid-gate");
+    let path = s.path("journal");
+    let mut h = hist(6);
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let child = fold_once(&mut host, &h, 1, 0, 1, "the child");
+    let parent = fold_consuming(&mut host, &h, 2, 2, 3, vec![child], "the parent");
+    assert_eq!(host.journal.last_commit_rev(), Some(CommitRev(2)));
+
+    // The shape reconciliation used to produce: the parent is gone, its retired
+    // child still names it.
+    let mut orphaned = host.kernel.state().clone();
+    orphaned.blocks.remove(&parent);
+    orphaned.commit_rev = CommitRev(orphaned.commit_rev.0 + 1);
+
+    let before = fs::read(&path).expect("journal bytes");
+    let refused = host.durably_record(&orphaned).expect_err("an incoherent state must not be written");
+    assert_eq!(
+        refused,
+        DurableError::NotDurable(DurabilityError::InvalidState(Fault::Defect(Defect::ConflictingBlockOps(child))))
+    );
+    assert_eq!(fs::read(&path).expect("journal bytes"), before, "a refused state writes nothing");
+    assert_eq!(host.journal.last_commit_rev(), Some(CommitRev(2)), "the durable position is unchanged");
+
+    drop(host);
+    let recovered = open(&path, &h, 2).expect("the journal is still recoverable");
+    assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
+    assert!(recovered.kernel.state().blocks.contains_key(&parent));
 }

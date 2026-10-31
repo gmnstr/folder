@@ -251,6 +251,10 @@ run_mutant "M55-load-accepts-an-unrecorded-lifetime" kernel.rs \
 run_mutant "M56-a-post-reconcile-reprojection-is-a-no-op" kernel.rs \
   '        self.state.commit_rev == CommitRev(0)' '        true'
 
+run_mutant "M57-a-retired-child-survives-the-consumer-that-retired-it" kernel.rs \
+  '            if dropped.contains(&parent) || !self.state.blocks.contains_key(&parent) {' \
+  '            if false {'
+
 # --- store/codec.rs: canonical encoding, untrusted lengths, total decode ------
 CODEC=store/codec.rs
 STREAM=store/stream.rs
@@ -367,6 +371,10 @@ run_mutant "S41-compaction-accepts-a-candidate-original-state-at-the-durable-rev
   '        if !self.committed_payload_is(&payload)? {' '        if false {' "$STORE_TESTS"
 run_mutant "S42-an-append-writes-past-a-pending-directory-sync" $FILE \
   '        if !self.dir_sync_pending {' '        if true {' "$STORE_TESTS"
+
+run_mutant "S43-the-durability-gate-writes-a-state-recovery-would-refuse" $HOST \
+  '        let provenance = candidate.validate_provenance();' \
+  '        let provenance: Result<(), Defect> = Ok(());' "$STORE_TESTS"
 
 # --- one-pass recovery: the sink rules the record list used to hold -----------
 run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \

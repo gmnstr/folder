@@ -27,10 +27,10 @@ cargo test
 
 Observed with `cargo 1.99.1` / `rustc 1.99.1`: `35 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
-`src/store/` unit tests), `59 passed` in `tests/conformance.rs`, `28 passed` in
+`src/store/` unit tests), `61 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `45 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 210 in total,
+`tests/slice.rs`, `47 passed` in `tests/durable.rs`, `2 passed` in
+`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 214 in total,
 plus one `compile_fail` doctest.
 
 Both integration binaries need no files outside this directory, so each compiled
@@ -47,8 +47,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **101/101 mutants killed**, no survivor
-(56 kernel/identity/tier mutants, 42 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **103/103 mutants killed**, no survivor
+(57 kernel/identity/tier mutants, 43 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -292,6 +292,11 @@ membership, and when its child blocks survived; otherwise it is invalidated and
 the caller must re-project — by folding the corrected span again, or by
 restating every surviving message as retained with no block at all, which
 commits because the accounting it produces differs from the accepted one.
+Consumption is an edge with two ends: a parent is invalidated when a child it
+consumed is, and a retired child is invalidated when the block that consumed it
+is, because a retired block names its consumer and that name cannot outlive the
+block. Dropping the parent alone would leave a retired child pointing at a block
+that no longer exists — the shape recovery refuses.
 Inserting unrelated content between two retained sources, reordering, changing
 content under an unchanged id, or changing grouping each invalidate the block. Rewriting back to earlier bytes resurrects
 nothing (`aba_rewrite_back_to_identical_bytes_resurrects_nothing`). A truncated

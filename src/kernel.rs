@@ -1225,6 +1225,16 @@ impl Kernel {
     }
 
     fn block_invalidated(&self, block: &Block, history: &History, dropped: &BTreeSet<BlockId>) -> bool {
+        // Consumption is an edge with two ends. A block drops when a child it
+        // consumed drops, and equally when the parent that consumed *it* drops: a
+        // retired child names its consumer, and that name must not outlive the
+        // block. Checking only downward would keep a retired child pointing at a
+        // parent this same pass removed, which `validate_provenance` refuses.
+        if let BlockStatus::Retired(Retirement::Consumed(parent)) = block.status {
+            if dropped.contains(&parent) || !self.state.blocks.contains_key(&parent) {
+                return true;
+            }
+        }
         if block.children.iter().any(|c| dropped.contains(c)) {
             return true;
         }

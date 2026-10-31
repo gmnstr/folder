@@ -3,10 +3,10 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 211 executable tests (35 library + 60 conformance + 28
-reversible-lifecycle + 11 finding reproductions + 29 compression slice + 45
-file-backed store + 2 process-abort durability + 1 tail-memory bound) + 101/101
-killed mutants (56 kernel mutants, 42 file-backed-store mutants and three adapter
+Evidence depth: 214 executable tests (35 library + 61 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice + 47
+file-backed store + 2 process-abort durability + 1 tail-memory bound) + 103/103
+killed mutants (57 kernel mutants, 43 file-backed-store mutants and three adapter
 mutants run against the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -645,3 +645,50 @@ constant; the single-writer assumption is unchanged, so two processes still cann
 journal; and no power-loss claim is made anywhere in this section — the interruption results
 are injected faults and real truncations of real files (`docs/durable-store.md` §6.2), not a
 power cut.
+
+## 13. Reconciliation over the consumption edge, and a write-side validity gate
+
+A rewrite invalidates a block whose ordered sources changed and, transitively, every block that
+consumed it. The rule was one-directional: `block_invalidated` asked only whether a *child* had
+been dropped (`block.children.iter().any(|c| dropped.contains(c))`). Consumption is recorded on
+both ends — the child's status becomes `Retired(Retirement::Consumed(parent))` and the parent
+keeps the child in `children` — so invalidating the *parent* left the retired child in place,
+naming a block the same pass had removed. `State::validate_provenance` refuses exactly that shape
+(`check_retirement_status` returns `Defect::ConflictingBlockOps(child)`), and `Kernel::reconcile`
+never validated its own result: it dropped the parent, kept the child and returned
+`Reconciled { kept: [child], invalidated: [parent] }`. `DurableHost::reconcile` then appended that
+state to the journal, so the corruption was durable — recovery validates on the way in
+(`Kernel::from_state` → `State::validate_provenance` → `Fault::Defect`), which made the journal
+unopenable rather than silently wrong.
+
+Reproduction, red before the fix: fold messages 1–2 into `child`, fold messages 3–4 into `parent`
+with `children: [child]`, rewrite message 3's content only, reconcile. Before the fix
+`kept` held the retired child and `blocks` still contained it; the test failed at
+`the child cannot outlive the parent that consumed it: it is retired under a block that is gone`.
+After the fix the same reconciliation drops both, `invalidated == [BlockId(1), BlockId(2)]`, and
+`validate_provenance()` is `Ok` — the child goes with the parent, and every block that consumed the
+child then follows through the existing downward rule, so the closure is two-way and cascading
+without a second traversal.
+
+Two changes carry it. `block_invalidated` now returns true for a block whose status is
+`Retired(Consumed(parent))` when `dropped` contains the parent **or** the parent is absent from the
+map — the map still holds blocks during the fixpoint, because `reconcile` retains only after it, so
+both arms are needed to cover a parent removed by the same pass and one missing for any other
+reason. And `DurableHost::durably_record` now applies recovery's predicate before it writes:
+`DurabilityError::InvalidState(Fault)` when `State::validate_provenance` rejects the candidate,
+checked after the revision gate and before `journal.append`, so a state the recovery path would
+refuse is refused on the way out. The gate is fail-closed and reports rather than repairs: the
+journal is the only copy that survives a process, and a host that guessed which blocks to drop
+would be inventing a commit nobody accepted. The cost is one provenance walk per commit, on a path
+that already encodes and syncs the whole state; the invalidating test measures nothing because
+there is nothing to measure — the walk is the same one recovery already performs.
+
+Verification beyond the two reproductions: the durable test reopens the journal after the
+reconciliation at a fresh incarnation and finds the same `commit_rev` with no blocks, re-projects
+all six messages with `carry_all` (a real commit, not a no-op), folds one more block afterwards, and
+recovers once more with that block present — so the repair is durable, explicit and does not
+poison later acceptance. The gate test removes a block from the committed tip, bumps the revision,
+and asserts `DurableError::NotDurable(DurabilityError::InvalidState(Fault::Defect(
+Defect::ConflictingBlockOps(child))))` with the journal byte-identical and the previous position
+still recoverable. `M57` (invalidation drops the parent's arm) and `S43` (the gate skips the walk)
+are the mutants for the two guards.
