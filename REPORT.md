@@ -127,17 +127,18 @@ Commands (exact):
 
 ```
 cargo test --offline
-# test result: ok. 35 passed; … (library, 20 of them src/store)
-# test result: ok. 59 passed; … (conformance)
-# test result: ok. 43 passed; … (file-backed store)
+# test result: ok. 37 passed; … (library, 20 of them src/store)
+# test result: ok. 63 passed; … (conformance)
+# test result: ok. 48 passed; … (file-backed store)
 # test result: ok. 2 passed;  … (process-abort durability)
 # test result: ok. 1 passed;  … (tail-memory bound)
 # test result: ok. 28 passed; … (reversible lifecycle)
 # test result: ok. 11 passed; … (finding reproductions)
 # test result: ok. 29 passed; … (compression slice)
+# doctest: ok. 1 passed; … (the compile_fail identity bound)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 101 mutants, 101 killed, 0 survivors, 0 compile failures
+# 107 mutants, 107 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -448,8 +449,8 @@ a non-zero cargo exit also counts as a kill, which is how an abort is told apart
 survivor. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now
 a non-zero exit, because a run that cannot put the tree back is not evidence for anything.
 The recorded log is generated with the log path outside the checkout, so its `TREE` block
-names a clean tree at the commit it was run against — `531f030`, which is the head of the
-branch, so the log and the code it covers are the same revision.
+names a clean tree at the commit it was run against — `90d82df`, which is the commit the
+round-four review verified, so the log and the code it covers are the same revision.
 
 The ordering test took two attempts and the first is worth recording: it armed the payload
 sync and the rollback sync and asserted that the file kept a complete payload frame and no
@@ -472,7 +473,8 @@ differed from the opening one even though `index` and `worktree` — the digests
 crate — matched and `src/` was byte-identical to the commit under test. Rather than argue the
 comparison away, every recorded run since has been produced in a scratch `git worktree` of the
 commit under test, which has no foreign files: the log in `MUTATION-EVIDENCE.log` was produced
-that way at `531f030`, and both its `TREE` blocks are identical, untracked digest included.
+that way at `90d82df`, and both its `TREE` blocks are identical, untracked digest
+included (`head=90d82dfc29a8cb04b46cd13a6fc4fd8aa5dd6d44`, `index=6fb95cd6…cb6fb`).
 
 What this does not establish: a killed mutant shows that some test fails when a guard is
 removed; it does not show that the *failure is the one the guard promises*. The store
