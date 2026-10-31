@@ -86,7 +86,8 @@ rewrite that changes one folded message invalidates the block. An invalidated
 block's messages lose their coverage and are therefore left without an accepted
 disposition, so the next `render` fails with `Unaccounted` rather than silently
 restoring the text or printing the stale summary. The host then re-projects —
-folding the corrected span again is the path the tests pin.
+either by folding the corrected span again, or by restating every surviving
+message as retained with no block at all.
 
 **Continuation.** Folding does not disturb the surviving tail: every surviving
 message's `MsgRef` still validates after a commit and after a later append, and a
@@ -149,11 +150,11 @@ exits non-zero on any `FAIL`.
   allocates every content string; nothing is cached between calls.
 - Overlap is rejected per message. A host that wants the reference's
   "skip already-covered messages" behaviour must narrow the range itself.
-- After an invalidating rewrite there is no "keep everything, re-project" op: an
-  empty proposal that merely retains every message is a `NoOp` and writes no
-  accounting, so the host must either fold the changed span again or omit
-  messages with a reason. A projection-only commit (a re-retain with no block) is
-  the obvious next increment; it is not in this slice.
+- A re-projection after an invalidating rewrite may be a projection-only commit:
+  an all-retain restatement with no block, which commits because the accounting
+  it produces differs from the accepted one. It records retention and nothing
+  else, so a host that wants the repair to say *why* a message is retained has no
+  place to say it: `OmitReason` is attached to omission, not retention.
 - `render` is the only consumer that checks the epoch. `projection()` reads
   committed state alone, so it cannot notice a history it was never given; a host
   that calls `render` with the wrong history gets the error, one that only reads

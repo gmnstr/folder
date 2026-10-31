@@ -1322,6 +1322,91 @@ fn a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap() {
 }
 
 #[test]
+fn an_all_retain_reprojection_after_reconciliation_is_a_commit() {
+    // The shortcut this test pins is only about pristine state: nothing committed,
+    // no block, nothing accounted, so the projection already shows every message
+    // verbatim and restating that writes nothing.
+    let pristine = hist(3);
+    let mut fresh = Kernel::new(&pristine);
+    let v = fresh.issue_view(&pristine).unwrap();
+    let p = fresh.prepare(&pristine, def(1, v, vec![], retain_all(&pristine))).unwrap();
+    assert_eq!(
+        fresh.accept(&pristine, &p).unwrap(),
+        AcceptOutcome::NoOp,
+        "an all-retain proposal on pristine state writes nothing"
+    );
+
+    // Fold every message so its accounting is coverage of one block and nothing else.
+    let mut h = hist(12);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let ids: Vec<MsgId> = h.items().iter().map(|m| m.id).collect();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ops = vec![fold(host.kernel.view(v).unwrap(), &ids, vec![], "all twelve folded")];
+    let p = host.kernel.prepare(&h, def(1, v, ops, cover_with(&h, &ids))).unwrap();
+    let (outcome, _) = host.accept(&p).unwrap();
+    assert!(matches!(outcome, AcceptOutcome::Committed { .. }));
+    assert_eq!(host.kernel.state().accounting.values().filter(|a| a.cover.is_some()).count(), 12);
+
+    // A rewrite to five rows breaks every source binding, so reconcile drops the
+    // block; coverage was the only accounting those rows had, so the map empties
+    // while the commit revisions stand.
+    let authored: Vec<Authored> = h.items()[..5].iter().map(Authored::carry).collect();
+    h.rewrite(&authored).unwrap();
+    host.history = h.clone();
+    let before_reconcile = host.kernel.state().commit_rev;
+    let (outcome, _) = host.reconcile().unwrap();
+    assert!(matches!(outcome, Reconciliation::Reconciled { .. }));
+    let reconciled = host.kernel.state().clone();
+    assert_eq!(
+        reconciled.commit_rev.0,
+        before_reconcile.0 + 1,
+        "reconciliation itself is exactly one commit, no more"
+    );
+    assert!(reconciled.blocks.is_empty(), "every invalidated block is dropped");
+    assert!(reconciled.accounting.is_empty(), "coverage was the only accounting");
+    assert_eq!(
+        host.kernel.projection(),
+        Err(ProjectionError::Unaccounted(MsgId(1))),
+        "the rewrite leaves a declared gap rather than a silent omission"
+    );
+
+    // The repair the kernel requires is an explicit all-retain re-projection. What
+    // it records looks like pristine retention, but on a kernel that has committed
+    // it is a new statement: the gap closes only when this commit lands.
+    let v = host.kernel.issue_view(&h).unwrap();
+    let p = host.kernel.prepare(&h, def(3, v, vec![], retain_all(&h))).unwrap();
+    let (outcome, _) = host.accept(&p).unwrap();
+    let commit_rev = match outcome {
+        AcceptOutcome::Committed { commit_rev, .. } => commit_rev,
+        other => panic!("re-projection after reconciliation must commit, got {other:?}"),
+    };
+    assert_eq!(commit_rev.0, reconciled.commit_rev.0 + 1, "the repair advances the commit revision exactly once");
+    {
+        let st = host.kernel.state();
+        assert_eq!(st.accounting.len(), 5, "every surviving message is accounted again");
+        assert!(st.accounting.values().all(|a| a.retain && a.cover.is_none() && a.omit.is_none()));
+    }
+
+    // The repaired accounting is complete and unchanged by a second identical
+    // restatement, which must stay a no-op: the repair lands once, not every time
+    // the host restates it.
+    let v = host.kernel.issue_view(&h).unwrap();
+    let p = host.kernel.prepare(&h, def(4, v, vec![], retain_all(&h))).unwrap();
+    assert_eq!(host.accept(&p).unwrap().0, AcceptOutcome::NoOp, "a complete restatement writes nothing");
+
+    // The repaired kernel projects and renders again, and still folds.
+    assert_eq!(host.kernel.projection().unwrap().map(|p| p.len()), Some(5));
+    assert_eq!(host.kernel.issue_render_view(&h).unwrap().slots.len(), 5);
+    let surviving: Vec<MsgId> = h.items().iter().map(|m| m.id).collect();
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ops = vec![fold(host.kernel.view(v).unwrap(), &surviving, vec![], "folded again")];
+    let p = host.kernel.prepare(&h, def(4, v, ops, cover_with(&h, &surviving))).unwrap();
+    let (outcome, _) = host.accept(&p).unwrap();
+    assert!(matches!(outcome, AcceptOutcome::Committed { blocks, .. } if blocks.len() == 1));
+    assert_eq!(host.kernel.issue_render_view(&h).unwrap().slots.len(), 1, "one summary stands in for five messages");
+}
+
+#[test]
 fn a_view_selection_with_an_unknown_identity_is_rejected_atomically() {
     let h = hist(3);
     let mut k = Kernel::new(&h);

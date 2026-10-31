@@ -1085,15 +1085,30 @@ impl Kernel {
 
     /// Whether `next` says the same thing as the accepted accounting.
     ///
-    /// On pristine state nothing is accounted yet and the projection already shows
-    /// every message verbatim, so an all-retain restatement is the same statement —
-    /// otherwise the first thing a host does after booting would be a commit that
-    /// records what was already true.
+    /// Exact equality is the whole answer when both maps describe the same
+    /// statement, and it is the only answer once anything has been committed: an
+    /// accepted commit is what makes accounting explicit, so a later map that
+    /// differs from it says something new even when it looks like the pristine
+    /// default.
+    ///
+    /// The remaining clause is about pristine state only — no commit yet, no block,
+    /// nothing accounted — where the projection already shows every message
+    /// verbatim, so an all-retain restatement is the same statement. Without it the
+    /// first thing a host does after booting would be a commit that records what was
+    /// already true. With it applied to emptiness alone, the same coincidence after
+    /// `reconcile` would mean the opposite: a rewrite that invalidates every block
+    /// drops their coverage and empties the accounting while `commit_rev` has
+    /// advanced, so the projection is a declared gap that only an explicit
+    /// re-projection closes. Calling that restatement a no-op would swallow the
+    /// repair itself — nothing written, no view issued, nothing rendered — which is
+    /// why the clause is gated on pristine state and never on emptiness alone.
     fn accounting_unchanged(&self, next: &BTreeMap<MsgId, Accounted>) -> bool {
         if *next == self.state.accounting {
             return true;
         }
-        self.state.accounting.is_empty()
+        self.state.commit_rev == CommitRev(0)
+            && self.state.blocks.is_empty()
+            && self.state.accounting.is_empty()
             && next.values().all(|a| a.retain && a.cover.is_none() && a.omit.is_none())
     }
 

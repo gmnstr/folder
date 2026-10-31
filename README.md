@@ -289,9 +289,11 @@ therefore a rewrite, not an append.
 references and pending proposals. `reconcile` keeps a block only when its exact
 ordered source list still matches in identity, order token, content **and** group
 membership, and when its child blocks survived; otherwise it is invalidated and
-the caller must re-project. Inserting unrelated content between two retained
-sources, reordering, changing content under an unchanged id, or changing
-grouping each invalidate the block. Rewriting back to earlier bytes resurrects
+the caller must re-project — by folding the corrected span again, or by
+restating every surviving message as retained with no block at all, which
+commits because the accounting it produces differs from the accepted one.
+Inserting unrelated content between two retained sources, reordering, changing
+content under an unchanged id, or changing grouping each invalidate the block. Rewriting back to earlier bytes resurrects
 nothing (`aba_rewrite_back_to_identical_bytes_resurrects_nothing`). A truncated
 input window is not evidence of deletion
 (`truncated_history_cannot_certify_deletion`).

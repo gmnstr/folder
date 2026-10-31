@@ -248,6 +248,8 @@ run_mutant "M54-the-summary-generation-wraps" kernel.rs \
   '        if current.refolds == u32::MAX {' '        if false {'
 run_mutant "M55-load-accepts-an-unrecorded-lifetime" kernel.rs \
   '        if !self.spent.contains(&self.incarnation) {' '        if false {'
+run_mutant "M56-a-post-reconcile-reprojection-is-a-no-op" kernel.rs \
+  '        self.state.commit_rev == CommitRev(0)' '        true'
 
 # --- store/codec.rs: canonical encoding, untrusted lengths, total decode ------
 CODEC=store/codec.rs
