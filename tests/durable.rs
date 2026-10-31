@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use acp_txn::history::History;
@@ -24,7 +25,7 @@ use acp_txn::store::crc::{crc32, crc32_pair};
 use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
 use acp_txn::store::{
     encode_state, DurableError, DurableHost, FaultPoint, FloorError, FloorFile, FrameDefect, Journal,
-    OpenError, StoreError, TailKind, FORMAT_MAJOR, FORMAT_MINOR, FRAME_HEADER_LEN, PREAMBLE_LEN,
+    OpenError, StoreError, TailKind, FLOOR_LEN, FORMAT_MAJOR, FORMAT_MINOR, FRAME_HEADER_LEN, PREAMBLE_LEN,
 };
 use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId, ViewId};
 
@@ -1897,4 +1898,63 @@ fn the_durability_gate_refuses_a_state_that_recovery_would_reject() {
     let recovered = open(&path, &h, 2).expect("the journal is still recoverable");
     assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
     assert!(recovered.kernel.state().blocks.contains_key(&parent));
+}
+
+#[test]
+fn a_reopened_journal_discharges_the_directory_sync_before_it_acknowledges() {
+    // Discriminates: a process can rename a checkpoint into place and lose power
+    // before the directory entry is durable. The next process opens the name, but
+    // cannot tell from the file whether that name survives a crash. If it simply
+    // appended, it would acknowledge commits into an entry that a crash can remove
+    // — so the first append must re-establish the entry, and when that sync fails
+    // the append must write nothing rather than write past the obligation.
+    let s = Scratch::new("reopen-dir-pending");
+    let h = hist(4);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one");
+    drop(host);
+
+    let mut host = open(&path, &h, 2).expect("reopen");
+    let len_after_open = fs::metadata(&path).expect("metadata").len();
+    let state = host.kernel.state().clone();
+    host.journal.inject(FaultPoint::CompactDirSync);
+    assert_eq!(
+        host.journal.append(&state).err(),
+        Some(StoreError::Injected { at: FaultPoint::CompactDirSync })
+    );
+    assert_eq!(host.journal.armed(), 0, "the reopened journal really attempted the sync");
+    assert_eq!(fs::metadata(&path).expect("metadata").len(), len_after_open, "nothing was written");
+    let records_after_open = Journal::read(&path, store()).expect("read").records.len();
+
+    // Once the sync succeeds the commit lands, and a fresh process recovers it.
+    fold_once(&mut host, &h, 2, 1, 1, "two");
+    assert_eq!(
+        Journal::read(&path, store()).expect("read").records.len(),
+        records_after_open + 2,
+        "the payload and its commit were appended"
+    );
+    let recovered = open(&path, &h, 3).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
+}
+
+#[test]
+fn a_floor_record_with_trailing_bytes_is_refused_before_it_is_read() {
+    // Discriminates: the floor is read at recovery time, before anything else has
+    // been validated, so a file that is longer than one record must be refused on
+    // its length. A reader that read to the end would let a damaged or hostile file
+    // choose how much memory recovery allocates; the error must also report the
+    // real length, so an operator can see what the file had grown to.
+    let s = Scratch::new("floor-trailing");
+    let path = s.path("floor");
+    let floor = FloorFile::new(&path, store());
+    floor.advance(RollbackSeq(7)).expect("write a floor");
+
+    let mut file = fs::OpenOptions::new().append(true).open(&path).expect("open for append");
+    file.write_all(&[0u8; 1 << 20]).expect("append trailing bytes");
+    file.sync_all().expect("sync");
+    assert_eq!(fs::metadata(&path).expect("metadata").len(), FLOOR_LEN as u64 + (1 << 20));
+
+    assert_eq!(floor.read().err(), Some(FloorError::Trailing { len: FLOOR_LEN as usize + (1 << 20) }));
+    assert_eq!(floor.advance(RollbackSeq(8)).err(), Some(FloorError::Trailing { len: FLOOR_LEN as usize + (1 << 20) }));
 }

@@ -402,6 +402,23 @@ run_mutant "S39-tail-search-buffers-the-declared-length" $STREAM \
   '    let mut chunk = vec![0u8; body_len.min(TAIL_CHUNK)];' \
   '    let mut chunk = vec![0u8; body_len];' "$STORE_TESTS"
 
+# --- the renderer's position rule, enforced where acceptance and recovery look --
+run_mutant "S46-two-blocks-are-allowed-to-claim-one-order-token" kernel.rs \
+  '            Some(previous) if previous != block => {' \
+  '            Some(previous) if false && previous != block => {'
+run_mutant "S47-two-blocks-are-allowed-to-stand-at-one-anchor" kernel.rs \
+  '                Self::claim_position(&mut anchors, anchor, block)?;' \
+  '                Self::claim_position(&mut anchors, anchor, block).ok();'
+run_mutant "S48-covered-messages-rebuild-their-block-on-every-check" kernel.rs \
+  '            self.check_cover(*msg, block, &mut sources)?;' \
+  '            self.check_cover(*msg, block, &mut BTreeMap::new())?;' \
+  "$KERNEL_TESTS --test projection_cost"
+run_mutant "S49-a-reopened-journal-skips-the-directory-sync" file.rs \
+  '            dir_sync_pending: true,' \
+  '            dir_sync_pending: false,' "$STORE_TESTS"
+run_mutant "S50-the-floor-is-decoded-at-whatever-length-the-file-has" floor.rs \
+  '        if len > FLOOR_LEN {' '        if false {' "$STORE_TESTS"
+
 # --- adapter: the host-side obligations (run against the real binary) ----------
 # These are not kernel properties: the kernel records that a block is eligible for
 # refold, it cannot know whether the host surfaced the text. A mutant here is only

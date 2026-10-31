@@ -622,9 +622,10 @@ fn recovery_rejects_an_omission_without_a_reason() {
 }
 
 #[test]
-fn render_refuses_two_blocks_that_claim_one_position() {
-    // Discriminates: two summaries at the same span would replace it twice, so the
-    // projection is refused by name instead of printing both.
+fn recovery_refuses_two_blocks_that_claim_one_position() {
+    // Discriminates: two summaries at the same span would replace it twice. The
+    // projection is refused at load by name, so rendering never has to print both —
+    // and a state acceptance could never produce cannot be opened.
     let mut state = committed_state();
     let mut second = state.blocks.get(&BlockId(1)).expect("first block").clone();
     second.id = BlockId(2);
@@ -636,10 +637,8 @@ fn render_refuses_two_blocks_that_claim_one_position() {
     state.blocks.insert(BlockId(2), second);
     state.next_block = 3;
     state.accounting.insert(MsgId(4), Accounted { retain: false, cover: Some(BlockId(2)), omit: None });
-    let kernel = Kernel::from_state(state).expect("the forged state is well formed");
-    let h = hist(5);
-    let err = kernel.render(&h).unwrap_err();
-    assert_eq!(err, ProjectionError::DuplicateBlockPosition { first: BlockId(1), second: BlockId(2) });
+    let err = Kernel::from_state(state).unwrap_err();
+    assert_eq!(err, Fault::Projection(ProjectionError::DuplicateBlockPosition { first: BlockId(1), second: BlockId(2) }));
 }
 
 

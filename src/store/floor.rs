@@ -122,8 +122,20 @@ impl FloorFile {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error("open", &error)),
         };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|error| io_error("read", &error))?;
+        // One record is all this format holds. Reading to the end would let a
+        // damaged or hostile file choose how much memory recovery allocates before
+        // the length is even validated, so the read stops one byte past the record
+        // and the length the error reports comes from the metadata instead.
+        let len = file.metadata().map_err(|error| io_error("stat", &error))?.len();
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        if len > FLOOR_LEN {
+            return Err(FloorError::Trailing { len });
+        }
+        let mut bytes = Vec::with_capacity(len);
+        (&mut file)
+            .take(FLOOR_LEN as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| io_error("read", &error))?;
         self.decode(&bytes).map(Some)
     }
 

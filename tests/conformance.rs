@@ -768,6 +768,61 @@ fn a_restore_before_a_range_shifts_the_cover_ordinal() {
 }
 
 #[test]
+fn two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded() {
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+
+    // Block A stands for messages 1 and 3, so it is anchored at message 1.
+    let view = host.kernel.issue_view(&h).unwrap();
+    let a_ids: Vec<MsgId> = vec![h.items()[0].id, h.items()[2].id];
+    let ops = vec![fold(host.kernel.view(view).unwrap(), &a_ids, vec![], "first")];
+    let p = host.kernel.prepare(&h, def(1, view, ops, cover_with(&h, &a_ids))).unwrap();
+    assert!(matches!(host.accept(&p).unwrap().0, AcceptOutcome::Committed { .. }));
+
+    // Withdraw coverage of message 1 alone. A still names it as a source, so A
+    // keeps standing at message 1 even though it now covers only message 3.
+    let view = host.kernel.issue_view(&h).unwrap();
+    let withdrawn: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| if i == 0 { Disposition::retain(m.id) } else { Disposition::carry(m.id) })
+        .collect();
+    let p = host.kernel.prepare(&h, def(2, view, vec![], withdrawn)).unwrap();
+    assert!(matches!(host.accept(&p).unwrap().0, AcceptOutcome::Committed { .. }));
+
+    // Fold the withdrawn message with its neighbour into block B, which is
+    // anchored at message 1 as well.
+    let view = host.kernel.issue_view(&h).unwrap();
+    let b_ids: Vec<MsgId> = vec![h.items()[0].id, h.items()[1].id];
+    let ops = vec![fold(host.kernel.view(view).unwrap(), &b_ids, vec![], "second")];
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| match i {
+            0 | 1 => Disposition::cover(m.id, 0),
+            2 => Disposition::carry(m.id),
+            _ => Disposition::retain(m.id),
+        })
+        .collect();
+    let p = host.kernel.prepare(&h, def(3, view, ops, dispositions)).unwrap();
+
+    // Two summaries cannot occupy one position: rendering would have to replace
+    // the same span twice. The refusal must come before the commit is recorded,
+    // because a recorded state the renderer refuses cannot be presented again.
+    match host.accept(&p) {
+        Err(HostError::Rejected(Fault::Projection(ProjectionError::DuplicateBlockPosition { .. }))) => {}
+        Ok((AcceptOutcome::Committed { commit_rev, .. }, durable)) => panic!(
+            "a projection the renderer refuses was committed at {commit_rev:?} (durable {durable:?}): {:?}",
+            host.kernel.render(&h).map(|r| r.len())
+        ),
+        other => panic!("expected the duplicate-position refusal, got {other:?}"),
+    }
+    assert_eq!(host.kernel.render(&h).map(|r| r.len()).is_ok(), true, "the accepted projection still renders");
+}
+
+#[test]
 fn reordering_preserved_identities_invalidates_the_block() {
     let mut h = hist(3);
     let (mut k, _, block) = kernel_with_block(&mut h, &[MsgId(1), MsgId(2)]);

@@ -621,7 +621,8 @@ impl Kernel {
     /// A cover must name a block of this epoch that transitively represents the
     /// message; anything else is a claim the commit could not have produced.
     fn check_cover(&self, msg: MsgId, block: BlockId) -> Result<(), ProjectionError> {
-        self.state.check_cover(msg, block)
+        let mut sources = BTreeMap::new();
+        self.state.check_cover(msg, block, &mut sources)
     }
 
     /// The current accepted projection, reconstructed from committed state: one
@@ -919,9 +920,18 @@ impl Kernel {
         if plan.blocks.is_empty() && plan.actions.is_empty() && self.accounting_unchanged(&accounting) {
             return Ok(AcceptOutcome::NoOp);
         }
+        // Publish onto a state the validity check has not seen yet, then prove the
+        // result is a state recovery and rendering would both accept. A projection
+        // the renderer refuses must not become a commit, so a failed check restores
+        // the pre-commit state rather than leaving a half-applied one behind. The
+        // check runs in release builds too: `debug_assert!` would let exactly the
+        // state this is guarding against reach a durable record.
+        let before = self.state.clone();
         self.publish(history, &plan, &ids, accounting, p);
-        debug_assert!(self.state.validate_provenance().is_ok(), "provenance: {:?}", self.state.validate_provenance());
-        debug_assert!(self.projection().is_ok(), "projection: {:?}", self.projection());
+        if let Err(error) = self.state.check_recoverable() {
+            self.state = before;
+            return Err(error);
+        }
         Ok(AcceptOutcome::Committed {
             proposal: p.id,
             kernel_rev: self.state.kernel_rev,
@@ -1611,14 +1621,43 @@ impl State {
     /// Load-time check of the accepted projection: internal consistency *and* the
     /// same coverage predicate acceptance applies.
     fn check_accounting_state(&self) -> Result<(), ProjectionError> {
-        let bound: BTreeSet<MsgId> = self.binding.items.iter().map(|m| m.id).collect();
+        let seq_of: BTreeMap<MsgId, Seq> = self.binding.items.iter().map(|m| (m.id, m.seq)).collect();
+        // One walk per block, not one per covered message: a fold chain covering a
+        // thousand messages used to rebuild every block's source set a thousand
+        // times, which made rendering and recovery quadratic in the projection.
+        let mut sources: BTreeMap<BlockId, BTreeSet<MsgId>> = BTreeMap::new();
+        let mut taken: BTreeMap<Seq, BlockId> = BTreeMap::new();
         for (msg, accounted) in &self.accounting {
-            if !bound.contains(msg) {
-                return Err(ProjectionError::UnboundAccounting { msg: *msg });
-            }
+            let seq = match seq_of.get(msg) {
+                Some(seq) => *seq,
+                None => return Err(ProjectionError::UnboundAccounting { msg: *msg }),
+            };
             Self::check_disposition(*msg, accounted)?;
-            if let Some(block) = accounted.cover {
-                self.check_cover(*msg, block)?;
+            let block = match accounted.cover {
+                Some(block) => block,
+                None => continue,
+            };
+            self.check_cover(*msg, block, &mut sources)?;
+            Self::claim_position(&mut taken, seq, block)?;
+        }
+        // A summary stands at the earliest token of everything it represents, so two
+        // blocks sharing one anchor would replace the same span twice. Rendering
+        // refuses that, and a state the renderer refuses is not a state acceptance
+        // may record, so the same rule belongs here.
+        let mut anchors: BTreeMap<Seq, BlockId> = BTreeMap::new();
+        let rendering: BTreeSet<BlockId> = taken.values().copied().collect();
+        for block in rendering {
+            let set = match sources.get(&block) {
+                Some(set) => set,
+                None => {
+                    let set = self.transitive_sources(block);
+                    sources.insert(block, set);
+                    sources.get(&block).expect("just inserted")
+                }
+            };
+            let anchor = set.iter().filter_map(|id| seq_of.get(id)).map(|seq| *seq).min();
+            if let Some(anchor) = anchor {
+                Self::claim_position(&mut anchors, anchor, block)?;
             }
         }
         // A block that no disposition covers any more is inert rather than
@@ -1626,6 +1665,21 @@ impl State {
         // material is still accounted for verbatim. Losing *content* is impossible
         // here because every bound message carries its own disposition.
         Ok(())
+    }
+
+    /// Two blocks claiming one order token is a contradiction, not a tie-break:
+    /// it would mean two summaries replace the same span.
+    fn claim_position(
+        taken: &mut BTreeMap<Seq, BlockId>,
+        seq: Seq,
+        block: BlockId,
+    ) -> Result<(), ProjectionError> {
+        match taken.insert(seq, block) {
+            Some(previous) if previous != block => {
+                Err(ProjectionError::DuplicateBlockPosition { first: previous, second: block })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// One entry on its own: the same contradiction and emptiness rules that apply
@@ -1649,7 +1703,12 @@ impl State {
 
     /// A cover must name a block of this epoch that transitively represents the
     /// message; anything else is a claim the commit could not have produced.
-    fn check_cover(&self, msg: MsgId, block: BlockId) -> Result<(), ProjectionError> {
+    fn check_cover(
+        &self,
+        msg: MsgId,
+        block: BlockId,
+        sources: &mut BTreeMap<BlockId, BTreeSet<MsgId>>,
+    ) -> Result<(), ProjectionError> {
         match self.blocks.get(&block) {
             None => return Err(ProjectionError::DanglingCover { msg, block }),
             Some(b) if b.epoch != self.epoch => {
@@ -1658,7 +1717,7 @@ impl State {
             Some(b) if !b.is_active() => return Err(ProjectionError::CoverOnRetiredBlock { msg, block }),
             Some(_) => {}
         }
-        if !self.transitive_sources(block).contains(&msg) {
+        if !sources.entry(block).or_insert_with(|| self.transitive_sources(block)).contains(&msg) {
             return Err(ProjectionError::CoverNotInBlock { msg, block });
         }
         Ok(())

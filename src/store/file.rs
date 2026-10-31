@@ -177,6 +177,12 @@ impl Journal {
     /// will read, so establishing the append position may not repair it first.
     /// The repair happens in [`Journal::append`], where it is part of the same
     /// ordered sequence as the write it protects.
+    ///
+    /// A reopened journal carries the same directory obligation a compacted one
+    /// does. The process cannot tell whether the name it just opened is durable —
+    /// a previous process may have renamed a checkpoint into place and lost power
+    /// before syncing the directory — so the first append re-establishes the entry
+    /// before it acknowledges anything. One sync per open, not per write.
     pub fn open_for_append(path: &Path, expected: StoreId) -> Result<Journal, StoreError> {
         let file = OpenOptions::new()
             .read(true)
@@ -200,7 +206,7 @@ impl Journal {
             last_commit_rev: sink.last_commit_rev,
             tail: positions.tail,
             poisoned: None,
-            dir_sync_pending: false,
+            dir_sync_pending: true,
             armed: Vec::new(),
         })
     }
