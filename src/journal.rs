@@ -331,12 +331,14 @@ impl Host {
 
     /// Bootstrap a host that declares its namespace and lifetime.
     ///
-    /// This is the one entry point that accepts a lifetime without evidence: a
-    /// fresh store has no ledger to check it against, so the host is trusted to
-    /// use a lifetime this store has never written under. Re-bootstrapping an
-    /// existing `StoreId` therefore discards its history rather than continuing
-    /// it — the kernel cannot see the log that is being abandoned — and the
-    /// supported continuation is [`Host::recover`], which reads it.
+    /// This is the in-memory entry point that accepts a lifetime without
+    /// evidence: a fresh store has no ledger to check it against, so the host is
+    /// trusted to use a lifetime this store has never written under.
+    /// [`crate::store::DurableHost::bootstrap`] does the same for a file-backed
+    /// store. Re-bootstrapping an existing `StoreId` therefore discards its
+    /// history rather than continuing it — the kernel cannot see the log that is
+    /// being abandoned — and the supported continuation is [`Host::recover`],
+    /// which reads it.
     pub fn bootstrap_with(
         store: crate::StoreId,
         history: History,
@@ -344,9 +346,11 @@ impl Host {
     ) -> Result<Host, RecoverError> {
         let kernel = Kernel::with_identity(store, incarnation, &history);
         let mut log = Log::new();
-        // No gate here: the state is constructed by the kernel from a fresh history,
-        // not supplied by a caller. Every state a caller can hand over goes through
-        // `check_candidate` in `durably_record`.
+        // No gate here. `Kernel::with_identity` seeds an empty block map and spends
+        // only the given incarnation, so this state passes `validate_provenance` by
+        // construction and no caller-supplied content reaches it; every candidate a
+        // caller can hand over goes through `check_candidate` in `durably_record`.
+        // If `with_identity` ever seeded blocks, the skip would stop being safe.
         log.push(Kind::Payload { state: kernel.state().clone() });
         log.push(Kind::Commit { commit_rev: kernel.state().commit_rev });
         Ok(Host { kernel, history, log })

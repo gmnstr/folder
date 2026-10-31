@@ -387,10 +387,11 @@ refusal is unchanged. The same round pins a replayed revision pair on the file p
 recovery because the commit revision is not the next one — which until now was only a
 property of the in-memory log.
 
-Evidence for this round: `cargo test --offline` → 35 library (20 of them `src/store`
-unit tests) + 59 conformance + 45 durable + 2 process-abort + 11 finding reproductions +
-28 lifecycle + 29 slice + 1 tail-memory = **210 passed**, 0 failed, plus one `compile_fail`
-doctest. Every
+Evidence for this round, as measured when the round closed: `cargo test --offline` → 35 library
+(20 of them `src/store` unit tests) + 59 conformance + 45 durable + 2 process-abort + 11 finding
+reproductions + 28 lifecycle + 29 slice + 1 tail-memory = **210 passed**, 0 failed, plus one
+`compile_fail` doctest. The suite has grown since — the current totals are
+`REPORT.md:6-11`. Every
 durable test writes and re-reads real bytes in a scratch directory
 (`ACP_DURABLE_TEST_DIR`, default the process temp dir); the two abort tests kill a real
 child process with `std::process::abort()` after a durable accept and recover in the
@@ -691,8 +692,8 @@ recovers once more with that block present — so the repair is durable, explici
 poison later acceptance. The gate test removes a block from the committed tip, bumps the revision,
 and asserts `DurableError::NotDurable(DurabilityError::InvalidState(Fault::Defect(
 Defect::ConflictingBlockOps(child))))` with the journal byte-identical and the previous position
-still recoverable. `M57` (invalidation drops the parent's arm) and `S43` (the shared gate records
-whatever `validate_provenance` accepts) are the mutants for the two guards; `S44` removes the gate's
+still recoverable. `M57` (invalidation drops the parent's arm) and `S43` (the shared gate skips the
+provenance check and records any candidate) are the mutants for the two guards; `S44` removes the gate's
 call from the in-memory recorder alone and is caught only by its unit test, so the shared gate is
 pinned on both paths rather than by accident.
 

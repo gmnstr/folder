@@ -109,8 +109,11 @@ impl DurableHost {
     ) -> Result<DurableHost, StoreError> {
         let mut journal = Journal::create(path, store)?;
         let kernel = Kernel::with_identity(store, incarnation, &history);
-        // No gate here: the kernel constructs this state from a fresh history. Every
-        // caller-supplied candidate passes `journal::check_candidate` in `durably_record`.
+        // No gate here. `Kernel::with_identity` seeds an empty block map and spends
+        // only the given incarnation, so this state passes `validate_provenance` by
+        // construction; every candidate a caller can hand over passes
+        // `journal::check_candidate` in `durably_record`. If `with_identity` ever
+        // seeded blocks, the skip would stop being safe.
         journal.append(kernel.state())?;
         Ok(DurableHost { journal, kernel, history })
     }
