@@ -3,10 +3,10 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 210 executable tests (35 library + 59 conformance + 28
+Evidence depth: 211 executable tests (35 library + 60 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 45
-file-backed store + 2 process-abort durability + 1 tail-memory bound) + 100/100
-killed mutants (55 kernel mutants, 42 file-backed-store mutants and three adapter
+file-backed store + 2 process-abort durability + 1 tail-memory bound) + 101/101
+killed mutants (56 kernel mutants, 42 file-backed-store mutants and three adapter
 mutants run against the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -136,7 +136,7 @@ cargo test --offline
 # test result: ok. 29 passed; … (compression slice)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 100 mutants, 100 killed, 0 survivors, 0 compile failures
+# 101 mutants, 101 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -453,7 +453,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 100 mutants, 100 killed, 0 survivors, 0 compile failures (55 kernel, 42 store, 3
+Result: 101 mutants, 101 killed, 0 survivors, 0 compile failures (56 kernel, 42 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from.
 

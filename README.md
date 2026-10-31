@@ -47,8 +47,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **100/100 mutants killed**, no survivor
-(55 kernel/identity/tier mutants, 42 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **101/101 mutants killed**, no survivor
+(56 kernel/identity/tier mutants, 42 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
