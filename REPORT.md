@@ -476,8 +476,9 @@ same workload, on the same bytes.
 each record to a sink. The recovery paths that only need the durable state
 (`Journal::read_latest`, `DurableHost::recover`) use a sink that keeps the last committed
 state and nothing else, so peak memory is a constant multiple of one decoded state — 5.52 to
-5.58× measured, because the pass holds the encoded body, the state it decodes and the copy
-the host adopts — instead of the file plus every payload in it. The materialising reader (`Journal::read`) still exists
+5.58× measured, because the pass holds the encoded body, the state being decoded and the state it
+replaces, plus the decoder's own scratch; the host that adopts the result adds 0.02× — instead of
+the file plus every payload in it. The materialising reader (`Journal::read`) still exists
 and runs through the same framing code, so there is one scan implementation; the two are
 compared at every byte offset of every prefix
 (`the_streamed_scan_agrees_with_the_log_at_every_truncation`) and refuse the same sequences
@@ -563,6 +564,18 @@ The cost of a checkpoint is one encode of the state plus a write, a read-back an
 `fsync`s: 72.9, 117.8 and 522.2 ms as the state grows 757 KB → 3.5 MB → 12.6 MB, i.e. wall time
 tracking the state rather than the file it replaces.
 
+**What the multiple is.** The 5.5× is not the host's adoption of the recovered state, which a
+first reading of "one state plus a copy" suggests. The same run measures the two separately at
+250 commits: `Journal::read_latest` alone peaks at 19,552,141 bytes (5.52× the
+3,540,248-byte state) and `DurableHost::recover`, which adopts that result, at 19,607,898 bytes
+(5.54×) — adoption adds 55,757 bytes, 0.02×. The multiple sits in the read pass, which at the
+instant of its peak holds the encoded body it is checksumming, the state it is decoding, the
+state it has not yet replaced, and the decoder's own scratch. The checkpoint path has its own,
+larger peak: 27,976,878 bytes, 7.90× the state, over the 101.4 ms that compaction took in that
+run — one encoded tip, the written bytes, the read-back of the temporary file and the records
+`verify_checkpoint` materialises. Both are constants in the file's length, which is the claim;
+neither is a constant in the state's size, which is why §7 states that limit rather than hiding it.
+
 The surviving payload is byte-identical to the live state (`same_payload` in the tests), so a
 checkpoint is a rewrite of the same state, not a re-encoding. Recovery after it, on a journal
 that has since grown a 50-commit tail: at 150 commits, 48,205,899 bytes, peak 6,308,878 bytes
@@ -598,8 +611,10 @@ byte — is the number that carries the claim.
 compaction is manual (nothing in the crate decides *when*, and no caller here compacts on a
 schedule); a checkpoint is a snapshot replacement, not a segment rotation, so there is no
 replay from an older snapshot and no concurrent compaction; recovery holds a constant multiple
-of one decoded state (5.52–5.58× measured across 2 to 1002 records) and at most one frame body
-at a time, which bounds memory by the state rather than by the file; the single-writer assumption is unchanged, so two processes still cannot share a
+of one decoded state (5.52–5.58× measured across 2 to 1002 records, 5.52× for the read pass
+alone) and at most one frame body at a time, and the checkpoint path peaks higher still
+(7.90× the state), so memory is bounded by the state rather than by the file and not by a small
+constant; the single-writer assumption is unchanged, so two processes still cannot share a
 journal; and no power-loss claim is made anywhere in this section — the interruption results
 are injected faults and real truncations of real files (`docs/durable-store.md` §6.2), not a
 power cut.

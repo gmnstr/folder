@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use acp_txn::history::History;
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Op, Prepared, ProposalDef};
-use acp_txn::store::{encode_state, DurableHost};
+use acp_txn::store::{encode_state, DurableHost, Journal};
 use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
@@ -201,13 +201,24 @@ fn main() {
     println!("recovery_ms={:.3}", before.latency.as_secs_f64() * 1000.0);
     println!("recovery_rev_after={}", before.rev.0);
 
+    // The library's own read path, without a host adopting the result: the
+    // difference against `recovery_peak_bytes` is what adoption costs.
+    let (latest, read_peak) = peak_of(|| Journal::read_latest(&path, store()).expect("read_latest"));
+    println!("read_latest_peak_bytes={read_peak}");
+    println!("read_latest_peak_over_state={:.2}", read_peak as f64 / state_bytes as f64);
+    println!("read_latest_rev={}", latest.state.as_ref().expect("committed state").commit_rev.0);
+
     // Compaction: one state, replacing every commit that led to it.
     let records_before = host.journal.records();
-    let compact_started = Instant::now();
-    let compaction = host.compact().expect("compaction");
-    let compact_time = compact_started.elapsed();
+    let ((compaction, compact_time), compact_peak) = peak_of(|| {
+        let compact_started = Instant::now();
+        let compaction = host.compact().expect("compaction");
+        (compaction, compact_started.elapsed())
+    });
     let journal_bytes_after = fs::metadata(&path).expect("metadata").len() as usize;
     println!("compact_ms={:.3}", compact_time.as_secs_f64() * 1000.0);
+    println!("compact_peak_bytes={compact_peak}");
+    println!("compact_peak_over_state={:.2}", compact_peak as f64 / state_bytes as f64);
     println!("journal_bytes_after_compaction={journal_bytes_after}");
     println!("records_before_compaction={records_before}");
     println!("records_removed={}", compaction.records_removed);

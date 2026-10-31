@@ -187,8 +187,10 @@ three consumers differ only in what their sink keeps:
 * `Journal::read_latest` (used by `DurableHost::recover`) → `LatestSink`: the last committed state
   and the pairing chain, discarding every payload a later commit replaced. Peak memory is a constant
   multiple of one decoded state — measured 5.52–5.58× from two records to a thousand, because the
-  pass holds the encoded body, the state being decoded, the state it replaces and the copy the host
-  adopts — and it does not grow with the number of records in the file.
+  pass holds the encoded body, the state being decoded and the state it replaces, plus the decoder's
+  own scratch; at 250 commits the read pass peaks at 19,552,141 bytes (5.52× the 3,540,248-byte
+  state) and the host that adopts its result adds 55,757 bytes, 0.02× — and it does not grow with the
+  number of records in the file.
 * `Journal::open_for_append` → `PositionsSink`: only the two offsets and whether the last record is a
   dangling payload.
 
@@ -322,7 +324,10 @@ build against the commit before it. In short: recovery peak fell from 699.91× t
 5.56× the file at 250 commits to 5.54× the state and 0.04× the file on a byte-identical journal, and a
 checkpoint replaced that journal (445,964,182 bytes, 502 frames) with the 3,540,324-byte tip in
 117.8 ms; at 500 commits the same build recovers a 3,156,839,057-byte journal at 5.52× its
-12,578,248-byte state (0.02× the file), so the ratio is flat while the file grows. Those numbers are a
+12,578,248-byte state (0.02× the file), so the ratio is flat while the file grows. The same run
+separates the multiple: `Journal::read_latest` alone peaks at 19,552,141 bytes (5.52×) and
+`DurableHost::recover`, which adopts its result, at 19,607,898 bytes (5.54×), while the checkpoint
+itself peaks at 27,976,878 bytes (7.90×). Those numbers are a
 property of that build on that machine and this workload, not guarantees of the format; the bound they
 illustrate is structural — a constant multiple of one decoded state, independent of file length.
 
@@ -407,14 +412,15 @@ would have left.
   commit, for a torn commit); it cannot replay forward from an older snapshot.
 * **Compaction holds more than one state in memory.** It encodes `tip`, writes it, then reads the
   temporary file back through `verify_checkpoint`, which holds the re-read bytes, decodes them to a
-  `State` and materialises the records `scan()` returns. Peak compaction memory is therefore about
-  three states at once, the same order as one commit, and unmeasured separately. It bounds the
-  *file*, not the state: a state that does not fit in memory is out of scope.
+  `State` and materialises the records `scan()` returns. Measured at 250 commits, peak compaction
+  memory is 27,976,878 bytes — 7.90× the 3,540,248-byte state, for a journal it replaces in 101.4 ms.
+  It bounds the *file*, not the state: a state that does not fit in memory is out of scope.
 * **Recovery memory is a multiple of one state, not one frame.** The streaming scan keeps one frame
   body and one adopted state; the adopted state is the full decoded `State`, because the kernel needs
   it. Peak recovery memory is therefore a constant multiple of one decoded state — 5.52–5.58×
-  measured from two records to a thousand — independent of the number of commits the file holds. It
-  is no longer proportional to file size, but it is not constant in store size either.
+  measured from two records to a thousand, 5.52× for the read pass alone and 5.54× once the host
+  adopts its result — independent of the number of commits the file holds. It is no longer
+  proportional to file size, but it is not constant in store size either.
 * **No lock, no lease, no fencing token.** Two live hosts cannot share a store safely; the identity
   contract assumes the dead host is dead. Compaction inherits that assumption: it refuses to run for
   any state that is not the tip *this handle* sees, which is only meaningful for a single writer.
