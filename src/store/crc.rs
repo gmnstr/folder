@@ -42,6 +42,38 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     finalize(update(!0, bytes))
 }
 
+/// A running checksum, for a region that has to be read in pieces.
+///
+/// The tail search cannot buffer a candidate body: a damaged header may declare any
+/// length that still fits the file, and allocating it before the checksum says
+/// anything would make the search's cost a function of the file rather than of the
+/// buffer. Feeding the same running value in fixed-size pieces is the same checksum
+/// for a constant amount of memory.
+pub struct Crc32(u32);
+
+impl Crc32 {
+    /// Start a checksum.
+    pub fn new() -> Self {
+        Crc32(!0)
+    }
+
+    /// Fold the next region into the running value.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0 = update(self.0, bytes);
+    }
+
+    /// The checksum of everything folded so far.
+    pub fn finish(&self) -> u32 {
+        finalize(self.0)
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The checksum of two adjacent regions, without joining them.
 ///
 /// A frame's checksum covers its header and its body, and those are two slices of

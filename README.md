@@ -383,8 +383,9 @@ beside it.
 * **Streaming recovery** (`src/store/stream.rs`). One pass over the file in file
   order hands each record to a sink; `Journal::read_latest` and
   `DurableHost::recover` keep only the last committed state
-  (`LatestSink` + `CommittedChain`), so peak memory is one frame body plus one
-  decoded state instead of the whole file and every payload in it. The
+  (`LatestSink` + `CommittedChain`), so peak memory is a constant multiple of
+  one decoded state (5.52–5.58× measured across 2 to 1002 records) instead of
+  the whole file and every payload in it. The
   materialising reader (`Journal::read`, `RecordsSink`) still exists for tests and
   callers that want the records, and runs through the same framing code, so there
   is one scan implementation and not two

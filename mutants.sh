@@ -63,7 +63,7 @@ restore() {
 }
 
 KERNEL_TESTS="--lib --test conformance --test findings --test lifecycle --test slice"
-STORE_TESTS="--lib --test durable --test durable_crash"
+STORE_TESTS="--lib --test durable --test durable_crash --test tail_memory"
 
 run_mutant() { # name file marker replacement [test targets]
   local name="$1" file="$2" marker="$3" repl="$4" targets="${5:-$KERNEL_TESTS}"
@@ -271,7 +271,7 @@ run_mutant "S6-frame-accepts-a-newer-format" $FRAME \
 run_mutant "S7-frame-accepts-unknown-flags" $FRAME \
   '    if flags != 0 {' '    if false {' "$STORE_TESTS"
 run_mutant "S8-frame-ignores-a-broken-record-checksum" $STREAM \
-  '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) != declared {' '    if false {' "$STORE_TESTS"
+  '            Some(checksum) if checksum == declared => {}' '            Some(_) => {}' "$STORE_TESTS"
 run_mutant "S9-scan-treats-a-damaged-prefix-as-a-tail" $STREAM \
   '                if find_valid_frame(reader, at + 1, file_len).map_err(ScanError::Store)?.is_some() {' \
   '                if false {' "$STORE_TESTS"
@@ -366,6 +366,10 @@ run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \
 run_mutant "S38-latest-sink-accepts-a-commit-without-a-payload" $STREAM \
   '                None => Err(RecoverError::OrphanCommit { at: index, commit_rev }),' \
   '                None => Ok(()),' "$STORE_TESTS"
+
+run_mutant "S39-tail-search-buffers-the-declared-length" $STREAM \
+  '    let mut chunk = vec![0u8; body_len.min(TAIL_CHUNK)];' \
+  '    let mut chunk = vec![0u8; body_len];' "$STORE_TESTS"
 
 # --- adapter: the host-side obligations (run against the real binary) ----------
 # These are not kernel properties: the kernel records that a block is eligible for

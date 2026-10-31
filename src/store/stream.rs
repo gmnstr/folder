@@ -23,8 +23,10 @@
 //! record list, which for an append-only journal grew with every commit ever made.
 //!
 //! The look-ahead that distinguishes a damaged tail from a damaged prefix also
-//! stays bounded: it seeks to candidate offsets and buffers one candidate body to
-//! test its checksum, instead of scanning a byte slice that is already in memory.
+//! stays bounded: it seeks to candidate offsets and folds at most [`TAIL_CHUNK`]
+//! bytes at a time into a running checksum, instead of buffering a candidate body
+//! whose declared length a damaged header is free to inflate, or scanning a byte
+//! slice that is already in memory.
 
 use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
@@ -33,7 +35,7 @@ use crate::journal::{CommittedChain, Kind, Record, RecoverError};
 use crate::kernel::State;
 use crate::{CommitRev, StoreId};
 
-use super::crc::crc32_pair;
+use super::crc::{crc32_pair, Crc32};
 use super::frame::{
     check_frame_store, check_preamble, classify, tail_kind, FrameDefect, TailDamage, TailKind,
     FRAME_HEADER_FIELDS, FRAME_HEADER_LEN, FRAME_MAGIC, PREAMBLE_LEN,
@@ -277,7 +279,38 @@ enum Probe {
     Semantic(FrameDefect),
 }
 
+/// Fold a frame body into its header's checksum, reading it in fixed-size pieces.
+///
+/// `reader` must sit at the first body byte. Returns `None` if the file ends before
+/// the declared length — the caller treats that as physical damage. The point of the
+/// chunking is that the declared length is attacker- or damage-chosen: until the
+/// checksum has matched, the bytes are not known to be a body at all, so their
+/// declared size must not decide an allocation.
+fn body_checksum<R: Read>(
+    reader: &mut R,
+    header: &[u8; FRAME_HEADER_LEN],
+    body_len: usize,
+) -> Result<Option<u32>, StoreError> {
+    let mut crc = Crc32::new();
+    crc.update(&header[..FRAME_HEADER_FIELDS]);
+    let mut remaining = body_len;
+    let mut chunk = vec![0u8; body_len.min(TAIL_CHUNK)];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        if fill(reader, &mut chunk[..want]).map_err(|error| io_error("read", &error))? < want {
+            return Ok(None);
+        }
+        crc.update(&chunk[..want]);
+        remaining -= want;
+    }
+    Ok(Some(crc.finish()))
+}
+
 /// Read and classify one frame at `at`, buffering only its body.
+///
+/// The body is materialised only after its checksum has matched; a header whose
+/// declared length fits the file but whose bytes do not checksum cannot make this
+/// function allocate that length.
 fn probe<R: Read + Seek>(reader: &mut R, at: usize, file_len: usize) -> Result<Probe, StoreError> {
     if file_len.saturating_sub(at) < FRAME_HEADER_LEN {
         return Ok(Probe::Physical);
@@ -296,12 +329,29 @@ fn probe<R: Read + Seek>(reader: &mut R, at: usize, file_len: usize) -> Result<P
     if end > file_len - at {
         return Ok(Probe::Physical);
     }
-    let mut body = vec![0u8; body_len as usize];
-    fill(reader, &mut body).map_err(|error| io_error("read", &error))?;
     let declared = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-    if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) != declared {
-        return Ok(Probe::Physical);
-    }
+    // A body small enough to be one chunk is read once and checked in place; a
+    // larger one is folded into the checksum first and materialised only after it
+    // matches, so a damaged header cannot choose the allocation.
+    let body = if body_len as usize <= TAIL_CHUNK {
+        let mut body = vec![0u8; body_len as usize];
+        fill(reader, &mut body).map_err(|error| io_error("read", &error))?;
+        if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) != declared {
+            return Ok(Probe::Physical);
+        }
+        body
+    } else {
+        match body_checksum(reader, &header, body_len as usize)? {
+            Some(checksum) if checksum == declared => {}
+            _ => return Ok(Probe::Physical),
+        }
+        reader
+            .seek(SeekFrom::Start((at + FRAME_HEADER_LEN) as u64))
+            .map_err(|error| io_error("seek", &error))?;
+        let mut body = vec![0u8; body_len as usize];
+        fill(reader, &mut body).map_err(|error| io_error("read", &error))?;
+        body
+    };
     if header[9] != 0 || header[10] != 0 || header[11] != 0 {
         return Ok(Probe::Semantic(FrameDefect::ReservedBits { reserved: [header[9], header[10], header[11]] }));
     }
@@ -338,18 +388,23 @@ fn find_valid_frame<R: Read + Seek>(reader: &mut R, from: usize, file_len: usize
             at += 1;
             continue;
         }
-        let mut body = vec![0u8; body_len];
-        if fill(reader, &mut body).map_err(|error| io_error("read", &error))? < body_len {
-            return Ok(None);
-        }
         let declared = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-        if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) == declared {
-            return Ok(Some(at));
+        match body_checksum(reader, &header, body_len)? {
+            Some(checksum) if checksum == declared => return Ok(Some(at)),
+            Some(_) => {}
+            None => return Ok(None),
         }
         at += 1;
     }
     Ok(None)
 }
+
+/// The number of bytes a tail search folds into the checksum per read.
+///
+/// A damaged header can declare a length that still fits the file, so the search
+/// must never buffer a candidate body whole; this is the memory it may spend on any
+/// one candidate, whatever the file length.
+const TAIL_CHUNK: usize = 64 * 1024;
 
 /// The readable length of the file behind `reader`.
 fn length<R: Seek>(reader: &mut R) -> Result<usize, StoreError> {

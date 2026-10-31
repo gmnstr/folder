@@ -473,8 +473,9 @@ same workload, on the same bytes.
 **What changed.** `src/store/stream.rs` makes one pass over the file in file order and hands
 each record to a sink. The recovery paths that only need the durable state
 (`Journal::read_latest`, `DurableHost::recover`) use a sink that keeps the last committed
-state and nothing else, so peak memory is one frame body plus one decoded state instead of
-the file plus every payload in it. The materialising reader (`Journal::read`) still exists
+state and nothing else, so peak memory is a constant multiple of one decoded state — 5.52 to
+5.58× measured, because the pass holds the encoded body, the state it decodes and the copy
+the host adopts — instead of the file plus every payload in it. The materialising reader (`Journal::read`) still exists
 and runs through the same framing code, so there is one scan implementation; the two are
 compared at every byte offset of every prefix
 (`the_streamed_scan_agrees_with_the_log_at_every_truncation`) and refuse the same sequences
@@ -583,12 +584,20 @@ ran while the box held 9.6 GB in swap, so its 6,920.3 ms is an upper bound for t
 rather than a device-independent constant; the peak-memory figures, which are the claim, do
 not depend on that.
 
+One re-measurement followed the review remediation that bounded the tail search's memory
+(`docs/durable-store.md` §5): the 250-commit journal recovers at 19,607,898 bytes, 5.54× the state,
+in 4,485.6 ms, against the pre-remediation build's 4,630.1 ms and the same 19,607,898-byte peak
+run back-to-back on the same host. The remediated pass reads each body once more to fold it into the
+running checksum, but that second read comes from page cache; the commit rate across these runs
+varied 22–33 commits/s on the same host, which is the larger effect, so the peak — unchanged to the
+byte — is the number that carries the claim.
+
 **Still open** — and repeated in `docs/durable-store.md` §7 so the two do not drift:
 compaction is manual (nothing in the crate decides *when*, and no caller here compacts on a
 schedule); a checkpoint is a snapshot replacement, not a segment rotation, so there is no
-replay from an older snapshot and no concurrent compaction; recovery holds one decoded state
-and at most one frame body at a time, which bounds memory by the state rather than by the
-file; the single-writer assumption is unchanged, so two processes still cannot share a
+replay from an older snapshot and no concurrent compaction; recovery holds a constant multiple
+of one decoded state (5.52–5.58× measured across 2 to 1002 records) and at most one frame body
+at a time, which bounds memory by the state rather than by the file; the single-writer assumption is unchanged, so two processes still cannot share a
 journal; and no power-loss claim is made anywhere in this section — the interruption results
 are injected faults and real truncations of real files (`docs/durable-store.md` §6.2), not a
 power cut.

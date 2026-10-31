@@ -185,8 +185,10 @@ three consumers differ only in what their sink keeps:
 * `Journal::read` → `RecordsSink`: every record, for the in-memory `Log` (the reading API and the
   differential tests). Memory is proportional to the file, by construction of what it returns.
 * `Journal::read_latest` (used by `DurableHost::recover`) → `LatestSink`: the last committed state
-  and the pairing chain, discarding every payload a later commit replaced. Peak memory is one frame
-  body plus one adopted state, independent of how many commits the file holds.
+  and the pairing chain, discarding every payload a later commit replaced. Peak memory is a constant
+  multiple of one decoded state — measured 5.52–5.58× from two records to a thousand, because the
+  pass holds the encoded body, the state being decoded, the state it replaces and the copy the host
+  adopts — and it does not grow with the number of records in the file.
 * `Journal::open_for_append` → `PositionsSink`: only the two offsets and whether the last record is a
   dangling payload.
 
@@ -196,9 +198,11 @@ record reader refuse exactly the same sequences; `the_streamed_scan_agrees_with_
 compares them at every byte offset of a real journal.
 
 The look-ahead described below is the one place the streaming scan must go back: to answer "does a
-frame follow this damage" it seeks to `damage + 1` and walks candidate offsets byte by byte, buffering
-only the candidate header and (when the header is plausible) that candidate's body. It is a read-only
-re-scan of the tail, bounded by one frame of memory and by the bytes after the damage.
+frame follow this damage" it seeks to `damage + 1` and walks candidate offsets byte by byte, folding
+a candidate body into the running checksum 64 KiB at a time and materialising it only once the
+checksum matches. Its memory is fixed and its wall time is one seek-and-read per candidate offset,
+proportional to the bytes after the damage — a damaged header cannot choose either the allocation
+(by declaring a large body) or the bound (by being the last thing in the file).
 
 Classification of a frame sequence:
 
@@ -296,6 +300,7 @@ from another.
 | the streaming reader and the record reader agree at every truncation | `the_streamed_scan_agrees_with_the_log_at_every_truncation` |
 | the streaming reader refuses the same sequences as the log | `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
 | a checkpoint is verified only when it is exactly the tip | `a_checkpoint_is_only_verified_when_it_is_exactly_the_tip` |
+| a damaged tail cannot make recovery allocate the length its header declares | `a_damaged_tail_cannot_make_recovery_allocate_its_declared_length` |
 | a spent incarnation is refused and the journal is unchanged | `recovered_host_refuses_the_spent_incarnation` |
 | a fresh lifetime is adopted and the spent ledger survives a restart | `a_fresh_lifetime_is_adopted_and_the_spent_ledger_is_durable` |
 | a floor is written atomically, monotonically, and a stale temp file is ignored | `floor_write_is_atomic_and_monotone` |
@@ -319,7 +324,7 @@ checkpoint replaced that journal (445,964,182 bytes, 502 frames) with the 3,540,
 117.8 ms; at 500 commits the same build recovers a 3,156,839,057-byte journal at 5.52× its
 12,578,248-byte state (0.02× the file), so the ratio is flat while the file grows. Those numbers are a
 property of that build on that machine and this workload, not guarantees of the format; the bound they
-illustrate is structural — one decoded state plus at most one frame body, independent of file length.
+illustrate is structural — a constant multiple of one decoded state, independent of file length.
 
 ### 6.2 Established only through injected (simulated) faults
 
@@ -400,13 +405,16 @@ would have left.
   payload/commit pair; there is no multi-segment log, no redo from an older checkpoint, and no
   history before the tip. Recovery can therefore only ever return the tip state (or the previous
   commit, for a torn commit); it cannot replay forward from an older snapshot.
-* **Compaction holds one state in memory.** It encodes `tip`, writes and re-reads it to verify, so
-  peak compaction memory is one encoded state plus its frame — the same order as one commit. It
-  bounds the *file*, not the state: a state that does not fit in memory is out of scope.
-* **Recovery memory is bounded by one frame, not by zero.** The streaming scan keeps one frame body
-  and one adopted state; the adopted state is the full decoded `State`, because the kernel needs it.
-  Peak recovery memory is therefore ≈ one state + one frame, independent of the number of commits the
-  file holds. It is no longer proportional to file size, but it is not constant in store size either.
+* **Compaction holds more than one state in memory.** It encodes `tip`, writes it, then reads the
+  temporary file back through `verify_checkpoint`, which holds the re-read bytes, decodes them to a
+  `State` and materialises the records `scan()` returns. Peak compaction memory is therefore about
+  three states at once, the same order as one commit, and unmeasured separately. It bounds the
+  *file*, not the state: a state that does not fit in memory is out of scope.
+* **Recovery memory is a multiple of one state, not one frame.** The streaming scan keeps one frame
+  body and one adopted state; the adopted state is the full decoded `State`, because the kernel needs
+  it. Peak recovery memory is therefore a constant multiple of one decoded state — 5.52–5.58×
+  measured from two records to a thousand — independent of the number of commits the file holds. It
+  is no longer proportional to file size, but it is not constant in store size either.
 * **No lock, no lease, no fencing token.** Two live hosts cannot share a store safely; the identity
   contract assumes the dead host is dead. Compaction inherits that assumption: it refuses to run for
   any state that is not the tip *this handle* sees, which is only meaningful for a single writer.
