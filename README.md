@@ -51,8 +51,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **114/114 mutants killed**, no survivor
-(63 kernel/identity/tier mutants, 48 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **115/115 mutants killed**, no survivor
+(64 kernel/identity/tier mutants, 48 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -117,6 +117,7 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | M57 | a retired child survives the consumer that retired it | `invalidating_a_consuming_parent_drops_the_retired_child_that_names_it` |
 | M58 | a range fold skips the child-tier guard | `a_range_fold_refuses_a_parent_below_its_child_tier` |
 | M59 | a range cover is indexed by the op ordinal | `a_restore_before_a_range_shifts_the_cover_ordinal` |
+| M60 | a refusal keeps the state it published before it checked | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded` |
 | S46 | two blocks may claim one order token | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
 | S47 | two blocks may stand at one anchor | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
 | S48 | covered messages rebuild their block on every check | `validating_a_wide_block_costs_work_proportional_to_its_width`, `validating_a_wide_block_stays_within_a_small_multiple_of_its_width` |

@@ -7,7 +7,7 @@ Evidence depth: 227 executable tests (37 library + 65 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 50
 file-backed store + 2 process-abort durability + 1 tail-memory bound + 4
 projection-cost bounds) plus one
-`compile_fail` doctest — 228 test runs in total — and 114/114 killed mutants (63
+`compile_fail` doctest — 228 test runs in total — and 115/115 killed mutants (64
 kernel mutants, 48 file-backed-store mutants and three adapter mutants run against
 the real host binary; see §10 and README).
 
@@ -140,7 +140,7 @@ cargo test --offline
 # doctest: ok. 1 passed; … (the compile_fail identity bound)
 
 ./mutants.sh   # disables one guard at a time by source marker, restores src/
-# 114 mutants, 114 killed, 0 survivors, 0 compile failures
+# 115 mutants, 115 killed, 0 survivors, 0 compile failures
 ```
 
 Counts quoted inside the round-by-round sections below are historical: each says
@@ -317,11 +317,13 @@ That is the hole the slice exists to close, one spelling over.
 | F4 — three documented fail-closed errors had no pinning test | Low | **yes** — `DuplicateBlockPosition`, pre-commit verbatim rendering and render's `Contradictory` were unasserted | `render_refuses_two_blocks_that_claim_one_position` (later `recovery_refuses_two_blocks_that_claim_one_position`, once acceptance itself refused the state), `recovery_rejects_a_disposition_that_both_covers_and_omits`, `recovery_rejects_an_omission_without_a_reason`; the pristine-verbatim path stays covered by the append tests |
 | F5 — the demo never asserted compression; a summary could be longer than its sources | Low | **yes** | a `compression` check fails when the projection does not shrink; the source-text rule now compares trimmed text, so one trailing space no longer passes |
 
-`DuplicateBlockPosition` was, in practice, unreachable by construction: the plan
-keyed positions by the message that carries the cover, and one message has one
-cover. It is now checked on the **anchor** each summary stands at (the earliest
-token among its transitive sources) and on each covered message's **order token**;
-it also runs in `Kernel::accept`, because the plan's keying was an argument about
+`DuplicateBlockPosition` was, in practice, unreachable by construction at the time
+of this round: the plan keyed positions by the message that carries the cover, and
+one message has one cover. **Superseded for current head by the acceptance-time
+check** — it is now checked on the **anchor** each summary stands at (the earliest
+token among its transitive sources) and on each covered message's **order token**
+(`src/kernel.rs:1640-1655`), and it also runs in `Kernel::accept`, because the
+plan's keying was an argument about
 acceptance that the renderer never relied on and a caller could walk around it by
 withdrawing coverage and re-folding the withdrawn message.
 
@@ -466,7 +468,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 114 mutants, 114 killed, 0 survivors, 0 compile failures (63 kernel, 48 store, 3
+Result: 115 mutants, 115 killed, 0 survivors, 0 compile failures (64 kernel, 48 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from. `M36` was retired in the same round: the
 duplicate-anchor rule it disabled in `render_plan` is now enforced at the write gate and at

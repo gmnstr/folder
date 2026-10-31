@@ -820,6 +820,22 @@ fn two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded()
         other => panic!("expected the duplicate-position refusal, got {other:?}"),
     }
     assert_eq!(host.kernel.render(&h).map(|r| r.len()).is_ok(), true, "the accepted projection still renders");
+
+    // The host stages a clone, so the host path cannot leave a half-applied state
+    // behind even if `Kernel::accept` did. A caller that drives a kernel directly
+    // has only the rollback inside `Kernel::accept`, so refuse there as well and
+    // require the kernel to be exactly what it was before the attempt.
+    let mut direct = host.kernel.clone();
+    let before = direct.state().clone();
+    match direct.accept(&h, &p) {
+        Err(Fault::Projection(ProjectionError::DuplicateBlockPosition { .. })) => {}
+        other => panic!("the kernel itself must refuse the projection, got {other:?}"),
+    }
+    assert_eq!(
+        direct.state(),
+        &before,
+        "a refusal that publishes before it checks must restore the pre-commit state"
+    );
 }
 
 /// The durable host reports "nothing new became durable" when an accept moved no

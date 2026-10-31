@@ -282,6 +282,9 @@ run_mutant "M58-a-range-fold-skips-the-child-tier-guard" kernel/fold.rs \
 run_mutant "M59-a-range-cover-is-indexed-by-the-op-ordinal" kernel/fold.rs \
   '            d.cover == Some(produced)' \
   '            d.cover == Some(oi)'
+run_mutant "M60-a-refusal-keeps-the-state-it-published" kernel.rs \
+  '            self.state = before;' \
+  '            let _ = before;'
 
 # --- store/codec.rs: canonical encoding, untrusted lengths, total decode ------
 CODEC=store/codec.rs

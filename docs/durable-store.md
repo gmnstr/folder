@@ -127,7 +127,8 @@ The gate also refuses a state recovery would reject: before appending, both reco
 `DurableHost::durably_record` here and `Host::durably_record` over the in-memory log — call the
 same `journal::check_candidate`, which runs `State::check_recoverable` and returns
 `DurabilityError::InvalidState(Fault::..)` when the state is one `Kernel::from_state` would refuse.
-That is two predicates, not one: `State::validate_provenance` for the block graph
+`State::check_recoverable` is one predicate composed of two parts, so neither path can run
+half of it: `State::validate_provenance` for the block graph
 (`check_block_shape`, `check_retirement_status`, `check_acyclic`) and the projection invariants
 acceptance applies (`UnboundAccounting`, `Contradictory`, `Unaccounted`, `OmittedWithoutReason`,
 `DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`, `DuplicateBlockPosition`). The last one is
@@ -433,11 +434,14 @@ and `S52` removes the durable recorder's *call* to the shared gate, which the ga
 `S43` cannot show: the gate can be intact while nobody asks it. The catching test for each is listed
 in `README.md` and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 48 are killed.
 
-Five kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
+Six kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
 `S47` (two blocks may stand at one anchor), `S48` (covered messages rebuild their block on every
 check, caught by `tests/projection_cost.rs`), `S51` (the renderer rebuilds a block on every message,
 caught by the two rendering bounds in the same file) and `S53` (loading a state skips the
-projection gate, the recovery side of the same rule). The position rule now lives at the gate as well as in
+projection gate, the recovery side of the same rule); `M60` (a refusal keeps the state it published
+before it checked — `Kernel::accept` drops the rollback, caught by the conformance withdrawal test
+driving the kernel directly, since the durable host stages a clone and cannot show it). The position
+rule now lives at the gate as well as in
 the renderer, so the renderer's own duplicate-anchor arm is defence in depth: a state that would trip
 it is already refused by `Kernel::from_state`, by the recorders' gate and by `Kernel::accept`. Its
 old mutant, `M36`, therefore cannot be killed by any test that reaches the renderer, and it was
