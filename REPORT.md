@@ -792,3 +792,36 @@ One harness-level lesson came out of this: the allocation counter had been proce
 `cargo test` runs these tests in parallel one test could charge another — a run reported 357,429
 allocations at width 1024 instead of 179,253, and the ratio assertion passed on a defective build.
 The counter is thread-local now, and each measurement runs on its own thread's count alone.
+
+## 16. Closing verification: three documentation and test-strength gaps
+
+The closing review read the artifact at `39bae7a` blind and returned **PASS WITH FINDINGS**. Every
+behavioural question was answered in the artifact's favour — the withdrawal-then-refold projection
+is refused at acceptance, one predicate guards acceptance, both recorders and recovery, a reopened
+journal discharges its directory sync before it acknowledges, an over-long floor file is refused
+from the metadata before a byte is allocated, and covered-message validation is one walk per block
+in `projection` and in `render`. The three findings were about how well the code is described and
+how strongly one of its guarantees is held.
+
+`docs/durable-store.md` called `State::check_recoverable` "two predicates, not one" while the same
+section said one function serves both paths; the code is one predicate composed of two parts, and
+the sentence now says so. `REPORT.md`'s round-four note still described `DuplicateBlockPosition` as
+"unreachable by construction", which stopped being true when the rule moved to the gate at
+`src/kernel.rs:1640-1655`; the note keeps its history and now carries a supersession line.
+
+The third was a real gap in test strength. The refusal test checked the error, that nothing was
+recorded and that the accepted projection still rendered — but never compared the kernel's state
+across the refusal, so the rollback at `src/kernel.rs:924-927`
+(`let before = self.state.clone(); self.publish(…); if let Err(error) = self.state.check_recoverable() { self.state = before; return Err(error); }`)
+could be deleted without a failing test. The obvious repair, asserting `host.kernel.state()` around
+`host.accept`, does not discriminate: `DurableHost::accept` stages a clone and assigns `self.kernel`
+only after a successful record, so the host path cannot show a half-applied state. With the
+rollback replaced by `let _ = before;`, the host-level assertion still passed. The test now drives
+the kernel directly — `let mut direct = host.kernel.clone(); let before = direct.state().clone();`
+then `direct.accept(&h, &p)` and `assert_eq!(direct.state(), &before, "a refusal that publishes
+before it checks must restore the pre-commit state")` — and it fails on that mutation, showing
+`commit_rev: CommitRev(3)`, `next_block: 3` and an extra `BlockId(2)` against `CommitRev(2)`.
+
+`M60` keeps that guarantee honest: it drops the rollback and is killed by the strengthened test
+alone (`64 passed; 1 failed`). The inventory is 115 mutants — 64 kernel, 48 store-backed and three
+adapter — and the suite is 227 tests plus one `compile_fail` doctest, 228 runs.
