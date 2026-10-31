@@ -293,6 +293,12 @@ Known gap this round keeps: after an invalidating rewrite there is no
 writes no accounting, so a host must re-fold the changed span or omit with a
 reason. `docs/compression-slice.md` states this and the other non-goals.
 
+That gap is now closed: a re-projection after reconciliation commits, because the
+accounting it would write differs from the accepted one
+(`docs/compression-slice.md:153-156`, test
+`an_all_retain_reprojection_after_reconciliation_is_a_commit`). The paragraph above
+is kept as written because it records what the round found at the time.
+
 ### 9.7 Third review round (list-form parity, load predicate, demo assertion)
 
 A blind review of the slice returned REVISE with one Medium: the same fold,
