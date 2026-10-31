@@ -453,8 +453,8 @@ a non-zero cargo exit also counts as a kill, which is how an abort is told apart
 survivor. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now
 a non-zero exit, because a run that cannot put the tree back is not evidence for anything.
 The recorded log is generated with the log path outside the checkout, so its `TREE` block
-names a clean tree at the commit it was run against — `90d82df`, which is the commit the
-round-four review verified, so the log and the code it covers are the same revision.
+names a clean tree at the commit it was run against — `3732412`, the head this round ends
+at, so the log and the code it covers are the same revision.
 
 The ordering test took two attempts and the first is worth recording: it armed the payload
 sync and the rollback sync and asserted that the file kept a complete payload frame and no
@@ -478,10 +478,11 @@ this checkout is shared, and another session created and rebuilt an untracked `d
 tree inside it while the harness was running, so the closing `TREE-AFTER untracked=` digest
 differed from the opening one even though `index` and `worktree` — the digests that cover the
 crate — matched and `src/` was byte-identical to the commit under test. Rather than argue the
-comparison away, every recorded run since has been produced in a scratch `git worktree` of the
-commit under test, which has no foreign files: the log in `MUTATION-EVIDENCE.log` was produced
-that way at `90d82df`, and both its `TREE` blocks are identical, untracked digest
-included (`head=90d82dfc29a8cb04b46cd13a6fc4fd8aa5dd6d44`, `index=6fb95cd6…cb6fb`).
+comparison away, a run was repeated once the foreign tree was gone, and every recorded run since
+has been checked the same way: the log in `MUTATION-EVIDENCE.log` was produced at `3732412` in a
+checkout with no untracked files at all while it ran (`untracked=e3b0c442…`, the digest of an
+empty input), so both its `TREE` blocks are identical down to every field
+(`head=3732412595c66e9b8edc20b14a2468fbda46bd91`, `index=b698daae…a208`).
 
 What this does not establish: a killed mutant shows that some test fails when a guard is
 removed; it does not show that the *failure is the one the guard promises*. The store
