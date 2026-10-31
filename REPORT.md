@@ -3,10 +3,11 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 142 executable tests (15 library + 59 conformance + 28
-reversible-lifecycle + 11 finding reproductions + 29 compression slice) + 58/58
-killed mutants (55 code mutants plus three adapter mutants run against the real host
-binary).
+Evidence depth: 191 executable tests (34 library + 59 conformance + 28
+reversible-lifecycle + 11 finding reproductions + 29 compression slice + 28
+file-backed store + 2 process-abort durability) + 58/58 killed mutants (55 code
+mutants plus three adapter mutants run against the real host binary; the
+file-backed store is not yet in the mutant harness — see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
 its verdict table is unchanged. The v2 phase — reversible lifecycle, rendered
@@ -330,3 +331,65 @@ content, because the retained messages render verbatim.
 
 Evidence for this round: `cargo test` → 58 + 29 = 87 passed; mutants unchanged at
 36/36 (no guard changed); the §9.7 diff is otherwise untouched.
+
+## 10. File-backed journal, durable state codec and rollback floor
+
+The durability model was an in-memory `Vec` of payload/commit records: it carried the
+semantics and proved nothing about a disk. This round adds `src/store/` and leaves
+`src/journal.rs` untouched, so `Host`/`Log` stay the reference semantics, `DurableHost`
+is the same protocol over a real file, and every earlier test passes unchanged.
+
+What the store adds, in the order the disk sees it:
+
+* a 36-byte preamble — magic, format major/minor, reserved flags, `StoreId`, CRC-32 over
+  the preamble — so a file is this format for this store, an explicitly unsupported
+  version, or an error, before any record is interpreted;
+* framed records: a 16-byte header (magic, body length, kind, zeroed reserved) plus body,
+  checksummed over header *and* body, so a torn or spliced record cannot pass as a
+  shorter complete one;
+* a canonical codec for `State` — fixed little-endian widths, no varints, maps in
+  strictly ascending key order, explicit option tags — with a total decoder: every
+  length field is untrusted, every prefix of a valid encoding is an error, no input
+  panics, and re-encoding a decoded state reproduces the same bytes;
+* append = payload write → `sync_data` → commit write → `sync_data`, with `accept`
+  publishing the staged kernel only after the commit is durable; a commit frame can
+  therefore never exist without its payload;
+* an optional rollback floor in its own file, replaced atomically (temp file, `fsync`,
+  `rename`, directory `fsync`), monotone, and refusing a record that belongs to another
+  store;
+* recovery that opens the journal read-only, performs no write, and separates an
+  uncommitted payload from physical damage; appending resumes at the last commit
+  boundary, never behind a dangling payload.
+
+**The one demonstrated defect of this round.** A checksum-valid record whose kind is
+unknown is refused after a clean prefix (`CorruptFrame { defect: UnknownKind }`), but the
+look-ahead that classifies physical damage did not count it as "a frame follows", because
+`is_whole_frame` required a *known* kind. A file with damage before such a record was
+therefore truncated — damage and record together — and appended over, silently discarding
+the one record the format exists to report. Kind is now part of interpretation only: the
+look-ahead is kind-agnostic, and `classify` is what rejects a kind this build does not
+have. Pinned by `an_unknown_kind_frame_after_damage_fails_closed`; the clean-prefix
+refusal is unchanged. The same round pins a replayed revision pair on the file path
+(`a_duplicated_commit_pair_is_refused`) — bytes that are individually legal, refused at
+recovery because the commit revision is not the next one — which until now was only a
+property of the in-memory log.
+
+Evidence for this round: `cargo test --offline` → 34 library (19 of them `src/store`
+unit tests) + 59 conformance + 28 durable + 2 process-abort + 11 finding reproductions +
+28 lifecycle + 29 slice = **191 passed**, 0 failed, plus one `compile_fail` doctest. Every
+durable test writes and re-reads real bytes in a scratch directory
+(`ACP_DURABLE_TEST_DIR`, default the process temp dir); the two abort tests kill a real
+child process with `std::process::abort()` after a durable accept and recover in the
+parent. `docs/durable-store.md` §6 splits the claims into what real files establish, what
+injected faults establish, and what is argued from call order.
+
+Residual, stated rather than hidden: no power-loss measurement is possible here (no
+`dm-flakey`, no device removal, `unshare` is EPERM), so ordering guarantees are arguments
+about the order of the calls; CRC-32 is integrity, not authentication; there is no
+compaction, so the journal grows one full state per commit, and recovery reads the whole
+file into memory before scanning it; there is no cross-process lock or lease; the
+trusted-assembler surface (§5.12) is unchanged. `mutants.sh` does not mutate `src/store`,
+and the structural-gate figures in the README predate this module and were not
+re-measured in this environment: the mutation log in the repository was captured at head
+`366c7fe`, which predates the reviewed tree, so it witnesses the earlier kernel rounds and
+nothing in this round.

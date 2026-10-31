@@ -23,6 +23,9 @@ The slice kernel can fold a span, account for it, and render it. It cannot:
 | identity-fence a recovery | no store/incarnation in code; `docs/recovery-contract-spec.md` is normative but unimplemented |
 | decide *when* to fold | `tier` is carried, never chosen (`docs/compression-slice.md:125-126`) |
 
+Every gap in this table was closed by the decisions and rounds recorded below; the table
+is kept as the problem statement, not as a statement about the current tree.
+
 ## 1. Decisions
 
 ### D1 — The rendered projection is a first-class immutable view
@@ -319,6 +322,7 @@ src/history.rs        authoritative history, epochs, rewrites, groups
 src/kernel.rs         views, refs, blocks, ops, prepare/accept, projection checks
 src/kernel/fold.rs    range resolution, nested-fold rules, render, render views
 src/journal.rs        payload/commit log, durability gate, recovery
+src/store/            file-backed log: crc, codec, frame, file, floor, host
 src/identity.rs       StoreId/Incarnation/RollbackSeq, RecoveryPoint, RecoverError
 src/policy.rs         pinning, recent tail, fold candidates -> ProposalDef
 src/budget.rs         estimator, growth, nudge threshold
@@ -333,10 +337,14 @@ the state machine; `journal.rs` uses it.
 
 ## 5. Residual limitations (recorded, not hidden)
 
-1. **Durability is still an in-memory typed log.** It models ordered append and
-   an atomic commit gate, not `fsync`, torn sectors or cross-process fencing. A
-   file-backed journal needs a byte codec for `State`; that codec is the next
-   real increment and is deliberately not faked here.
+1. **Durability is now file-backed, with named limits.** `src/store/` writes the
+   typed log to a real file: versioned preamble, CRC-framed payload/commit
+   records, a canonical byte codec for `State`, `sync_data` between payload and
+   commit, and an optional atomically replaced rollback floor. It does not
+   provide authentication (CRC-32 is integrity), compaction, a cross-process
+   lock or any proof about device flush behaviour or torn sectors; it assumes
+   one writer and one filesystem. Ordering claims that rest on call order rather
+   than measurement are listed in `docs/durable-store.md` §6.3.
 2. **One-shot nested folds** are two commits (D5 residual).
 3. **`render` is O(history)** and allocates every string; the render view is a
    snapshot, not a cache.

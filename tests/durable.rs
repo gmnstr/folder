@@ -1,0 +1,1071 @@
+//! The journal on a real filesystem: what the file holds after a commit, what it
+//! holds after an interrupted one, and what recovery is allowed to conclude.
+//!
+//! Every test here writes real files under `std::env::temp_dir()` (or
+//! `ACP_DURABLE_TEST_DIR` when set) and reads them back through the public API, so
+//! what is pinned is the behaviour of `create`/`append`/`sync`/`set_len`/`rename`
+//! and not a mock of it. The one thing a test cannot do is cut the power: the
+//! injected [`FaultPoint`] failures stand in for that, they are always asserted to
+//! have fired (`armed()` reaches zero), and they are the only simulated element —
+//! the bytes they leave behind are then read by an ordinary reader.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use acp_txn::history::History;
+use acp_txn::identity::RecoveryPoint;
+use acp_txn::journal::{Host, Kind, Log, RecoverError};
+use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Op, Prepared, ProposalDef, State};
+use acp_txn::store::crc::{crc32, crc32_pair};
+use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT};
+use acp_txn::store::{
+    DurableError, DurableHost, FaultPoint, FloorError, FloorFile, FrameDefect, Journal, OpenError, StoreError,
+    TailKind, FORMAT_MAJOR, FORMAT_MINOR, FRAME_HEADER_LEN, PREAMBLE_LEN,
+};
+use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId, ViewId};
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn store() -> StoreId {
+    StoreId::new(3)
+}
+
+/// A scratch directory that removes itself.
+///
+/// The directory is keyed by process id and a per-test name, so two test binaries
+/// running at once cannot collide; cleanup is best effort because a failure to
+/// remove a temporary directory is not a failure of the property under test.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let root = match std::env::var_os("ACP_DURABLE_TEST_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => std::env::temp_dir(),
+        };
+        let dir = root.join(format!("acp-durable-{}-{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        Scratch { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn hist(n: usize) -> History {
+    let mut h = History::new();
+    for i in 0..n {
+        h.append(format!("message {}", i + 1));
+    }
+    h
+}
+
+fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
+    ProposalDef { id: ProposalId(id), base_view: base, ops, dispositions }
+}
+
+fn carry_all(h: &History) -> Vec<Disposition> {
+    h.items().iter().map(|m| Disposition::carry(m.id)).collect()
+}
+
+fn cover_with(h: &History, covered: &[MsgId]) -> Vec<Disposition> {
+    h.items()
+        .iter()
+        .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+        .collect()
+}
+
+fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
+    Op::FoldRange {
+        range: FoldRange {
+            start: view.msg_ref_at(start).expect("start ref").into(),
+            end: view.msg_ref_at(end).expect("end ref").into(),
+        },
+        children: vec![],
+        summary: summary.to_string(),
+        tier: 1,
+    }
+}
+
+/// Fold one history span through the durable host and return the block it made.
+fn fold_once(host: &mut DurableHost, h: &History, proposal: u64, start: usize, end: usize, summary: &str) -> BlockId {
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let view = host.kernel.issue_view(h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), start, end, summary);
+    let prepared: Prepared =
+        host.kernel.prepare(h, def(proposal, view, vec![op], cover_with(h, &covered))).expect("prepared");
+    match host.accept(&prepared).expect("accepted").0 {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+fn open(path: &Path, h: &History, incarnation: u128) -> Result<DurableHost, OpenError> {
+    let point = RecoveryPoint::fencing_only(store());
+    DurableHost::recover(path, point, h.clone(), Incarnation::new(incarnation))
+}
+
+fn open_with_floor(path: &Path, h: &History, incarnation: u128, floor: u64) -> Result<DurableHost, OpenError> {
+    let point = RecoveryPoint::new(store(), Some(RollbackSeq(floor)));
+    DurableHost::recover(path, point, h.clone(), Incarnation::new(incarnation))
+}
+
+/// Everything a recovered state must retain, compared without the identity fields
+/// that recovery deliberately rewrites.
+fn same_payload(a: &State, b: &State) -> bool {
+    a.store == b.store
+        && a.epoch == b.epoch
+        && a.history_rev == b.history_rev
+        && a.kernel_rev == b.kernel_rev
+        && a.commit_rev == b.commit_rev
+        && a.next_block == b.next_block
+        && a.next_view == b.next_view
+        && a.binding == b.binding
+        && a.blocks == b.blocks
+        && a.views == b.views
+        && a.rendered == b.rendered
+        && a.applied == b.applied
+        && a.accounting == b.accounting
+}
+
+/// One frame, built from the wire layout rather than from this crate's writer, so
+/// the bytes in a hand-built file are an independent statement about the format.
+fn frame_bytes(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut buf = vec![0u8; FRAME_HEADER_LEN + body.len()];
+    buf[..4].copy_from_slice(&FRAME_MAGIC);
+    buf[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    buf[8] = kind;
+    let crc = crc32_pair(&buf[..12], body);
+    buf[12..16].copy_from_slice(&crc.to_le_bytes());
+    buf[16..].copy_from_slice(body);
+    buf
+}
+
+fn commit_frame_bytes(rev: u64) -> Vec<u8> {
+    frame_bytes(KIND_COMMIT, &rev.to_le_bytes())
+}
+// ---------------------------------------------------------------------------
+// what the file holds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bootstrap_then_read_recovers_the_bootstrap_state() {
+    // Discriminates: `bootstrap` leaves a file that a *different* implementation
+    // path (read-only scan + identity recovery) can turn back into the same state.
+    // The bootstrap pair is the only thing standing between a fresh store and
+    // `RecoverError::Empty`.
+    let s = Scratch::new("bootstrap-read");
+    let h = hist(3);
+    let path = s.path("journal");
+
+    let boot = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let boot_state = boot.kernel.state().clone();
+    assert_eq!(boot.journal.last_commit_rev(), Some(boot_state.commit_rev));
+
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.records.len(), 2, "one payload and one commit");
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.tail_kind(), TailKind::Clean);
+    assert_eq!(scanned.valid_len, scanned.file_len);
+    assert_eq!(scanned.committed_len, scanned.file_len);
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert!(same_payload(recovered.kernel.state(), &boot_state));
+    assert_eq!(recovered.kernel.state().incarnation, Incarnation::new(2));
+    assert_eq!(
+        recovered.kernel.state().spent,
+        BTreeSet::from([Incarnation::new(1), Incarnation::new(2)]),
+        "the dead lifetime stays in the ledger and the new one joins it"
+    );
+}
+
+#[test]
+fn accept_is_visible_to_an_independent_reader_after_it_returns() {
+    // Discriminates: durability is a claim about the file at the moment `accept`
+    // returns, not at drop time. The reader here is a separate `Journal::read` with
+    // no handle of its own.
+    let s = Scratch::new("accept-visible");
+    let h = hist(4);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let block = fold_once(&mut host, &h, 1, 0, 1, "the opening pair");
+    let committed = host.kernel.state().clone();
+
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.records.len(), 4, "two commits, two payloads");
+    assert_eq!(scanned.tail, None);
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert!(same_payload(recovered.kernel.state(), &committed));
+    assert!(recovered.kernel.state().blocks.contains_key(&block));
+}
+
+#[test]
+fn recovery_writes_nothing() {
+    // Discriminates: recovery is a read. A recovered host may not repair, truncate
+    // or normalise the file it read, including when it refuses the recovery.
+    let s = Scratch::new("recovery-writes-nothing");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let previous = host.kernel.state().commit_rev;
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    let committed = host.kernel.state().commit_rev;
+    assert_ne!(committed, previous, "the fold committed a revision");
+    drop(host);
+
+    let before = fs::read(&path).expect("read bytes");
+    let len_before = fs::metadata(&path).expect("metadata").len();
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, committed);
+
+    let refused = open(&path, &h, 1);
+    assert!(matches!(refused, Err(OpenError::Recover(RecoverError::IdentityReuse { .. }))));
+
+    let after = fs::read(&path).expect("read bytes");
+    assert_eq!(before, after, "recovery must not modify one byte");
+    assert_eq!(fs::metadata(&path).expect("metadata").len(), len_before);
+}
+
+// ---------------------------------------------------------------------------
+// interrupted appends
+// ---------------------------------------------------------------------------
+
+#[test]
+fn torn_tail_is_discarded_before_the_next_append() {
+    // Discriminates: every prefix of the last commit frame is a tail, not a
+    // commit. Recovery must yield the previous revision, and the next append must
+    // start at the last commit boundary — otherwise the repair would append a pair
+    // behind the torn bytes and never be readable again.
+    let s = Scratch::new("torn-tail");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let previous = host.kernel.state().commit_rev;
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let bytes = fs::read(&path).expect("read bytes");
+    let commit_len = FRAME_HEADER_LEN + 8;
+    let mut checked = 0;
+    for cut in bytes.len() - commit_len..bytes.len() {
+        let copy = s.path(&format!("cut-{cut}"));
+        fs::write(&copy, &bytes[..cut]).expect("write prefix");
+
+        let recovered = open(&copy, &h, 100 + cut as u128).expect("recover a torn tail");
+        assert_eq!(recovered.kernel.state().commit_rev, previous, "cut at {cut} recovers the previous commit");
+
+        let mut recovered = recovered;
+        fold_once(&mut recovered, &h, 700 + cut as u64, 0, 0, "one message");
+        drop(recovered);
+
+        let scanned = Journal::read(&copy, store()).expect("read after repair");
+        assert_eq!(scanned.tail, None, "cut at {cut}: the repair removed the torn bytes");
+        assert_eq!(scanned.tail_kind(), TailKind::Clean);
+        assert_eq!(scanned.valid_len, scanned.file_len);
+        assert_eq!(scanned.records.len(), 4);
+        checked += 1;
+    }
+    assert_eq!(checked, commit_len, "every byte of the commit frame was cut");
+}
+
+#[test]
+fn truncation_at_every_frame_boundary_recovers_one_of_the_committed_states() {
+    // Discriminates: the recovered state is always one that was committed — never a
+    // hybrid of two. The comparison is against the states replayed in memory, field
+    // for field, so a state that merely *parses* is not enough.
+    let s = Scratch::new("truncation-boundaries");
+    let h = hist(6);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let mut states = vec![host.kernel.state().clone()];
+    fold_once(&mut host, &h, 1, 0, 1, "pair one");
+    states.push(host.kernel.state().clone());
+    fold_once(&mut host, &h, 2, 2, 3, "pair two");
+    states.push(host.kernel.state().clone());
+    fold_once(&mut host, &h, 3, 4, 5, "pair three");
+    states.push(host.kernel.state().clone());
+    drop(host);
+
+    let bytes = fs::read(&path).expect("read bytes");
+    let probe = s.path("probe");
+    let mut first_ok = None;
+    for cut in PREAMBLE_LEN..bytes.len() {
+        fs::write(&probe, &bytes[..cut]).expect("write probe");
+        let records = Journal::read(&probe, store()).expect("probe scan").records;
+        if (Log { records }).recover().is_ok() {
+            first_ok = Some(cut);
+            break;
+        }
+    }
+    let first_ok = first_ok.expect("some prefix holds a complete commit");
+    for cut in PREAMBLE_LEN..bytes.len() {
+        let copy = s.path("cut");
+        fs::write(&copy, &bytes[..cut]).expect("write prefix");
+        let scanned = Journal::read(&copy, store()).expect("a cut inside the log scans as a tail");
+        let log = Log { records: scanned.records };
+        match log.recover() {
+            Ok(state) => {
+                let rev = state.commit_rev.0;
+                assert!((0..=3).contains(&rev), "cut at {cut} recovered revision {rev}");
+                assert!(
+                    same_payload(&state, &states[rev as usize]),
+                    "cut at {cut} recovered a state that is not the one committed at revision {rev}"
+                );
+            }
+            Err(RecoverError::Empty) => {
+                assert!(cut < first_ok, "cut at {cut} lost a commit that the file still holds");
+            }
+            Err(other) => panic!("cut at {cut} failed instead of recovering: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn damage_inside_the_committed_prefix_fails_closed() {
+    // Discriminates: a flipped byte in the first payload is surrounded by valid
+    // frames, so it is damage inside committed history — not a tail. The scan must
+    // refuse and the bytes must stay exactly as found.
+    let s = Scratch::new("prefix-damage");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let mut bytes = fs::read(&path).expect("read bytes");
+    bytes[PREAMBLE_LEN + FRAME_HEADER_LEN + 5] ^= 0xff;
+    fs::write(&path, &bytes).expect("write damaged journal");
+
+    let refused = Journal::read(&path, store());
+    assert_eq!(refused, Err(StoreError::DamagedPrefix { at: PREAMBLE_LEN }));
+    assert!(matches!(open(&path, &h, 2), Err(OpenError::Store(StoreError::DamagedPrefix { .. }))));
+    assert_eq!(fs::read(&path).expect("read bytes"), bytes, "a refusal does not repair");
+}
+
+#[test]
+fn a_payload_without_its_commit_recovers_the_previous_commit() {
+    // Discriminates: a complete, checksum-valid payload with no commit is a
+    // candidate, not damage and not a commit. Recovery yields the previous state
+    // and the scan says why.
+    let s = Scratch::new("dangling-payload");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let previous = host.kernel.state().commit_rev;
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let bytes = fs::read(&path).expect("read bytes");
+    let cut = bytes.len() - (FRAME_HEADER_LEN + 8);
+    let candidate = s.path("candidate");
+    fs::write(&candidate, &bytes[..cut]).expect("write candidate file");
+
+    let scanned = Journal::read(&candidate, store()).expect("a candidate scans clean");
+    assert_eq!(scanned.tail, None, "a whole frame is not damage");
+    assert_eq!(scanned.records.len(), 3);
+    assert_eq!(scanned.tail_kind(), TailKind::UncommittedPayload { at: scanned.committed_len, len: cut - scanned.committed_len });
+
+    let recovered = open(&candidate, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, previous);
+}
+
+#[test]
+fn an_append_after_an_uncommitted_payload_truncates_to_the_last_commit_boundary() {
+    // Discriminates: reopening for append behind a valid-but-uncommitted payload
+    // must remove it first. Appending at the end of the last complete frame would
+    // leave two payloads back to back, which recovery then has to refuse.
+    let s = Scratch::new("reopen-dangling");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let committed_len = host.journal.valid_len();
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let bytes = fs::read(&path).expect("read bytes");
+    let cut = bytes.len() - (FRAME_HEADER_LEN + 8);
+    fs::write(&path, &bytes[..cut]).expect("leave an uncommitted candidate");
+
+    let mut recovered = open(&path, &h, 2).expect("recover the previous commit");
+    assert_eq!(recovered.journal.valid_len(), committed_len, "the append point is the last commit boundary");
+    assert!(recovered.journal.tail().is_some(), "the candidate is a tail to discard");
+    fold_once(&mut recovered, &h, 9, 0, 0, "one message");
+    drop(recovered);
+
+    let scanned = Journal::read(&path, store()).expect("read after repair");
+    assert_eq!(scanned.records.len(), 4);
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.valid_len, scanned.file_len);
+    for (index, record) in scanned.records.iter().enumerate() {
+        let expected_payload = index % 2 == 0;
+        assert_eq!(
+            matches!(record.kind, Kind::Payload { .. }),
+            expected_payload,
+            "record {index} must alternate payload/commit"
+        );
+    }
+    assert!(matches!(scanned.records[3].kind, Kind::Commit { .. }));
+    let last_commit = match scanned.records.last().map(|record| &record.kind) {
+        Some(Kind::Commit { commit_rev }) => *commit_rev,
+        other => panic!("the repair ends in a commit, found {other:?}"),
+    };
+    let recovered = open(&path, &h, 3).expect("recover the repair");
+    assert_eq!(recovered.kernel.state().commit_rev, last_commit);
+}
+
+// ---------------------------------------------------------------------------
+// what the file may not contain
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_commit_without_a_payload_fails_closed() {
+    // Discriminates: a commit decision with no payload underneath it is damage
+    // inside the record sequence, not an end of log. Hand-built bytes, because the
+    // writer cannot produce this file.
+    let s = Scratch::new("orphan-commit");
+    let h = hist(2);
+    let path = s.path("journal");
+    let boot = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let preamble = fs::read(&path).expect("read bytes");
+    let preamble_len = boot.journal.valid_len();
+    drop(boot);
+    assert!(preamble_len > PREAMBLE_LEN + FRAME_HEADER_LEN + 8, "the bootstrap pair is a real payload and commit");
+
+    let mut bytes = preamble[..PREAMBLE_LEN].to_vec();
+    bytes.extend_from_slice(&commit_frame_bytes(2));
+    fs::write(&path, &bytes).expect("write orphan commit");
+
+    let log = Log { records: Journal::read(&path, store()).expect("the frame itself is intact").records };
+    assert_eq!(log.recover(), Err(RecoverError::OrphanCommit { at: 0, commit_rev: CommitRev(2) }));
+    assert!(matches!(
+        open(&path, &h, 2),
+        Err(OpenError::Recover(RecoverError::OrphanCommit { at: 0, commit_rev })) if commit_rev == CommitRev(2)
+    ));
+}
+
+#[test]
+fn a_preamble_only_journal_fails_closed_as_empty() {
+    // Discriminates: a bootstrap that never committed is `Empty`, not a state
+    // invented from defaults. This is the file a crash mid-bootstrap leaves.
+    let s = Scratch::new("preamble-only");
+    let h = hist(2);
+    let path = s.path("journal");
+    let journal = Journal::create(&path, store()).expect("create");
+    assert_eq!(journal.valid_len(), PREAMBLE_LEN);
+    drop(journal);
+
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert!(scanned.records.is_empty());
+    assert_eq!(scanned.valid_len, PREAMBLE_LEN);
+    assert_eq!(scanned.committed_len, PREAMBLE_LEN);
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.tail_kind(), TailKind::Clean);
+    assert_eq!(open(&path, &h, 1).err(), Some(OpenError::Recover(RecoverError::Empty)));
+}
+
+#[test]
+fn an_unsupported_major_version_is_refused_explicitly() {
+    // Discriminates: a version this build does not know is refused as such, before
+    // any frame is interpreted. A silently misread journal would decide durability
+    // from fields it decoded wrongly.
+    let s = Scratch::new("version");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+    let bytes = fs::read(&path).expect("read bytes");
+
+    let mut major = bytes.clone();
+    major[8..10].copy_from_slice(&2u16.to_le_bytes());
+    let major_path = s.path("major");
+    fs::write(&major_path, &major).expect("write");
+    assert_eq!(
+        Journal::read(&major_path, store()),
+        Err(StoreError::UnsupportedFormat { major: 2, minor: FORMAT_MINOR })
+    );
+
+    let mut minor = bytes.clone();
+    minor[10..12].copy_from_slice(&(FORMAT_MINOR + 1).to_le_bytes());
+    let minor_path = s.path("minor");
+    fs::write(&minor_path, &minor).expect("write");
+    assert_eq!(
+        Journal::read(&minor_path, store()),
+        Err(StoreError::UnsupportedFormat { major: FORMAT_MAJOR, minor: FORMAT_MINOR + 1 })
+    );
+    assert!(matches!(open(&major_path, &h, 2), Err(OpenError::Store(StoreError::UnsupportedFormat { .. }))));
+}
+
+#[test]
+fn an_unknown_frame_kind_with_a_valid_checksum_is_refused_explicitly() {
+    // Discriminates: an unknown kind is what a newer writer appends. Treating it as
+    // the end of the log would recover an older state as if later commits had never
+    // happened.
+    let s = Scratch::new("unknown-kind");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let mut bytes = fs::read(&path).expect("read bytes");
+    let at = bytes.len();
+    bytes.extend_from_slice(&frame_bytes(7, b"from the future"));
+    fs::write(&path, &bytes).expect("write");
+
+    assert_eq!(
+        Journal::read(&path, store()),
+        Err(StoreError::CorruptFrame { at, defect: FrameDefect::UnknownKind { kind: 7 } })
+    );
+    assert!(matches!(open(&path, &h, 2), Err(OpenError::Store(StoreError::CorruptFrame { .. }))));
+}
+
+#[test]
+fn an_unknown_kind_frame_after_damage_fails_closed() {
+    // Discriminates: recognising a frame is a question about its bytes (magic,
+    // zero reserved bits, checksum), not about whether this build knows its kind.
+    // If the search for surviving data filtered by kind, a frame from a newer
+    // writer would look like part of the damaged tail and be truncated away — the
+    // journal would quietly drop a record the format says exists. Interpretation
+    // happens later, where an unknown kind is a hard error.
+    let s = Scratch::new("unknown-kind-after-damage");
+    let path = s.path("journal");
+    let journal = Journal::create(&path, store()).expect("create");
+    drop(journal);
+    let preamble = fs::read(&path).expect("read bytes");
+    assert_eq!(preamble.len(), PREAMBLE_LEN);
+
+    let mut bytes = preamble;
+    bytes.extend_from_slice(&[0xff; 4]);
+    bytes.extend_from_slice(&frame_bytes(7, &[1, 2, 3]));
+    fs::write(&path, &bytes).expect("write damaged journal");
+
+    assert_eq!(
+        Journal::read(&path, store()),
+        Err(StoreError::DamagedPrefix { at: PREAMBLE_LEN }),
+        "a checksum-valid frame after the damage is proof of a committed prefix"
+    );
+}
+
+/// Every frame in `bytes` as `(start, length)`, read from the header alone.
+fn frame_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut at = PREAMBLE_LEN;
+    while at + FRAME_HEADER_LEN <= bytes.len() {
+        let body_len = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]) as usize;
+        let len = FRAME_HEADER_LEN + body_len;
+        spans.push((at, len));
+        at += len;
+    }
+    spans
+}
+
+#[test]
+fn a_duplicated_commit_pair_is_refused() {
+    // Discriminates: commit revisions must be contiguous across the *file*
+    // boundary, not only in the in-memory log. Duplicating the last payload/commit
+    // pair produces bytes every frame check accepts — only the revision sequence
+    // rejects it, so a recovery that resumed numbering from the last record instead
+    // of counting pairs would accept the same state twice.
+    let s = Scratch::new("duplicate-pair");
+    let h = hist(4);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "first");
+    fold_once(&mut host, &h, 2, 1, 1, "second");
+    assert_eq!(host.recovery_point().rollback_floor, Some(RollbackSeq(2)));
+    drop(host);
+
+    let bytes = fs::read(&path).expect("read bytes");
+    let spans = frame_spans(&bytes);
+    assert_eq!(spans.len(), 6, "bootstrap plus two commits, one payload and one commit each");
+    let (payload_start, _) = spans[4];
+    let (commit_start, commit_len) = spans[5];
+    let mut doubled = bytes.clone();
+    doubled.extend_from_slice(&bytes[payload_start..commit_start + commit_len]);
+    fs::write(&path, &doubled).expect("write duplicated pair");
+
+    let scanned = Journal::read(&path, store()).expect("every frame still passes its checksum");
+    assert_eq!(scanned.records.len(), 8, "the duplicate is a well-formed payload/commit pair");
+    assert_eq!(scanned.tail, None);
+
+    assert_eq!(
+        open(&path, &h, 2).err(),
+        Some(OpenError::Recover(RecoverError::PayloadMismatch {
+            at: 6,
+            expected: Some(CommitRev(3)),
+            found: Some(CommitRev(2)),
+        })),
+        "the second pair repeats a revision that is not the next one"
+    );
+}
+
+#[test]
+fn a_preamble_for_another_store_is_refused_and_so_is_a_foreign_payload() {
+    // Discriminates: the namespace is the file's, not the payload's. A payload that
+    // names another store inside our journal would make recovery decide which store
+    // it is reading twice.
+    let s = Scratch::new("foreign-store");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+    let ours = fs::read(&path).expect("read bytes");
+
+    assert_eq!(
+        Journal::read(&path, StoreId::new(9)),
+        Err(StoreError::ForeignStore { expected: StoreId::new(9), found: store() })
+    );
+
+    let other = Scratch::new("foreign-store-other");
+    let other_path = other.path("journal");
+    let foreign = DurableHost::bootstrap(&other_path, StoreId::new(4), h.clone(), Incarnation::new(1))
+        .expect("bootstrap");
+    drop(foreign);
+    let foreign_bytes = fs::read(&other_path).expect("read bytes");
+    let body_len = u32::from_le_bytes([foreign_bytes[40], foreign_bytes[41], foreign_bytes[42], foreign_bytes[43]]) as usize;
+    let frame = &foreign_bytes[PREAMBLE_LEN..PREAMBLE_LEN + FRAME_HEADER_LEN + body_len];
+
+    let mut mixed = ours;
+    let at = mixed.len();
+    mixed.extend_from_slice(frame);
+    fs::write(&path, &mixed).expect("write");
+    assert_eq!(
+        Journal::read(&path, store()),
+        Err(StoreError::MixedStore { at, expected: store(), found: StoreId::new(4) })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// injected failures: the steps a crash could interrupt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn injected_payload_sync_failure_commits_nothing() {
+    // Discriminates: the payload becomes durable before the commit is written, so a
+    // failure between them must leave no commit behind. The kernel must not move
+    // either, and the journal must stay usable.
+    let s = Scratch::new("payload-sync");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let len_before = host.journal.valid_len();
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), 0, 1, "the opening pair");
+    let covered: Vec<MsgId> = h.items()[0..=1].iter().map(|m| m.id).collect();
+    let prepared = host.kernel.prepare(&h, def(1, view, vec![op], cover_with(&h, &covered))).expect("prepared");
+    let before = host.kernel.state().clone();
+
+    host.journal.inject(FaultPoint::PayloadSync);
+    assert!(matches!(
+        host.accept(&prepared),
+        Err(DurableError::Store(StoreError::Injected { at: FaultPoint::PayloadSync }))
+    ));
+    assert_eq!(host.journal.armed(), 0, "the armed fault must be the one that fired");
+    assert_eq!(host.kernel.state(), &before, "a failed accept does not move the kernel");
+    assert_eq!(host.journal.valid_len(), len_before);
+
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.tail, None, "the rollback erased the unsynced payload");
+    assert_eq!(scanned.valid_len, len_before);
+
+    let (_, rev) = host.accept(&prepared).expect("the journal is still usable");
+    assert_eq!(rev, Some(CommitRev(before.commit_rev.0 + 1)));
+}
+
+#[test]
+fn injected_commit_write_failure_leaves_only_an_uncommitted_candidate() {
+    // Discriminates: stopping inside the commit frame may leave its bytes on disk
+    // and must never leave a commit that a reader would believe. Recovery yields
+    // the previous revision, and the retry reaches the same revision once.
+    let s = Scratch::new("commit-write");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), 0, 0, "one message");
+    let covered: Vec<MsgId> = h.items()[0..=0].iter().map(|m| m.id).collect();
+    let prepared = host.kernel.prepare(&h, def(1, view, vec![op], cover_with(&h, &covered))).expect("prepared");
+    let before = host.kernel.state().clone();
+
+    host.journal.inject(FaultPoint::CommitWrite);
+    assert!(matches!(
+        host.accept(&prepared),
+        Err(DurableError::Store(StoreError::Injected { at: FaultPoint::CommitWrite }))
+    ));
+    assert_eq!(host.journal.armed(), 0);
+    assert_eq!(host.kernel.state(), &before);
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
+
+    let (_, rev) = host.accept(&prepared).expect("the retry succeeds");
+    assert_eq!(rev, Some(CommitRev(before.commit_rev.0 + 1)));
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.records.len(), 4);
+}
+
+#[test]
+fn a_journal_that_cannot_roll_back_refuses_all_further_writes() {
+    // Discriminates: when the repair after a failed append also fails, the file's
+    // end is unknown. Continuing to append could complete a pair whose payload half
+    // never landed, so the journal closes itself instead.
+    let s = Scratch::new("poisoned");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let len_before = host.journal.valid_len();
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), 0, 0, "one message");
+    let covered: Vec<MsgId> = h.items()[0..=0].iter().map(|m| m.id).collect();
+    let prepared = host.kernel.prepare(&h, def(1, view, vec![op], cover_with(&h, &covered))).expect("prepared");
+    let before = host.kernel.state().clone();
+
+    host.journal.inject(FaultPoint::CommitWrite);
+    host.journal.inject(FaultPoint::RollbackSync);
+    assert!(matches!(
+        host.accept(&prepared),
+        Err(DurableError::Store(StoreError::Injected { at: FaultPoint::CommitWrite }))
+    ));
+    assert_eq!(host.journal.armed(), 0);
+    assert!(host.journal.poisoned().is_some(), "a failed rollback poisons the journal");
+    assert_eq!(host.journal.valid_len(), len_before);
+
+    assert_eq!(host.accept(&prepared), Err(DurableError::Store(StoreError::WriteRefused)));
+    assert_eq!(host.accept(&prepared), Err(DurableError::Store(StoreError::WriteRefused)));
+    assert_eq!(host.kernel.state(), &before);
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
+}
+
+// ---------------------------------------------------------------------------
+// equivalence with the in-memory host
+// ---------------------------------------------------------------------------
+
+fn both_accept(
+    mem: &mut Host,
+    dur: &mut DurableHost,
+    h: &History,
+    view: ViewId,
+    proposal: u64,
+    op: Op,
+    dispositions: Vec<Disposition>,
+) {
+    let p = mem.kernel.prepare(h, def(proposal, view, vec![op.clone()], dispositions.clone())).expect("prepared");
+    let q = dur.kernel.prepare(h, def(proposal, view, vec![op], dispositions)).expect("prepared");
+    let a = mem.accept(&p).expect("in-memory accept");
+    let b = dur.accept(&q).expect("durable accept");
+    assert_eq!(a, b, "proposal {proposal} commits the same outcome");
+    assert_eq!(mem.kernel.state(), dur.kernel.state(), "state after proposal {proposal}");
+}
+
+#[test]
+fn durable_host_matches_the_in_memory_host_commit_for_commit() {
+    // Discriminates: the file-backed host is the in-memory host plus storage, not a
+    // second implementation of the protocol. Same proposals, same outcome, same
+    // state after every step.
+    let s = Scratch::new("matches-host");
+    let h = hist(6);
+    let path = s.path("journal");
+    let mut mem = Host::bootstrap_with(store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let mut dur = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    assert_eq!(mem.kernel.state(), dur.kernel.state());
+
+    let covered: Vec<MsgId> = h.items()[0..=1].iter().map(|m| m.id).collect();
+    let view = mem.kernel.issue_view(&h).expect("view");
+    assert_eq!(view, dur.kernel.issue_view(&h).expect("view"), "both hosts allocate the same view id");
+    let first = range_op(mem.kernel.view(view).expect("view"), 0, 1, "the opening pair");
+    both_accept(&mut mem, &mut dur, &h, view, 1, first, cover_with(&h, &covered));
+    let block = match mem.kernel.state().blocks.keys().next().copied() {
+        Some(block) => block,
+        None => panic!("the fold committed a block"),
+    };
+    assert!(covered.iter().all(|m| mem.kernel.state().accounting[m].cover == Some(block)));
+
+    let second_covered: Vec<MsgId> = h.items()[2..=3].iter().map(|m| m.id).collect();
+    let view2 = mem.kernel.issue_view(&h).expect("view");
+    assert_eq!(view2, dur.kernel.issue_view(&h).expect("view"));
+    let second = range_op(mem.kernel.view(view2).expect("view"), 2, 3, "later pair");
+    both_accept(&mut mem, &mut dur, &h, view2, 2, second, cover_with(&h, &second_covered));
+
+    let view3 = mem.kernel.issue_view(&h).expect("view");
+    assert_eq!(view3, dur.kernel.issue_view(&h).expect("view"));
+    let restore = Op::Restore { block: mem.kernel.block_ref(block).expect("live block") };
+    both_accept(&mut mem, &mut dur, &h, view3, 3, restore, carry_all(&h));
+
+    let view4 = mem.kernel.issue_view(&h).expect("view");
+    assert_eq!(view4, dur.kernel.issue_view(&h).expect("view"));
+    let refold = Op::Refold {
+        block: mem.kernel.block_ref(block).expect("live block"),
+        summary: "a better summary".to_string(),
+        tier: Some(2),
+    };
+    both_accept(&mut mem, &mut dur, &h, view4, 4, refold, carry_all(&h));
+
+    let view5 = mem.kernel.issue_view(&h).expect("view");
+    assert_eq!(view5, dur.kernel.issue_view(&h).expect("view"));
+    let unfold = Op::Unfold { block: mem.kernel.block_ref(block).expect("live block") };
+    both_accept(&mut mem, &mut dur, &h, view5, 5, unfold, carry_all(&h));
+
+    let recovered = open(&path, &h, 2).expect("recover");
+    assert!(same_payload(recovered.kernel.state(), mem.kernel.state()));
+}
+
+// ---------------------------------------------------------------------------
+// identity across restarts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn recovered_host_refuses_the_spent_incarnation() {
+    // Discriminates: reuse is refused before the floor is consulted, and a refusal
+    // leaves the file untouched. The second half pins that a recovery point for
+    // another namespace is refused by the file, not by the frames.
+    let s = Scratch::new("identity");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+    let before = fs::read(&path).expect("read bytes");
+
+    assert_eq!(
+        open(&path, &h, 1).err(),
+        Some(OpenError::Recover(RecoverError::IdentityReuse { incarnation: Incarnation::new(1) }))
+    );
+    assert_eq!(fs::read(&path).expect("read bytes"), before, "a refused recovery writes nothing");
+
+    let point = RecoveryPoint::new(StoreId::new(9), None);
+    assert_eq!(
+        DurableHost::recover(&path, point, h.clone(), Incarnation::new(2)).err(),
+        Some(OpenError::Store(StoreError::ForeignStore { expected: StoreId::new(9), found: store() }))
+    );
+}
+
+#[test]
+fn a_fresh_lifetime_is_adopted_and_the_spent_ledger_is_durable() {
+    // Discriminates: the ledger of spent lifetimes is part of the committed state,
+    // so a lifetime that committed once can never be adopted again — even after a
+    // later recovery wore a different one.
+    let s = Scratch::new("spent-ledger");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let mut second = open(&path, &h, 2).expect("recover under a fresh lifetime");
+    fold_once(&mut second, &h, 2, 1, 1, "one more message");
+    assert_eq!(second.kernel.state().commit_rev, CommitRev(2));
+    drop(second);
+
+    assert_eq!(
+        open(&path, &h, 2).err(),
+        Some(OpenError::Recover(RecoverError::IdentityReuse { incarnation: Incarnation::new(2) }))
+    );
+    let third = open(&path, &h, 3).expect("recover under the next lifetime");
+    assert_eq!(third.kernel.state().commit_rev, CommitRev(2));
+    assert_eq!(
+        third.kernel.state().spent,
+        BTreeSet::from([Incarnation::new(1), Incarnation::new(2), Incarnation::new(3)])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the rollback floor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn floor_write_is_atomic_and_monotone() {
+    // Discriminates: the floor only moves forward, a stale temp file is harmless,
+    // and the value a later read sees is the last one written.
+    let s = Scratch::new("floor-monotone");
+    let path = s.path("floor");
+    let floor = FloorFile::new(&path, store());
+    assert_eq!(floor.read(), Ok(None));
+
+    floor.advance(RollbackSeq(1)).expect("advance to one");
+    assert_eq!(floor.read(), Ok(Some(RollbackSeq(1))));
+
+    let stale = s.path("floor.tmp");
+    fs::write(&stale, b"not a floor record").expect("write stale temp");
+    floor.advance(RollbackSeq(2)).expect("advance past a stale temp");
+    assert_eq!(floor.read(), Ok(Some(RollbackSeq(2))));
+    assert!(!stale.exists(), "the stale temp is replaced, not appended to");
+
+    assert_eq!(
+        floor.advance(RollbackSeq(1)),
+        Err(FloorError::Regression { durable: RollbackSeq(2), candidate: RollbackSeq(1) })
+    );
+    assert_eq!(floor.read(), Ok(Some(RollbackSeq(2))), "a refused regression does not move the floor");
+    floor.advance(RollbackSeq(2)).expect("equal is not a regression");
+}
+
+#[test]
+fn a_floor_ahead_of_the_journal_is_a_rollback() {
+    // Discriminates: a journal that is behind a floor the host already observed is
+    // a stale restore. Adopting it would silently replay work the floor says is
+    // gone.
+    let s = Scratch::new("floor-rollback");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    let durable = host.kernel.state().commit_rev;
+    drop(host);
+
+    assert_eq!(
+        open_with_floor(&path, &h, 2, durable.0).err(),
+        None,
+        "a floor at or behind the durable position is fine"
+    );
+    assert_eq!(
+        open_with_floor(&path, &h, 3, durable.0 + 3).err(),
+        Some(OpenError::Recover(RecoverError::RollbackDetected {
+            durable: RollbackSeq(durable.0),
+            floor: RollbackSeq(durable.0 + 3),
+        }))
+    );
+}
+
+#[test]
+fn a_damaged_floor_fails_closed_instead_of_reading_as_absent() {
+    // Discriminates: absent and damaged are different answers. Reading a damaged
+    // floor as absent would turn a floor that exists into `fencing_only`.
+    let s = Scratch::new("floor-damaged");
+    let path = s.path("floor");
+    let floor = FloorFile::new(&path, store());
+    floor.advance(RollbackSeq(3)).expect("advance");
+
+    let valid = fs::read(&path).expect("read floor");
+
+    let mut bytes = valid.clone();
+    bytes[20] ^= 0xff;
+    fs::write(&path, &bytes).expect("write damaged floor");
+    assert!(matches!(floor.read(), Err(FloorError::Checksum { .. })), "damage is an error, never `None`");
+
+    fs::write(&path, &valid[..20]).expect("write short floor");
+    assert!(matches!(floor.read(), Err(FloorError::Truncated { .. })));
+
+    // A record that is internally consistent but names another store is a foreign
+    // floor, not a damaged one, and still not `None`. The store field sits at
+    // 12..28 (magic, major, minor, then the namespace) and the checksum is
+    // recomputed so only the namespace differs.
+    let mut foreign = valid.clone();
+    foreign[12..28].copy_from_slice(&StoreId::new(9).0.to_le_bytes());
+    let crc = crc32(&foreign[..36]);
+    foreign[36..40].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, &foreign).expect("write foreign floor");
+    assert_eq!(floor.read(), Err(FloorError::ForeignStore { expected: store(), found: StoreId::new(9) }));
+}
+
+#[test]
+fn an_absent_floor_means_fencing_only() {
+    // Discriminates: a host that never persisted a floor gets identity fencing and
+    // no monotonicity claim, instead of an error or an invented zero.
+    let s = Scratch::new("floor-absent");
+    let h = hist(2);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    drop(host);
+
+    let floor = FloorFile::new(&s.path("floor"), store());
+    assert_eq!(floor.read(), Ok(None));
+    let recovered = open(&path, &h, 2).expect("fencing only is enough to recover");
+    assert_eq!(recovered.kernel.state().commit_rev, CommitRev(1));
+}
+
+#[test]
+fn an_interrupted_floor_update_keeps_the_previous_floor() {
+    // Discriminates: the floor is replaced by rename, so every interruption before
+    // the rename leaves the old value readable and the temp file harmless.
+    let s = Scratch::new("floor-interrupted");
+    let path = s.path("floor");
+    let floor = FloorFile::new(&path, store());
+    floor.advance(RollbackSeq(1)).expect("advance");
+
+    for point in [FaultPoint::FloorWrite, FaultPoint::FloorSync, FaultPoint::FloorRename, FaultPoint::FloorDirSync] {
+        floor.inject(point);
+        assert!(matches!(floor.advance(RollbackSeq(2)), Err(FloorError::Injected { at }) if at == point));
+        assert_eq!(floor.armed(), 0, "the armed fault must be the one that fired");
+        assert_eq!(floor.read(), Ok(Some(RollbackSeq(1))), "{point:?} keeps the previous floor readable");
+    }
+
+    floor.advance(RollbackSeq(2)).expect("the next advance overwrites any leftover temp");
+    assert_eq!(floor.read(), Ok(Some(RollbackSeq(2))));
+}
+
+#[test]
+fn the_floor_is_advanced_only_after_the_commit_is_durable() {
+    // Discriminates: the floor names a position the file already holds. Persisting
+    // after a failed commit would make the next recovery refuse a journal that lost
+    // nothing.
+    let s = Scratch::new("floor-after-commit");
+    let h = hist(3);
+    let path = s.path("journal");
+    let floor = FloorFile::new(&s.path("floor"), store());
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    host.persist_floor(&floor).expect("persist the bootstrap floor");
+    let boot_floor = host.recovery_point().rollback_floor.expect("a committed position");
+    assert_eq!(floor.read(), Ok(Some(boot_floor)));
+
+    fold_once(&mut host, &h, 1, 0, 0, "one message");
+    let after = host.recovery_point().rollback_floor.expect("a committed position");
+    assert_ne!(after, boot_floor, "the commit advanced the position");
+    // Not yet persisted: the journal is already durable on its own.
+    assert_eq!(floor.read(), Ok(Some(boot_floor)));
+    let fresh = open(&path, &h, 2).expect("a fresh reader sees the commit before any floor write");
+    assert_eq!(fresh.kernel.state().commit_rev.0, after.0);
+    drop(fresh);
+
+    let seq = host.persist_floor(&floor).expect("persist after the commit");
+    assert_eq!(seq, after);
+    assert_eq!(floor.read(), Ok(Some(after)));
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), 1, 1, "failed fold");
+    let covered: Vec<MsgId> = h.items()[1..=1].iter().map(|m| m.id).collect();
+    let prepared = host.kernel.prepare(&h, def(2, view, vec![op], cover_with(&h, &covered))).expect("prepared");
+    host.journal.inject(FaultPoint::CommitWrite);
+    assert!(host.accept(&prepared).is_err());
+    assert_eq!(host.recovery_point().rollback_floor, Some(after), "a failed commit moves no position");
+    assert_eq!(floor.read(), Ok(Some(after)));
+    host.persist_floor(&floor).expect("persisting the unchanged position is a no-op advance");
+}
+
+#[test]
+fn a_floor_for_another_store_is_refused_by_the_journal() {
+    // Discriminates: a floor handle carries the namespace it belongs to, so a host
+    // cannot persist its position into another store's floor.
+    let s = Scratch::new("floor-foreign");
+    let h = hist(2);
+    let path = s.path("journal");
+    let host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    let foreign = FloorFile::new(&s.path("floor"), StoreId::new(9));
+    assert_eq!(
+        host.persist_floor(&foreign),
+        Err(FloorError::ForeignStore { expected: store(), found: StoreId::new(9) })
+    );
+    assert_eq!(foreign.read(), Ok(None), "a refused persist writes nothing");
+}

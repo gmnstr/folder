@@ -25,11 +25,12 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `15 passed` in the library
-(`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`),
-`59 passed` in `tests/conformance.rs`, `28 passed` in `tests/lifecycle.rs`,
-`11 passed` in `tests/findings.rs` and `29 passed` in `tests/slice.rs` — 142 in
-total.
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `34 passed` in the library
+(`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
+`src/store/` unit tests), `59 passed` in `tests/conformance.rs`, `28 passed` in
+`tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
+`tests/slice.rs`, `28 passed` in `tests/durable.rs` and `2 passed` in
+`tests/durable_crash.rs` — 191 in total, plus one `compile_fail` doctest.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -117,6 +118,10 @@ obligations of findings 2 and 3 are discriminated, not merely the kernel ones:
 
 `ONLY=<name-fragment>` runs a subset (used while re-anchoring a stale marker); a
 full run is the record.
+
+The harness predates `src/store/` and mutates nothing in it: the file-backed
+store is covered by `tests/durable.rs` and `tests/durable_crash.rs`, not yet by a
+mutant run, so no mutant-kill count is claimed for it.
 
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
@@ -232,51 +237,100 @@ nothing (`aba_rewrite_back_to_identical_bytes_resurrects_nothing`). A truncated
 input window is not evidence of deletion
 (`truncated_history_cannot_certify_deletion`).
 
-## Durability model (this is a simulation — read it before trusting anything)
+## Durability model
 
-The durable substrate is a typed in-memory log (`src/journal.rs`), not a file:
+Two layers, one protocol.
+
+`src/journal.rs` is the in-memory reference model: a `Vec` of
 
 ```
 Record { seq, torn, kind: Payload { state } | Commit { commit_rev } }
 ```
 
-Recovery replays payload/commit pairs and requires, for every pair, that the
-payload's own `commit_rev` equals the commit record's revision and that commit
-revisions are contiguous. A record is tolerated as a torn *tail* only when it is
-the last record or its commit decision is; damage anywhere inside a committed
-prefix fails closed (`PayloadMismatch`), never silently regressing to an older
-state. A payload whose commit decision never landed is an uncommitted candidate
-and is discarded.
+with an atomic commit gate. Its medium is an infallible `Vec`, so it assumes
+per-record atomicity and cannot fail *between* its two pushes. It is a simulation
+of crash behaviour and the normative description of the semantics, not a
+durability mechanism.
 
-Crash injection is by truncation (before payload, payload only, payload+commit,
-between records), tearing a record interior, removing a payload or a commit,
-swapping payload kinds, and rewriting the tail. Recovery yields exactly one
-complete state per boundary — never a hybrid
-(`crash_at_every_record_boundary_recovers_exactly_one_complete_state` covers all
-eight record boundaries of a log with three accepted commits).
+`src/store/` is the file-backed store: the same protocol over a real file.
+
+* A 36-byte versioned preamble carries the format version, reserved flags and the
+  owning `StoreId`, checksummed as a whole. An unknown version is reported as an
+  unsupported format, not as corruption; non-zero flags and a foreign `StoreId`
+  are refused before any record is interpreted.
+* Records are framed as a 16-byte header (magic, body length, kind, zeroed
+  reserved bytes) plus body, with CRC-32 over the header and the body, so a torn
+  or spliced record cannot be read as a shorter valid one.
+* `State` has one canonical encoding: fixed little-endian widths, no varints,
+  maps in strictly ascending key order (the decoder refuses out-of-order or
+  duplicate keys), explicit option tags. Encoding a decoded state reproduces the
+  same bytes.
+* Append is payload write → `sync_data` → commit write → `sync_data`, and only
+  then does `accept` return. A commit frame can never exist without its payload,
+  and the commit is durable before the caller learns it happened.
+* An optional rollback floor lives in its own file, replaced by temp file +
+  `fsync` + `rename` + directory `fsync`, and it may only move forward, only
+  after the commit it names is durable.
+
+`DurableHost` and `Host` produce equal states at every step
+(`durable_host_matches_the_in_memory_host_commit_for_commit`), so the durable
+store adds framing, synchronisation and a floor without changing what a commit
+means.
+
+Recovery in either layer replays payload/commit pairs and requires, for every
+pair, that the payload's own `commit_rev` equals the commit record's revision and
+that commit revisions are contiguous. A record is tolerated as a torn *tail* only
+when nothing frame-shaped follows it; damage anywhere inside a committed prefix
+fails closed (`DamagedPrefix`, `PayloadMismatch`), never silently regressing to an
+older state. A payload whose commit decision never landed is an uncommitted
+candidate: recovery discards it, and the next append truncates it to the last
+commit boundary rather than leaving two payloads before one commit.
 
 The commit boundary is all-or-nothing across both layers. Acceptance and
-reconciliation mutate a *staged* kernel copy and publish it only after the gate
-has appended both records, so a rejected gate (a log that does not end at the
-kernel's revision, i.e. a commit decision lost by the medium) leaves the
-in-memory kernel byte-identical and the log unextended
-(`host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel`,
-`host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel`).
-This is what makes "restart yields exactly one complete state" true even when the
-process keeps running after a failed write: the publish rule keeps the two layers
-equal in memory, and the recovery rule (a tail payload whose commit decision never
-landed is an uncommitted candidate and is discarded) keeps them equal across a
-medium that loses the second record. Either rule alone would be enough to leave a
-gap; together they are what the invariant rests on. Here the medium is an
-infallible in-memory `Vec`, so the gate cannot fail *between* its two pushes —
-which is a property of this prototype, not of a real disk.
+reconciliation mutate a *staged* kernel copy and publish it only after the append
+returned `Ok`, so a rejected or failed write leaves the in-memory kernel
+byte-identical and the durable position at the previous commit
+(`durable_host_matches_the_in_memory_host_commit_for_commit`,
+`injected_payload_sync_failure_commits_nothing`). Recovery closes the other half:
+a tail payload whose commit decision never landed is discarded, so the two layers
+agree again after a restart. Either rule alone would leave a gap; together they
+are what "restart yields exactly one complete state" rests on.
 
-**What this does not establish:** per-record atomicity is *assumed*, not
-achieved. There is no `fsync`, no `rename`, no O_DIRECT, no device cache
-behaviour, no torn-sector reasoning, no checksum, no authentication, no DB
-isolation and no cross-process fencing. Real durability requires an additional
-argument about record framing, `fsync` ordering and device semantics that this
-prototype deliberately does not make.
+**Established on a real filesystem:** truncating a journal at every byte offset
+recovers one of the committed states, never a hybrid
+(`truncation_at_every_frame_boundary_recovers_one_of_the_committed_states`); a
+payload without its commit recovers the previous commit
+(`a_payload_without_its_commit_recovers_the_previous_commit`); damage inside the
+committed prefix is refused
+(`damage_inside_the_committed_prefix_fails_closed`); an unknown record kind with a
+valid checksum is refused explicitly
+(`an_unknown_frame_kind_with_a_valid_checksum_is_refused_explicitly`); a foreign
+store and a foreign payload are refused; recovery performs no write
+(`recovery_writes_nothing`); and a process that calls `abort()` after a durable
+accept recovers that commit in a fresh process
+(`a_process_that_aborts_after_a_durable_accept_leaves_recoverable_state`).
+
+**Simulated only:** every claim about a *failed* write or sync comes from injected
+faults (`FaultPoint`), which prove the program's error handling and the order of
+its calls, not what the medium does.
+
+**Argued, not measured:** payload-before-commit `sync_data` ordering means a power
+loss can only cost the tail; directory `fsync` is taken to have its POSIX
+meaning; a single `write` of a frame is never assumed atomic; and one writer per
+store is an assumption, not a lock. This host offers no `dm-flakey`, no device
+removal and no privileged namespace, so none of that is observed here. CRC-32 is
+integrity, not authentication: a writer who can modify the file can forge a
+self-consistent history, which still has to pass `Kernel::from_state` and the
+identity checks.
+
+Two scale limits are stated rather than solved: the journal is append-only with
+no compaction, so every commit stores a full state, and recovery reads the whole
+file into memory before scanning it. `docs/durable-store.md` §7 carries both.
+
+[`docs/durable-store.md`](docs/durable-store.md) is the reference for the wire
+format, the recovery classification rule, the full evidence boundary and the
+residual limitations (no compaction, no cross-process lock, no authentication,
+device flush semantics assumed, trusted-assembler surface unchanged).
 
 ## Explicit limits
 

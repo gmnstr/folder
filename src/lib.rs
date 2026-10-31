@@ -15,9 +15,11 @@
 //!   slots collide across projections and across epochs.
 //! * Preparation is pure. Acceptance revalidates the exact candidate against the
 //!   history and revisions it claims, and commits at most once.
-//! * The durability model is an in-memory append-only log of payload/commit
-//!   record pairs with an atomic commit gate. It does not model fsync, rename
-//!   ordering, real power loss or cross-process fencing.
+//! * The durability model is an append-only log of payload/commit record pairs
+//!   with an atomic commit gate. [`journal`] is the in-memory form; [`store`] is the
+//!   file-backed one — journal file, canonical state codec, external rollback
+//!   floor — and models fsync and rename ordering too, but not cross-process
+//!   fencing: one writer, one filesystem.
 
 pub mod budget;
 pub mod history;
@@ -27,6 +29,7 @@ pub mod kernel;
 pub mod policy;
 pub mod retrieval;
 pub mod rollout;
+pub mod store;
 pub mod tiers;
 
 macro_rules! opaque_id {
