@@ -374,7 +374,7 @@ run_mutant "S42-an-append-writes-past-a-pending-directory-sync" $FILE \
 
 run_mutant "S43-the-durability-gate-writes-a-state-recovery-would-refuse" $HOST \
   '        let provenance = candidate.validate_provenance();' \
-  '        let provenance: Result<(), Defect> = Ok(());' "$STORE_TESTS"
+  '        let provenance: Result<(), crate::kernel::Defect> = Ok(());' "$STORE_TESTS"
 
 # --- one-pass recovery: the sink rules the record list used to hold -----------
 run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \
