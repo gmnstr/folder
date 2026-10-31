@@ -199,9 +199,12 @@ run_mutant "M34-folds-list-skips-summary-rule" kernel.rs \
   '        fold::check_summary(oi, summary, &joined.join("\n"))?;' '        // mutant: any summary is accepted'
 run_mutant "M35-load-accepts-cover-and-omit" kernel.rs \
   '        if accounted.cover.is_some() && accounted.omit.is_some() {' '        if false {'
-run_mutant "M36-render-ignores-a-shared-anchor" kernel/fold.rs \
-  '                    return Err(ProjectionError::DuplicateBlockPosition { first: previous, second: block });' \
-  '                    let _ = previous;'
+# M36 (render ignores a shared anchor) is retired. The anchor a summary stands at
+# is now claimed at the gate — State::check_accounting_state claims it, and
+# Kernel::accept, Kernel::from_state and the recorders all run that predicate —
+# so render_plan's duplicate-anchor arm is defence in depth and no input can reach
+# it. S47 disables the same claim at the gate, and
+# recovery_refuses_two_blocks_that_claim_one_position pins the refusal.
 
 # --- v2: reversible lifecycle, block identity, carry, recovery identity ------
 run_mutant "M37-refold-before-restore" kernel.rs \
@@ -348,8 +351,12 @@ run_mutant "S26-floor-accepts-a-foreign-record" $FLOOR \
   '        if found != self.store {' '        if false {' "$STORE_TESTS"
 run_mutant "S27-floor-ignores-its-checksum" $FLOOR \
   '        if declared != computed {' '        if false {' "$STORE_TESTS"
+# The read is bounded by the length the metadata reports, so a longer file is
+# refused before a byte is allocated. Asserting the format's own length instead
+# reads the record out of a file that has more in it.
 run_mutant "S28-floor-reads-a-longer-file" $FLOOR \
-  '        if bytes.len() > FLOOR_LEN {' '        if false {' "$STORE_TESTS"
+  '        let len = usize::try_from(len).unwrap_or(usize::MAX);' \
+  '        let len = FLOOR_LEN;' "$STORE_TESTS"
 run_mutant "S29-floor-update-skips-the-directory-sync" $FLOOR \
   '        for point in [FaultPoint::FloorRename, FaultPoint::FloorDirSync] {' \
   '        for point in [FaultPoint::FloorRename] {' "$STORE_TESTS"

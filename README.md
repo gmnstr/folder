@@ -31,11 +31,11 @@ cargo test
 
 Observed with `cargo 1.99.1` / `rustc 1.99.1`: `37 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
-`src/store/` and `src/journal.rs` unit tests), `63 passed` in `tests/conformance.rs`, `28 passed` in
+`src/store/` and `src/journal.rs` unit tests), `64 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `48 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 219 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 220 runs.
+`tests/slice.rs`, `50 passed` in `tests/durable.rs`, `2 passed` in
+`tests/durable_crash.rs`, `2 passed` in `tests/projection_cost.rs` and `1 passed` in `tests/tail_memory.rs` — 224 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 225 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -51,8 +51,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **107/107 mutants killed**, no survivor
-(59 kernel/identity/tier mutants, 45 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **111/111 mutants killed**, no survivor
+(61 kernel/identity/tier mutants, 47 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -93,7 +93,7 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | M33 | list form may re-fold covered material | `fold_list_rejects_sources_a_committed_block_already_covers` |
 | M34 | list form skips the summary rule | `fold_list_rejects_a_summary_that_is_the_source_text`, `fold_list_rejects_a_summary_that_is_only_whitespace` |
 | M35 | load accepts a disposition that both covers and omits | `recovery_rejects_a_disposition_that_both_covers_and_omits` |
-| M36 | render ignores two summaries at one anchor | `render_refuses_two_blocks_that_claim_one_position` |
+| M36 | *(retired)* render ignores two summaries at one anchor | the rule is enforced before rendering: `recovery_refuses_two_blocks_that_claim_one_position` refuses the state at load, and `S47` disables the same anchor claim at the write gate |
 | M37 | refold on a block that was never restored | `refold_requires_the_block_to_be_restored_first` |
 | M38 | refold may lower the tier | `refold_cannot_regress_the_tier` |
 | M39 | a `carry` disposition may also carry flags | `a_carry_disposition_cannot_also_carry_flags` |
@@ -117,8 +117,11 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | M57 | a retired child survives the consumer that retired it | `invalidating_a_consuming_parent_drops_the_retired_child_that_names_it` |
 | M58 | a range fold skips the child-tier guard | `a_range_fold_refuses_a_parent_below_its_child_tier` |
 | M59 | a range cover is indexed by the op ordinal | `a_restore_before_a_range_shifts_the_cover_ordinal` |
+| S46 | two blocks may claim one order token | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
+| S47 | two blocks may stand at one anchor | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
+| S48 | covered messages rebuild their block on every check | `validating_a_wide_block_costs_work_proportional_to_its_width`, `validating_a_wide_block_stays_within_a_small_multiple_of_its_width` |
 
-Thirty mutants cover the file-backed store in `src/store/` — the canonical codec,
+Forty-seven mutants cover the file-backed store in `src/store/` — the canonical codec,
 the frame and preamble, the append protocol and its rollback, the recovery
 classification and the rollback floor. They run the store's own suites, because a
 store check has no business being caught by a conformance test:
@@ -170,6 +173,8 @@ store check has no business being caught by a conformance test:
 | S43 | the durability gate writes a state recovery would refuse | `the_durability_gate_refuses_a_state_that_recovery_would_reject`, `journal::tests::the_in_memory_host_refuses_a_state_recovery_would_reject` |
 | S44 | the in-memory recorder skips the provenance gate | `journal::tests::the_in_memory_host_refuses_a_state_recovery_would_reject` |
 | S45 | the shared gate ignores the projection invariants | `the_durability_gate_refuses_a_projection_recovery_would_reject`, `journal::tests::the_in_memory_host_refuses_a_projection_recovery_would_reject` |
+| S49 | a reopened journal skips the directory sync it still owes | `a_reopened_journal_discharges_the_directory_sync_before_it_acknowledges` |
+| S50 | the floor is decoded at whatever length the file has | `a_floor_record_with_trailing_bytes_is_refused_before_it_is_read`, `a_damaged_floor_fails_closed_instead_of_reading_as_absent` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*

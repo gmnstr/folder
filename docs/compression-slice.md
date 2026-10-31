@@ -72,9 +72,13 @@ returns `Vec<Rendered>` in order-token order:
   accepted yet" case `projection()` reports as `Ok(None)`);
 - it fails closed: `Unaccounted`, `DanglingCover`, `Contradictory`,
   `OmittedWithoutReason`, `DuplicateBlockPosition` and `StaleEpoch` are errors,
-  never silent skips. `DuplicateBlockPosition` is checked on the *anchor* each
-  summary stands at, so two blocks that would replace one span are refused even
-  when the accounting credits them to different messages.
+  never silent skips. `DuplicateBlockPosition` is checked twice over: on the
+  *anchor* each summary stands at, so two blocks that would replace one span are
+  refused even when the accounting credits them to different messages, and on
+  each covered message's order token, so no message is credited to two blocks.
+  Both checks run wherever the projection invariants run — at load, at the
+  recorders' gate, and in `Kernel::accept` — so a projection the renderer would
+  refuse cannot become a commit in the first place.
 
 **A rewrite must be reconciled before it can be rendered.** A rewrite opens a new
 epoch; until `reconcile` runs, the accepted projection describes the previous
@@ -170,5 +174,6 @@ projection — the messages then render verbatim, never twice. The overlap test 
 resolved by the restatement. A block losing its covers this way produces no
 invalidation record, which is the accounting model working as specified: the host
 said "show these verbatim". `a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_printing_twice`
-pins it, and `render_refuses_two_blocks_that_claim_one_position` still guards the
-forged-payload case where two blocks do anchor at one position.
+pins it, and `recovery_refuses_two_blocks_that_claim_one_position` guards the
+forged-payload case where two blocks do anchor at one position: acceptance and
+recovery refuse the state by name, so the renderer never sees it.

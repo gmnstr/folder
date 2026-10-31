@@ -130,7 +130,15 @@ same `journal::check_candidate`, which runs `State::check_recoverable` and retur
 That is two predicates, not one: `State::validate_provenance` for the block graph
 (`check_block_shape`, `check_retirement_status`, `check_acyclic`) and the projection invariants
 acceptance applies (`UnboundAccounting`, `Contradictory`, `Unaccounted`, `OmittedWithoutReason`,
-`DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`). An empty accounting map stays legal —
+`DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`, `DuplicateBlockPosition`). The last one is
+the renderer's position rule rather than a coverage rule: a summary stands at the earliest token of
+everything it represents, so two blocks may not claim one message order token and may not share one
+anchor. Rendering enforced it and acceptance did not, which let a caller withdraw part of a block's
+coverage, fold the withdrawn message into a second block at the same anchor, and commit a state
+`render_plan` refuses forever — a durable journal that could not be rendered. `Kernel::accept`
+therefore applies the whole predicate after it publishes and rolls the state back on failure, so the
+in-memory path the recorders gate is not the only one that can produce a state: the rule holds
+before the commit exists, not only before it is written. An empty accounting map stays legal —
 after an invalidating rewrite the projection is a declared gap, and a re-projection is what fills
 it. Recovery validates every state it reads back, and the journal is the only copy that survives a
 process, so a state refused on the way in must be refused on the way out — otherwise the host
@@ -327,6 +335,8 @@ from another.
 | a stale checkpoint temporary file is removed before the next checkpoint | `a_stale_checkpoint_temporary_file_is_removed_before_the_write` |
 | a candidate at the durable revision but in a different state is refused | `a_checkpoint_of_a_different_state_at_the_same_revision_is_refused` |
 | an append after a failed directory sync completes it before it writes | `an_append_after_a_failed_directory_sync_completes_it_before_writing` |
+| a reopened journal completes a pending directory sync before it acknowledges | `a_reopened_journal_discharges_the_directory_sync_before_it_acknowledges` |
+| a floor record with trailing bytes is refused before it is read | `a_floor_record_with_trailing_bytes_is_refused_before_it_is_read` |
 | the streaming reader and the record reader agree at every truncation | `the_streamed_scan_agrees_with_the_log_at_every_truncation` |
 | the streaming reader refuses the same sequences as the log | `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
 | a checkpoint is verified only when it is exactly the tip | `a_checkpoint_is_only_verified_when_it_is_exactly_the_tip` |
@@ -405,13 +415,24 @@ EPERM on the vault host). They must not be cited as measured.
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 45 mutants (`S1`–`S45`) cover the codec's
-canonicality rules, the preamble and frame checks, the append protocol and its rollback, the
-recovery classification, the checkpoint replacement, the one-pass sink's pairing rules, the floor
+guard at a time and requires the store suites to fail: 47 mutants (`S1`–`S45`, `S49`, `S50`) cover
+the codec's canonicality rules, the preamble and frame checks, the append protocol and its rollback,
+the recovery classification, the checkpoint replacement, the one-pass sink's pairing rules, the floor
 and the recovery-compatible validity gate both recorders share — provenance and, since the first
-whole-artifact review, the projection invariants as well (`S45`). The catching test for each is
-listed in `README.md` and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 45 are
-killed.
+whole-artifact review, the projection invariants as well (`S45`). `S49` disables the directory sync a
+reopened journal still owes and `S50` lets the floor be decoded at whatever length the file has. The
+catching test for each is listed in `README.md` and recorded with the tree digest in
+`MUTATION-EVIDENCE.log`; all 47 are killed.
+
+Three kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
+`S47` (two blocks may stand at one anchor) and `S48` (covered messages rebuild their block on every
+check, caught by `tests/projection_cost.rs`). The position rule now lives at the gate as well as in
+the renderer, so the renderer's own duplicate-anchor arm is defence in depth: a state that would trip
+it is already refused by `Kernel::from_state`, by the recorders' gate and by `Kernel::accept`. Its
+old mutant, `M36`, therefore cannot be killed by any test that reaches the renderer, and it was
+retired rather than kept as a survivor; the rule it aimed at stays pinned by `S47` and by
+`recovery_refuses_two_blocks_that_claim_one_position`. A retired mutant is a guard whose only
+remaining catch is a later bypass of the gate — not a rule that went unchecked.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
 worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both
@@ -422,6 +443,24 @@ tests catch twice over, because inverting the pair also changes the bytes on dis
 payload sync and the commit write together and asserts which of the two the pair reaches first; the
 file contents alone cannot show that, because a rollback truncates the very prefix a dead process
 would have left.
+
+### 6.5 Bounded work, not bounded latency
+
+Validation of a covered message is a per-message check inside a per-block walk. Done naively it
+walks the block's transitive sources once per covered message, so a single wide block makes
+`Kernel::projection` quadratic in its own width — the kind of defect a functional test cannot see,
+because every such test passes, only later. `tests/projection_cost.rs` measures allocations rather
+than time (a timing bound on a shared machine is a flake, and the property is structural): a counting
+global allocator brackets `Kernel::projection()` on a kernel holding one range-folded block, and the
+test asserts a **growth ratio** between two widths, not an absolute count. Caching each block's source
+set and walking it once gives 105 allocations at width 64, 117 at 256 and 447 at 1024; the per-message
+walk gives 177,599 at 1024, roughly 173 per message. The bound is deliberately loose (`wide < 6 ×
+narrow` and `count < 32 × width`) so it pins the shape of the algorithm, not the allocator's exact
+behaviour; `S48` re-introduces the per-message walk and is killed by it.
+
+What this does not prove: anything about wall-clock time, throughput or the cost of *rendering* a
+large projection — only that the validation pass no longer multiplies by the width of the block it
+validates.
 
 ## 7. Residual limitations
 
