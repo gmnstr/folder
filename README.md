@@ -30,8 +30,8 @@ Observed with `cargo 1.99.1` / `rustc 1.99.1`: `36 passed` in the library
 `src/store/` unit tests), `61 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
 `tests/slice.rs`, `47 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 216 in total,
-plus one `compile_fail` doctest.
+`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 215 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 216 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:

@@ -344,6 +344,9 @@ impl Host {
     ) -> Result<Host, RecoverError> {
         let kernel = Kernel::with_identity(store, incarnation, &history);
         let mut log = Log::new();
+        // No gate here: the state is constructed by the kernel from a fresh history,
+        // not supplied by a caller. Every state a caller can hand over goes through
+        // `check_candidate` in `durably_record`.
         log.push(Kind::Payload { state: kernel.state().clone() });
         log.push(Kind::Commit { commit_rev: kernel.state().commit_rev });
         Ok(Host { kernel, history, log })

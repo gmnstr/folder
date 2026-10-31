@@ -132,6 +132,11 @@ state refused on the way in must be refused on the way out — otherwise the hos
 can never open again. One function serves both paths so a second recorder cannot drift from the first. This is deliberately fail-closed rather than a repair: the gate reports the
 candidate it was handed and writes nothing rather than guessing which blocks to drop.
 
+Bootstrap is the one write that does not pass the gate, and it does not need to: the state it
+records is constructed by the kernel from a fresh history rather than handed in by a caller, so the
+only states that can reach a log unchecked are the ones the kernel itself built. Everything a caller
+supplies — accepted, reconciled, or recorded directly — goes through `check_candidate`.
+
 Consequences, by construction:
 
 * a commit frame can never exist on disk without its payload frame, because the payload write and

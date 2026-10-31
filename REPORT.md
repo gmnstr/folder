@@ -3,11 +3,12 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 216 executable tests (36 library + 61 conformance + 28
+Evidence depth: 215 executable tests (36 library + 61 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 47
-file-backed store + 2 process-abort durability + 1 tail-memory bound) + 104/104
-killed mutants (57 kernel mutants, 44 file-backed-store mutants and three adapter
-mutants run against the real host binary; see §10 and README).
+file-backed store + 2 process-abort durability + 1 tail-memory bound) plus one
+`compile_fail` doctest — 216 test runs in total — and 104/104 killed mutants (57
+kernel mutants, 44 file-backed-store mutants and three adapter mutants run against
+the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
 its verdict table is unchanged. The v2 phase — reversible lifecycle, rendered
@@ -690,9 +691,10 @@ recovers once more with that block present — so the repair is durable, explici
 poison later acceptance. The gate test removes a block from the committed tip, bumps the revision,
 and asserts `DurableError::NotDurable(DurabilityError::InvalidState(Fault::Defect(
 Defect::ConflictingBlockOps(child))))` with the journal byte-identical and the previous position
-still recoverable. `M57` (invalidation drops the parent's arm) and `S43` (the gate skips the walk)
-are the mutants for the two guards; `S44` removes the gate's call from the in-memory recorder alone and
-is caught only by its unit test, so the shared gate is pinned on both paths rather than by accident.
+still recoverable. `M57` (invalidation drops the parent's arm) and `S43` (the shared gate records
+whatever `validate_provenance` accepts) are the mutants for the two guards; `S44` removes the gate's
+call from the in-memory recorder alone and is caught only by its unit test, so the shared gate is
+pinned on both paths rather than by accident.
 
 The first review of this round found the in-memory recorder missing that gate. It is now one function,
 `journal::check_candidate`, called by both recorders, and the unit test

@@ -109,6 +109,8 @@ impl DurableHost {
     ) -> Result<DurableHost, StoreError> {
         let mut journal = Journal::create(path, store)?;
         let kernel = Kernel::with_identity(store, incarnation, &history);
+        // No gate here: the kernel constructs this state from a fresh history. Every
+        // caller-supplied candidate passes `journal::check_candidate` in `durably_record`.
         journal.append(kernel.state())?;
         Ok(DurableHost { journal, kernel, history })
     }
