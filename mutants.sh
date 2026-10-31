@@ -171,9 +171,10 @@ run_mutant "M23-reconcile-publishes-kernel-before-durability-gate" journal.rs \
   '        let outcome = staged.reconcile(&self.history);' \
   '        let outcome = staged.reconcile(&self.history); self.kernel = staged.clone();'
 run_mutant "M24-load-skips-coverage-predicate" kernel.rs \
-  '        if !self.transitive_sources(block).contains(&msg) {' '        if false {'
+  '            self.check_cover(*msg, block, &mut sources)?;' '            let _ = block;'
 run_mutant "M25-load-accepts-accounting-outside-binding" kernel.rs \
-  '            if !bound.contains(msg) {' '            if false {'
+  '                None => return Err(ProjectionError::UnboundAccounting { msg: *msg }),' \
+  '                None => continue,'
 run_mutant "M26-recover-skips-binding-check" identity.rs \
   '    kernel.check_binding(history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
   '    let _ = &history;'
@@ -420,10 +421,10 @@ run_mutant "S48-covered-messages-rebuild-their-block-on-every-check" kernel.rs \
   '            self.check_cover(*msg, block, &mut sources)?;' \
   '            self.check_cover(*msg, block, &mut BTreeMap::new())?;' \
   "$KERNEL_TESTS --test projection_cost"
-run_mutant "S49-a-reopened-journal-skips-the-directory-sync" file.rs \
+run_mutant "S49-a-reopened-journal-skips-the-directory-sync" $FILE \
   '            dir_sync_pending: true,' \
   '            dir_sync_pending: false,' "$STORE_TESTS"
-run_mutant "S50-the-floor-is-decoded-at-whatever-length-the-file-has" floor.rs \
+run_mutant "S50-the-floor-is-decoded-at-whatever-length-the-file-has" $FLOOR \
   '        if len > FLOOR_LEN {' '        if false {' "$STORE_TESTS"
 
 # --- adapter: the host-side obligations (run against the real binary) ----------
