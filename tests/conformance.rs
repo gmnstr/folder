@@ -1955,3 +1955,162 @@ fn recovery_rejects_a_history_that_is_shorter_than_the_committed_binding() {
         "a history shorter than the committed binding cannot certify the store, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Reference error precedence (recovery contract A3)
+// ---------------------------------------------------------------------------
+//
+// A3 fixes the order of the *reference* checks: namespace, then host lifetime,
+// then history generation, then the presenting view, then content/order.
+// A reference that is wrong in more than one field must therefore fail on the
+// first wrong field and name it, so a caller can tell a foreign store from a
+// dead lifetime and a dead lifetime from a stale generation.
+
+#[test]
+fn a_message_reference_reports_the_first_wrong_field() {
+    let h = hist(4);
+    let mut k = Kernel::new(&h);
+    let v = k.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1), MsgId(2)];
+    let p = k.prepare(&h, def(1, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids))).unwrap();
+    let AcceptOutcome::Committed { blocks, .. } = k.accept(&h, &p).unwrap() else { panic!() };
+
+    let (store, incarnation) = k.identity();
+    let epoch = h.epoch();
+    let issued = k.view(v).unwrap().msg_ref(MsgId(1)).expect("issued ref");
+    let before = snapshot(&k);
+
+    // The issued reference is accepted, and validation is not a transition: it
+    // must leave the accepted state exactly as it found it.
+    assert_eq!(k.validate_ref(&h, &issued), Ok(()));
+    assert_eq!(k.block_ref(blocks[0]).and_then(|b| k.validate_block_ref(&b).ok()), Some(blocks[0]));
+    assert_eq!(snapshot(&k), before, "validation must not change accepted state");
+
+    // Single-error controls: each wrong field alone names itself.
+    let mut only_store = issued.clone();
+    only_store.store = StoreId(9);
+    assert_eq!(
+        k.validate_ref(&h, &only_store),
+        Err(RefError::WrongStore { expected: store, found: StoreId(9) })
+    );
+
+    let mut only_incarnation = issued.clone();
+    only_incarnation.incarnation = Incarnation(9);
+    assert_eq!(
+        k.validate_ref(&h, &only_incarnation),
+        Err(RefError::WrongIncarnation { expected: incarnation, found: Incarnation(9) })
+    );
+
+    let mut only_epoch = issued.clone();
+    only_epoch.epoch = Epoch(2);
+    assert_eq!(
+        k.validate_ref(&h, &only_epoch),
+        Err(RefError::WrongEpoch { expected: epoch, found: Epoch(2) })
+    );
+
+    // Two wrong fields: store precedes incarnation, so the namespace is named.
+    let mut foreign_and_dead = issued.clone();
+    foreign_and_dead.store = StoreId(9);
+    foreign_and_dead.incarnation = Incarnation(9);
+    assert_eq!(
+        k.validate_ref(&h, &foreign_and_dead),
+        Err(RefError::WrongStore { expected: store, found: StoreId(9) }),
+        "WrongStore precedes WrongIncarnation"
+    );
+
+    // Two wrong fields: incarnation precedes epoch, so the dead lifetime is named
+    // rather than the stale generation.
+    let mut dead_and_stale = issued.clone();
+    dead_and_stale.incarnation = Incarnation(9);
+    dead_and_stale.epoch = Epoch(2);
+    assert_eq!(
+        k.validate_ref(&h, &dead_and_stale),
+        Err(RefError::WrongIncarnation { expected: incarnation, found: Incarnation(9) }),
+        "WrongIncarnation precedes WrongEpoch"
+    );
+
+    // All three wrong: the earliest check still wins.
+    let mut all_wrong = issued.clone();
+    all_wrong.store = StoreId(9);
+    all_wrong.incarnation = Incarnation(9);
+    all_wrong.epoch = Epoch(2);
+    assert_eq!(
+        k.validate_ref(&h, &all_wrong),
+        Err(RefError::WrongStore { expected: store, found: StoreId(9) })
+    );
+
+    // A rejected reference never becomes a transition either.
+    assert_eq!(snapshot(&k), before, "a rejected reference leaves state untouched");
+    assert_eq!(k.validate_ref(&h, &issued), Ok(()), "the issued reference is still the valid one");
+}
+
+#[test]
+fn a_block_reference_reports_the_first_wrong_field() {
+    let h = hist(4);
+    let mut k = Kernel::new(&h);
+    let v = k.issue_view(&h).unwrap();
+    let ids = vec![MsgId(1), MsgId(2)];
+    let p = k.prepare(&h, def(1, v, vec![fold(k.view(v).unwrap(), &ids, vec![], "s")], cover_with(&h, &ids))).unwrap();
+    let AcceptOutcome::Committed { blocks, .. } = k.accept(&h, &p).unwrap() else { panic!() };
+    let block = blocks[0];
+
+    let (store, incarnation) = k.identity();
+    let epoch = k.state().epoch;
+    let issued = k.block_ref(block).expect("issued block ref");
+    let before = snapshot(&k);
+
+    // The issued capability resolves, and resolution does not mutate state.
+    assert_eq!(k.validate_block_ref(&issued), Ok(block));
+    assert_eq!(snapshot(&k), before, "validation must not change accepted state");
+
+    let mut only_store = issued;
+    only_store.store = StoreId(9);
+    assert_eq!(
+        k.validate_block_ref(&only_store),
+        Err(RefError::WrongStore { expected: store, found: StoreId(9) })
+    );
+
+    let mut only_incarnation = issued;
+    only_incarnation.incarnation = Incarnation(9);
+    assert_eq!(
+        k.validate_block_ref(&only_incarnation),
+        Err(RefError::WrongIncarnation { expected: incarnation, found: Incarnation(9) })
+    );
+
+    let mut only_epoch = issued;
+    only_epoch.epoch = Epoch(2);
+    assert_eq!(
+        k.validate_block_ref(&only_epoch),
+        Err(RefError::WrongEpoch { expected: epoch, found: Epoch(2) })
+    );
+
+    let mut foreign_and_dead = issued;
+    foreign_and_dead.store = StoreId(9);
+    foreign_and_dead.incarnation = Incarnation(9);
+    assert_eq!(
+        k.validate_block_ref(&foreign_and_dead),
+        Err(RefError::WrongStore { expected: store, found: StoreId(9) }),
+        "WrongStore precedes WrongIncarnation"
+    );
+
+    let mut dead_and_stale = issued;
+    dead_and_stale.incarnation = Incarnation(9);
+    dead_and_stale.epoch = Epoch(2);
+    assert_eq!(
+        k.validate_block_ref(&dead_and_stale),
+        Err(RefError::WrongIncarnation { expected: incarnation, found: Incarnation(9) }),
+        "WrongIncarnation precedes WrongEpoch"
+    );
+
+    let mut all_wrong = issued;
+    all_wrong.store = StoreId(9);
+    all_wrong.incarnation = Incarnation(9);
+    all_wrong.epoch = Epoch(2);
+    assert_eq!(
+        k.validate_block_ref(&all_wrong),
+        Err(RefError::WrongStore { expected: store, found: StoreId(9) })
+    );
+
+    assert_eq!(snapshot(&k), before, "a rejected block reference leaves state untouched");
+    assert_eq!(k.validate_block_ref(&issued), Ok(block), "the issued capability is still valid");
+}

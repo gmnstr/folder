@@ -206,6 +206,68 @@ fn a_restart_refuses_a_capability_issued_by_the_dead_lifetime() {
 }
 
 #[test]
+fn a_restart_names_the_dead_lifetime_before_the_view_it_never_committed() {
+    // `docs/recovery-contract-spec.md` A3: precedence is only observable when one
+    // reference is wrong in more than one way at once. A reference issued before
+    // the restart is wrong in exactly two ways — it names the lifetime that died
+    // with the writer, and it cites a view that never reached a committed payload.
+    // `issue_view` registers the view in the live kernel only (`src/kernel.rs:724-737`);
+    // it writes no journal record, and recovery rebuilds state from the last
+    // committed payload (`Log::recover`, `src/journal.rs:231-243`), so the restarted
+    // kernel holds no record of that view id at all — it is absent rather than
+    // discarded, and recovery never runs reconciliation. The dead lifetime must be
+    // the error reported, and correcting only the incarnation must then expose the
+    // unrecorded view; otherwise "identity first" is asserted rather than tested,
+    // and a dead capability could be mistaken for a merely stale render.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    commit_range(&mut host, &h, 1, 0, 1, "the opening pair", 1);
+    let view = host.kernel.issue_view(&h).expect("view");
+    let issued = host.kernel.view(view).expect("view").msg_ref_at(2).expect("ref");
+    let dead = host.kernel.identity().1;
+
+    let mut restarted = Host::recover(
+        RecoveryPoint::fencing_only(StoreId(0)),
+        h.clone(),
+        host.log.clone(),
+        Incarnation::new(7),
+    )
+    .expect("a fresh lifetime recovers");
+    let revived = restarted.kernel.identity().1;
+    assert_ne!(revived, dead, "recovery mints a lifetime the dead writer never used");
+
+    let before = restarted.kernel.state().clone();
+
+    // Two faults at once: the dead lifetime and the view that was never committed.
+    assert_eq!(
+        restarted.kernel.validate_ref(&h, &issued),
+        Err(RefError::WrongIncarnation { expected: revived, found: dead }),
+        "the dead lifetime is named before the unrecorded view"
+    );
+
+    // Control: the same reference with only the incarnation corrected is still
+    // wrong, and wrong for the second reason — so the unrecorded view is a real,
+    // independently detected fault, not an artefact of the lifetime check.
+    let mut relived = issued.clone();
+    relived.incarnation = revived;
+    assert_eq!(
+        restarted.kernel.validate_ref(&h, &relived),
+        Err(RefError::UnknownView(view)),
+        "the unrecorded view is rejected on its own once the lifetime is corrected"
+    );
+
+    assert_eq!(restarted.kernel.state(), &before, "validation mutates no accepted state");
+
+    let fresh_view = restarted.kernel.issue_view(&h).expect("view");
+    let fresh = restarted.kernel.view(fresh_view).expect("view").msg_ref_at(2).expect("ref");
+    assert_eq!(
+        restarted.kernel.validate_ref(&h, &fresh),
+        Ok(()),
+        "a reference issued by the recovered lifetime is still accepted"
+    );
+}
+
+#[test]
 fn a_restart_that_reuses_the_recovered_lifetime_is_refused() {
     // The other half of the same contract (A2/I11): the only way to keep a
     // capability alive across a restart would be to reuse the incarnation, so
