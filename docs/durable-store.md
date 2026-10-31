@@ -123,12 +123,13 @@ clone only after the append returned `Ok`. A rejection (a fault, `NotARewrite`, 
 writes nothing. A gate failure (`DurabilityError::NotNextCommit`) writes nothing and leaves the
 in-memory kernel at the previous state.
 
-The gate also refuses a state recovery would reject: before appending, `durably_record` runs
-`State::validate_provenance` and returns `DurabilityError::InvalidState(Fault::Defect(..))` when the
+The gate also refuses a state recovery would reject: before appending, both recorders —
+`DurableHost::durably_record` here and `Host::durably_record` over the in-memory log — call the
+same `journal::check_candidate`, which runs `State::validate_provenance` and returns `DurabilityError::InvalidState(Fault::Defect(..))` when the
 block graph is incoherent (`check_block_shape`, `check_retirement_status`, `check_acyclic`). Recovery
 validates every state it reads back, and the journal is the only copy that survives a process, so a
 state refused on the way in must be refused on the way out — otherwise the host records a journal it
-can never open again. This is deliberately fail-closed rather than a repair: the gate reports the
+can never open again. One function serves both paths so a second recorder cannot drift from the first. This is deliberately fail-closed rather than a repair: the gate reports the
 candidate it was handed and writes nothing rather than guessing which blocks to drop.
 
 Consequences, by construction:
@@ -393,11 +394,11 @@ EPERM on the vault host). They must not be cited as measured.
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 42 mutants (`S1`–`S42`) cover the codec's
+guard at a time and requires the store suites to fail: 44 mutants (`S1`–`S44`) cover the codec's
 canonicality rules, the preamble and frame checks, the append protocol and its rollback, the
-recovery classification, the checkpoint replacement, the one-pass sink's pairing rules and the floor.
-The catching test for each is listed in `README.md` and recorded with the tree digest in
-`MUTATION-EVIDENCE.log`; all 42 are killed.
+recovery classification, the checkpoint replacement, the one-pass sink's pairing rules, the floor
+and the provenance gate both recorders share. The catching test for each is listed in `README.md`
+and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 44 are killed.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
 worth naming are the ordering ones. `S16` removes the payload sync and `S17` the commit sync; both

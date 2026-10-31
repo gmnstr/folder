@@ -25,12 +25,12 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `35 passed` in the library
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `36 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
 `src/store/` unit tests), `61 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
 `tests/slice.rs`, `47 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 214 in total,
+`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 216 in total,
 plus one `compile_fail` doctest.
 
 Both integration binaries need no files outside this directory, so each compiled
@@ -47,8 +47,8 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **103/103 mutants killed**, no survivor
-(57 kernel/identity/tier mutants, 43 file-backed-store mutants and the three adapter
+restores `src/` from a pristine copy. Observed: **104/104 mutants killed**, no survivor
+(57 kernel/identity/tier mutants, 44 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 

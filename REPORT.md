@@ -3,10 +3,10 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 214 executable tests (35 library + 61 conformance + 28
+Evidence depth: 216 executable tests (36 library + 61 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 47
-file-backed store + 2 process-abort durability + 1 tail-memory bound) + 103/103
-killed mutants (57 kernel mutants, 43 file-backed-store mutants and three adapter
+file-backed store + 2 process-abort durability + 1 tail-memory bound) + 104/104
+killed mutants (57 kernel mutants, 44 file-backed-store mutants and three adapter
 mutants run against the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
@@ -459,7 +459,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 101 mutants, 101 killed, 0 survivors, 0 compile failures (56 kernel, 42 store, 3
+Result: 104 mutants, 104 killed, 0 survivors, 0 compile failures (57 kernel, 44 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from.
 
@@ -691,4 +691,9 @@ poison later acceptance. The gate test removes a block from the committed tip, b
 and asserts `DurableError::NotDurable(DurabilityError::InvalidState(Fault::Defect(
 Defect::ConflictingBlockOps(child))))` with the journal byte-identical and the previous position
 still recoverable. `M57` (invalidation drops the parent's arm) and `S43` (the gate skips the walk)
-are the mutants for the two guards.
+are the mutants for the two guards; `S44` removes the gate's call from the in-memory recorder alone and
+is caught only by its unit test, so the shared gate is pinned on both paths rather than by accident.
+
+The first review of this round found the in-memory recorder missing that gate. It is now one function,
+`journal::check_candidate`, called by both recorders, and the unit test
+`the_in_memory_host_refuses_a_state_recovery_would_reject` covers the path that has no filesystem behind it.
