@@ -240,7 +240,7 @@ These decisions require explicit policy choices; none should be inferred from Ty
 
 Resolved for the kernel-v2 profile in `docs/kernel-v2-contract.md`: (4) restore marks a
 block as surfaced inline while refold may replace its summary, and the *host* — not the kernel
-— is the one obliged to return the material it retrieved (`retrieval::block`, one tier up)
+— is the one obliged to return the material it retrieved (`retrieval::block`, `Depth::Full`)
 before it records the restore; a reference dies when the summary it named is replaced
 (`RefError::SummarySuperseded`). (6) `journal::Host` binds accepted state to a durable snapshot,
 and recovery takes an explicit identity contract (`docs/recovery-contract-spec.md`). (7) A

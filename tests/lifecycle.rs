@@ -14,6 +14,7 @@ use acp_txn::kernel::{
     AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RangeError,
     RefError, Rendered, Retirement, View,
 };
+use acp_txn::retrieval::{self, Depth};
 use acp_txn::{BlockId, Incarnation, MsgId, ProposalId, RollbackSeq, Seq, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
@@ -167,6 +168,56 @@ fn restore_marks_a_block_without_moving_identity_covers_or_text() {
     assert_eq!(text(&host, &h), before_text, "restoration does not change what the model sees");
     assert_eq!(covers_of(&host, block), before_covers, "carry keeps every cover in place");
     assert_eq!(host.kernel.validate_block_ref(&before_ref), Ok(block), "the capability still resolves");
+}
+
+#[test]
+fn a_restored_block_still_returns_every_message_it_stands_for() {
+    // Discriminates: contract C3's last clause — restored source material remains
+    // retrievable through the host's history interface. Restoration is only an
+    // eligibility flag, so the material has to be readable from accepted state
+    // alone, at full depth: a parent that consumed a child stands for the child's
+    // messages, and a line naming the child's summary is not that material.
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "the inner pair");
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let refs: Vec<_> =
+        [0usize, 3, 4].iter().map(|&i| host.kernel.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(i, m)| if (1..=2).contains(&i) { Disposition::carry(m.id) } else { Disposition::cover(m.id, 0) })
+        .collect();
+    let op = Op::Fold { sources: refs, children: vec![inner], summary: "the whole conversation".to_string(), tier: 1 };
+    let p = host.kernel.prepare(&h, def(2, view, vec![op], dispositions)).expect("prepared");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else { panic!("commit") };
+    let parent = blocks[0];
+
+    restore(&mut host, &h, 3, parent).expect("restored");
+    assert!(block_of(&host, parent).restored, "the host surfaced this block");
+
+    let retrieved = retrieval::block(&host.kernel, &h, parent, Depth::Full).expect("a restored block stays readable");
+    let material: Vec<String> = h.items().iter().map(|m| m.content.clone()).collect();
+    assert_eq!(retrieved.block, parent);
+    assert_eq!(retrieved.tier, 1);
+    assert_eq!(retrieved.lines, material, "full depth returns the consumed child's messages, not a line naming it");
+    assert!(!retrieved.text().contains("the inner pair"), "a summary line is not the material the child stands for");
+    let expected_covers: Vec<MsgId> = h.items().iter().map(|m| m.id).collect();
+    assert_eq!(retrieved.covers, expected_covers, "the read covers every message the parent stands for");
+    assert_eq!(retrieved.text(), material.join("\n"));
+
+    assert_eq!(
+        retrieval::block(&host.kernel, &h, BlockId(99), Depth::Full),
+        None,
+        "a block that was never committed has no material"
+    );
+    assert_eq!(
+        retrieval::block(&host.kernel, &h, inner, Depth::Full),
+        None,
+        "a consumed block is provenance, not projection"
+    );
 }
 
 #[test]

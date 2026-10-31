@@ -634,9 +634,10 @@ is no two-argument variant that keeps the old lifetime, because that hands the h
 back the capabilities the crash was supposed to kill. The *unfenced* constructors
 are still public and are the trusted-assembler surface recorded in
 `docs/kernel-v2-contract.md` §5.12: `Kernel::from_state` over a caller-supplied
-`State` (whose fields, like `Host`'s, are public), `Kernel::with_identity` /
-`Kernel::new`, and `Log`'s mutators and record field. They close accidental reuse,
-not forgery.
+`State` (whose fields, like `Host`'s, are public), `Kernel::state()`,
+`Kernel::with_identity` / `Kernel::new`, `Host::bootstrap` and
+`Host::bootstrap_with`, and `Log`'s mutators together with its public `records`
+field and the public fields of `Record`. They close accidental reuse, not forgery.
 
 The ledger of dead lifetimes lives in durable state (`State.spent`), so it can only
 fence lifetimes that were *written*. Recovery may not write, so a lifetime adopted

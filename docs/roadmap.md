@@ -1,6 +1,8 @@
 # ACP-Rust roadmap
 
-**Baseline:** `1a17005`, branch `feat/kernel-reversible-lifecycle`.
+**Baseline:** the Phase 1 baseline review in `docs/phase1-baseline-review-7c28f19.md`
+(artifact `7c28f19`); current work is its remediation on
+`feat/kernel-reversible-lifecycle`.
 
 This is a design roadmap, not an implementation contract or a claim that the
 phases are complete. Its scope is ACP-Rust: a transactional context kernel,

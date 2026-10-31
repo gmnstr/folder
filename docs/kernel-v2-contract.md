@@ -448,6 +448,7 @@ limitations in §5. The discriminating tests, by claim:
 | a rollup needs no new material | `tests/lifecycle.rs::a_rollup_may_consume_blocks_without_new_material` |
 | a range that hides a block must declare it | `tests/lifecycle.rs::a_range_that_spans_a_block_must_declare_it` |
 | restore/refold survive a crash | `tests/lifecycle.rs::a_durable_lifecycle_survives_a_crash_between_restore_and_refold` |
+| restored source material stays retrievable through the host's history interface | `tests/lifecycle.rs::a_restored_block_still_returns_every_message_it_stands_for` |
 | a capability does not outlive its incarnation | `tests/lifecycle.rs::a_second_crash_does_not_revive_a_capability_from_the_first` |
 | one block cannot be consumed and acted on in one plan | `tests/lifecycle.rs::consuming_and_acting_on_one_block_in_one_proposal_is_rejected` |
 | a damaged log does not invent a revision it never held | `tests/conformance.rs::damage_before_the_first_committed_pair_does_not_invent_a_revision` |
@@ -464,10 +465,10 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 37 lib + 65 conformance + 28 lifecycle + 11 findings + 29 slice + 50 store +
-2 process-abort + 1 tail-memory + 4 projection-cost = 227 tests, plus one `compile_fail`
+Suite: 37 lib + 67 conformance + 29 lifecycle + 12 findings + 29 slice + 50 store +
+2 process-abort + 1 tail-memory + 4 projection-cost = 231 tests, plus one `compile_fail`
 doctest guarding
-`identity::adopt`, so `cargo test` reports 228 runs; 115/115 mutants killed (`mutants.sh`,
+`identity::adopt`, so `cargo test` reports 232 runs; 115/115 mutants killed (`mutants.sh`,
 evidence in `MUTATION-EVIDENCE.log`) — 64 kernel mutants, 48 file-backed-store mutants and
 three adapter mutants driven through `demo/codex-live/checks/lifecycle.ts`.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
@@ -587,7 +588,7 @@ and the fixes are pinned by adapter checks and a mutant.
 | # | finding | repair | owner |
 |---|---|---|---|
 | F-A | a committed lifecycle did not invalidate the *turn* replay cache, so a turn body answered before the transition replayed a projection the kernel no longer held | `lifecycle()` now clears `self.last` on a commit — the mirror of `turn()` clearing `last_lifecycle`; `a turn after a lifecycle is not replayed from the stale projection cache` sends the same turn body after an unfold and requires six re-rendered messages; mutant `A3-lifecycle-leaves-the-turn-cache-stale` | adapter |
-| F-B | restore exposure used `Depth::OneTierUp`, so a parent that consumed a child exposed a line naming the child's summary instead of the child's messages | `expose()` reads `Depth::Full`; D2 and the claim table say so; the adapter's fold request cannot nest (§5.13), so this is pinned by retrieval's own tests rather than end-to-end | adapter |
+| F-B | restore exposure used `Depth::OneTierUp`, so a parent that consumed a child exposed a line naming the child's summary instead of the child's messages | `expose()` reads `Depth::Full`; D2 and the claim table say so; the adapter's fold request cannot nest (§5.13), so full-depth exposure of a restored parent is pinned by `tests/lifecycle.rs::a_restored_block_still_returns_every_message_it_stands_for` rather than end-to-end | adapter |
 | F-C | `Log::recovered_kernel`, `Kernel::from_state` and the public `Host` fields remained unfenced routes | `Log::recovered_kernel` is deleted — `identity::recover` goes through `Log::recover` + `Kernel::from_state` itself, and `from_state` now documents that it does no fencing; the public host fields are recorded as residual §5.12 | kernel / residual |
 | F-D | `I5`/`I8`/`I11` mean different things in this contract and in the recovery spec | §3 now says the labels are local and names the recovery-spec §8 invariants that carry the same numbers | contract text |
 | F-E | the `u8` tier saturation appeared only among residuals, not among the guarantees | §3 opens with a guarantee-owner table that states the policy's strict-ascent promise *and* its refusal at the top of the scale; §5.7 points at it | contract text |
