@@ -251,6 +251,7 @@ run_mutant "M55-load-accepts-an-unrecorded-lifetime" kernel.rs \
 
 # --- store/codec.rs: canonical encoding, untrusted lengths, total decode ------
 CODEC=store/codec.rs
+STREAM=store/stream.rs
 run_mutant "S1-codec-trusts-a-declared-count" $CODEC \
   '        if declared as usize > remaining {' '        if false {' "$STORE_TESTS"
 run_mutant "S2-codec-accepts-unordered-map-keys" $CODEC \
@@ -271,7 +272,6 @@ run_mutant "S7-frame-accepts-unknown-flags" $FRAME \
   '    if flags != 0 {' '    if false {' "$STORE_TESTS"
 run_mutant "S8-frame-ignores-a-broken-record-checksum" $STREAM \
   '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) != declared {' '    if false {' "$STORE_TESTS"
-STREAM=store/stream.rs
 run_mutant "S9-scan-treats-a-damaged-prefix-as-a-tail" $STREAM \
   '                if find_valid_frame(reader, at + 1, file_len).map_err(ScanError::Store)?.is_some() {' \
   '                if false {' "$STORE_TESTS"
