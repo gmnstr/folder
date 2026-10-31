@@ -421,9 +421,20 @@ Two defects in the harness itself came out of the first store run, and both were
 the failure-name filter accepted only `[a-z_:]`, so a caught test whose name contains
 digits (`a_two_is_not_a_bool_and_255_is_not_a_tag`) was reported as `caught by: <none>`,
 and a replacement containing `|` broke `sed`'s own delimiter, so the mutation silently did
-not apply while the run still printed a passing summary. The replacement escaper now
-covers `|` as well as `&` and `\`, the filter takes `[a-z0-9_:]`, and a run that reports a
-survivor or a non-compiling mutant is separated in the log from one that was killed.
+not apply while the run still printed a passing summary. The escaper now covers `|` as well
+as `&` and `\`, and the filter takes `[a-z0-9_:]`.
+
+A review of the harness as an instrument added three more, all fixed before the recorded
+run. The pristine baseline was re-copied from `src/` at every start, so a run interrupted
+mid-mutant seeded its own mutation as the next run's baseline; it is now seeded once,
+restored from thereafter, and `src/` is compared against `HEAD` before any mutant runs, with
+a refusal and non-zero exit if they differ. The verdict was keyed on the caught-by name
+list, so a failing test whose name fell outside the filter's charset printed as a survivor;
+it is now keyed on the suites' reported failure count, and the name list is attribution
+only. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now a
+non-zero exit, because a run that cannot put the tree back is not evidence for anything.
+The recorded log is generated with the log path outside the checkout, so its `TREE` block
+names a clean tree at the commit it was run against.
 
 The ordering test took two attempts and the first is worth recording: it armed the payload
 sync and the rollback sync and asserted that the file kept a complete payload frame and no

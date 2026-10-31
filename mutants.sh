@@ -20,7 +20,20 @@ export RUSTUP_HOME=${RUSTUP_HOME:-/tmp/work/.rustup}
 export PATH=${CARGO_BIN:-/tmp/work/.cargo/bin}:$PATH
 
 PRISTINE=${PRISTINE:-/tmp/work/src.orig}
-rm -rf "$PRISTINE" && cp -a src "$PRISTINE"
+# The baseline is the committed source, never whatever src/ happens to hold. Seed
+# the pristine copy only when it is absent; afterwards restore from it, so an
+# interrupted run cannot seed its own mutation as the next run's baseline. Either
+# way src/ must end up matching HEAD, which is checked below.
+if [ -d "$PRISTINE" ]; then
+  rm -rf src && cp -a "$PRISTINE" src
+  find src -name '*.rs' -exec touch {} +
+else
+  cp -a src "$PRISTINE"
+fi
+if ! git diff --quiet -- src 2>/dev/null || [ -n "$(git ls-files -o --exclude-standard -- src)" ]; then
+  echo "refusing: src/ does not match HEAD after seeding $PRISTINE" >&2
+  exit 1
+fi
 
 # Provenance: a kill log is only evidence for the tree it was produced from. The
 # digest below covers every tracked file's path, mode and blob id, so a log can be
@@ -36,7 +49,8 @@ tree_provenance() {
   echo "$label untracked=$(git ls-files -o --exclude-standard | grep -v '^MUTATION-EVIDENCE.log$' | sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
 }
 
-tree_provenance TREE
+TREE_START=$(tree_provenance TREE)
+echo "$TREE_START"
 
 restore() {
   rm -rf src && cp -a "$PRISTINE" src
@@ -73,12 +87,16 @@ run_mutant() { # name file marker replacement [test targets]
   fi
   # The first line that reports a failure names the suite that caught it; on a
   # survivor every line says zero, so the last one is as good as any.
-  local summary failed
+  # The verdict is keyed on the failure counts the suites report, not on the name
+  # list: a failing test whose name falls outside the charset below would
+  # otherwise be printed as a survivor.
+  local summary failed count
   summary=$(echo "$out" | grep "^test result:" | grep -v " 0 failed" | head -1 | sed 's/^test result: //')
   [ -z "$summary" ] && summary=$(echo "$out" | grep "^test result:" | tail -1 | sed 's/^test result: //')
   summary=$(echo "$summary" | sed 's/^FAILED\. //; s/^ok\. //')
+  count=$(echo "$out" | grep "^test result:" | grep -oE '[0-9]+ failed' | awk '{s+=$1} END{print s+0}')
   failed=$(echo "$out" | sed -n '/^failures:$/,/^test result/p' | grep -E '^    [a-z0-9_:]+$' | sed 's/^    //' | sort -u | paste -sd, -)
-  if [ -n "$failed" ]; then
+  if [ "${count:-0}" -gt 0 ]; then
     echo "MUTANT $name -> FAILED. ${summary}"
   else
     echo "MUTANT $name -> SURVIVED. ${summary}"
@@ -370,3 +388,10 @@ restore
 echo "--- restored ---"
 cargo test --lib --test conformance --test findings --test lifecycle --test slice --test durable --test durable_crash 2>&1 | grep -E "^test result:"
 tree_provenance TREE-AFTER
+# A run that cannot put the tree back is not evidence for anything: compare the
+# two provenance blocks and fail loudly rather than leaving a reader to eyeball them.
+after=$(tree_provenance TREE-AFTER | sed 's/^TREE-AFTER /TREE /')
+if [ "${TREE_START:-}" != "$after" ]; then
+  echo "TREE MISMATCH: the tree did not return to its starting state" >&2
+  exit 1
+fi

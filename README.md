@@ -163,14 +163,21 @@ full run is the record.
 Mutants are targeted by exact **source markers**, not line numbers: the harness
 aborts loudly if a marker is missing or matches more than one line, and escapes
 `&`, `\` and `|` in replacements, so a source shift or a sed metacharacter cannot
-turn a mutant into a different mutation. The harness edits and restores `src/` in
+turn a mutant into a different mutation. The baseline it restores from is the
+committed source: the pristine copy is seeded once, reused after that (so an
+interrupted run cannot seed its own mutation as the next baseline), and `src/` is
+checked against `HEAD` before any mutant runs. A mutant counts as killed when a
+suite reports a non-zero failure count — the list of catching tests is printed for
+attribution but never decides the verdict. The harness edits and restores `src/` in
 place — run it in a scratch copy of the crate.
 
 A kill log is evidence only for the tree it was produced from, so the harness
 prints the branch, head commit and digests of the index, the working tree and the
 untracked set before and after the run (`TREE` / `TREE-AFTER`; the log file itself
-is excluded from the worktree digest because the run rewrites it). `MUTATION-EVIDENCE.log`
-is the checked-in log of the last full run.
+is excluded from the worktree digest because the run rewrites it), and exits
+non-zero if the two differ. `MUTATION-EVIDENCE.log` is the checked-in log of the
+last full run; it is generated with the log path outside the checkout, so its
+`TREE` block names a clean tree.
 
 How to read the blind-review record: the pinned copies of `docs/kernel-v2-contract.md`
 are the *branch's own* contract, so they show what the branch claims, not what an
