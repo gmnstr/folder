@@ -388,7 +388,9 @@ beside it.
   `DurableHost::recover` keep only the last committed state
   (`LatestSink` + `CommittedChain`), so peak memory is a constant multiple of
   one decoded state (5.52–5.58× measured across 2 to 1002 records) instead of
-  the whole file and every payload in it. The
+  the whole file and every payload in it. At 250 commits the read pass alone
+  peaks at 5.52× the state and the host that adopts its result adds 0.02×, so the
+  multiple is read-pass work, not adoption. The
   materialising reader (`Journal::read`, `RecordsSink`) still exists for tests and
   callers that want the records, and runs through the same framing code, so there
   is one scan implementation and not two
@@ -403,15 +405,19 @@ beside it.
   is state-preserving. Compaction is refused for any state that is not the
   durable tip (`NotTheTip`), which is what makes "compaction cannot drop an
   acknowledged commit" a property of the API rather than of the caller's
-  discipline. It is manual: nothing decides *when* to compact.
+  discipline. It is manual: nothing decides *when* to compact. Its own memory
+  peak is higher than recovery's — 7.90× the state, measured at 250 commits —
+  because it holds the encoded tip, the re-read temporary file and the records it
+  verifies.
 
 Neither changes what a commit means: a checkpoint carries the whole `State`,
 including the incarnation and the spent-lifetime ledger, so a compaction cannot
 revive a recovered-away capability, and it does not move `commit_rev`, so the
 floor keeps fencing. What is still open is discussed in `docs/durable-store.md`
 §7: compaction is manual, a checkpoint is a snapshot rather than a segment
-rotation (there is no replay from an older snapshot), and recovery memory is
-bounded by one frame plus the full decoded state rather than by nothing.
+rotation (there is no replay from an older snapshot), and recovery memory is a
+constant multiple of the decoded state (5.52–5.58× measured) rather than a
+constant, while the file's length no longer sets it.
 
 [`docs/durable-store.md`](docs/durable-store.md) is the reference for the wire
 format, the recovery classification rule, the full evidence boundary and the
