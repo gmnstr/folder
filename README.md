@@ -158,7 +158,7 @@ store check has no business being caught by a conformance test:
 | S39 | the tail search buffers the length a damaged header declares | `a_damaged_tail_cannot_make_recovery_allocate_its_declared_length` |
 | S40 | a small record body's checksum is not verified | `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
 | S41 | compaction accepts a candidate at the durable revision in a different state | `a_checkpoint_of_a_different_state_at_the_same_revision_is_refused` |
-| S42 | an append writes past a pending directory sync | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid`, `an_append_after_a_failed_directory_sync_completes_it_before_it_writing` |
+| S42 | an append writes past a pending directory sync | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid`, `an_append_after_a_failed_directory_sync_completes_it_before_writing` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*

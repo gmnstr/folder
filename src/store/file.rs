@@ -298,6 +298,10 @@ impl Journal {
                 return Err(error);
             }
         };
+        // The encoded candidate is no longer needed: the temporary file holds it.
+        // Releasing it here keeps the compaction's peak what it was before the
+        // identity check existed, instead of overlapping it with the read-back.
+        drop(payload);
         if let Err(error) = Self::verify_checkpoint(&temp, tip) {
             // The temporary file is not what we meant to write; the journal it was
             // going to replace is still the only one that exists.

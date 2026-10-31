@@ -577,7 +577,13 @@ nothing else. Both sizes, same protocol:
 
 The cost of a checkpoint is one encode of the state plus a write, a read-back and two
 `fsync`s: 72.9, 117.8 and 522.2 ms as the state grows 757 KB → 3.5 MB → 12.6 MB, i.e. wall time
-tracking the state rather than the file it replaces.
+tracking the state rather than the file it replaces. The exact-tip comparison added in round 4 is
+measured rather than assumed: at 250 commits the same example reports `compact_ms` 109.2 against
+101.4 before the comparison existed, and `compact_peak_bytes` 27,976,878 — 7.90× the state,
+unchanged — because the encoded candidate is released as soon as the temporary file holds it,
+before the read-back that would otherwise overlap it. The comparison reads the committed payload
+once, in 64 KiB pieces, so its cost is one more pass over the state-sized payload, small next to
+the commit-phase variance on this host (22–33 commits/s).
 
 **What the multiple is.** The 5.5× is not the host's adoption of the recovered state, which a
 first reading of "one state plus a copy" suggests. The same run measures the two separately at

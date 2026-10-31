@@ -335,7 +335,9 @@ checkpoint replaced that journal (445,964,182 bytes, 502 frames) with the 3,540,
 12,578,248-byte state (0.02× the file), so the ratio is flat while the file grows. The same run
 separates the multiple: `Journal::read_latest` alone peaks at 19,552,141 bytes (5.52×) and
 `DurableHost::recover`, which adopts its result, at 19,607,898 bytes (5.54×), while the checkpoint
-itself peaks at 27,976,878 bytes (7.90×). Those numbers are a
+itself peaks at 27,976,878 bytes (7.90×). The exact-tip comparison added in round 4 reads the
+committed payload once, in 64 KiB pieces, and is measured at 109.2 ms against 101.4 ms without it
+at 250 commits, with the same peak. Those numbers are a
 property of that build on that machine and this workload, not guarantees of the format; the bound they
 illustrate is structural — a constant multiple of one decoded state, independent of file length.
 
@@ -421,7 +423,8 @@ would have left.
 * **Compaction holds more than one state in memory.** It encodes `tip`, writes it, then reads the
   temporary file back through `verify_checkpoint`, which holds the re-read bytes, decodes them to a
   `State` and materialises the records `scan()` returns. Measured at 250 commits, peak compaction
-  memory is 27,976,878 bytes — 7.90× the 3,540,248-byte state, for a journal it replaces in 101.4 ms.
+  memory is 27,976,878 bytes — 7.90× the 3,540,248-byte state, for a journal it replaces in about
+  101–109 ms depending on whether the exact-tip comparison is part of the build.
   It bounds the *file*, not the state: a state that does not fit in memory is out of scope.
 * **Recovery memory is a multiple of one state, not one frame.** The streaming scan keeps one frame
   body and one adopted state; the adopted state is the full decoded `State`, because the kernel needs
