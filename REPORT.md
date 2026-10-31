@@ -440,7 +440,7 @@ a non-zero cargo exit also counts as a kill, which is how an abort is told apart
 survivor. And `TREE` / `TREE-AFTER` were printed for a human to compare; a mismatch is now
 a non-zero exit, because a run that cannot put the tree back is not evidence for anything.
 The recorded log is generated with the log path outside the checkout, so its `TREE` block
-names a clean tree at the commit it was run against — `20a84ac`; the only commits after it
+names a clean tree at the commit it was run against — `4de9b44`; the only commits after it
 change documentation and this log.
 
 The ordering test took two attempts and the first is worth recording: it armed the payload
@@ -457,13 +457,14 @@ Result: 100 mutants, 100 killed, 0 survivors, 0 compile failures (55 kernel, 42 
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which carries the
 tree digest of the run it was produced from.
 
-One run recorded a provenance mismatch that the run itself did not cause: this checkout is
-shared, and another session created and rebuilt an untracked `demo/oc2-plugin/` tree inside it
-while the harness was running, so the closing `TREE-AFTER untracked=` digest differed from the
-opening one. The digests that cover the crate — `index` and `worktree` — are identical in both
-blocks and were re-computed independently after the run, and `src/` is byte-identical to the
-commit under test. The mismatch line names an untracked foreign directory, and the kill record
-above it is complete.
+The first run for this round recorded a provenance mismatch that the run itself did not cause:
+this checkout is shared, and another session created and rebuilt an untracked `demo/oc2-plugin/`
+tree inside it while the harness was running, so the closing `TREE-AFTER untracked=` digest
+differed from the opening one even though `index` and `worktree` — the digests that cover the
+crate — matched and `src/` was byte-identical to the commit under test. Rather than argue the
+comparison away, the run was repeated in a scratch `git worktree` of the same commit, which has
+no foreign files: that second run is the log in `MUTATION-EVIDENCE.log`, and both its `TREE`
+blocks are identical, untracked digest included.
 
 What this does not establish: a killed mutant shows that some test fails when a guard is
 removed; it does not show that the *failure is the one the guard promises*. The store
