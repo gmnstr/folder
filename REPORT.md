@@ -388,7 +388,7 @@ child process with `std::process::abort()` after a durable accept and recover in
 parent. `docs/durable-store.md` §6 splits the claims into what real files establish, what
 injected faults establish, and what is argued from call order.
 
-Mutant coverage for the store is §11: thirty mutants (S1–S30) disable one store guard at a
+Mutant coverage for the store is §11: thirty-eight mutants (S1–S38) disable one store guard at a
 time and are all killed, with the catching test recorded for each.
 
 Residual, stated rather than hidden: no power-loss measurement is possible here (no
@@ -402,7 +402,7 @@ are closed in §12, with the measurements that show it.
 
 ## 11. Mutation coverage for the file-backed store
 
-`mutants.sh` grew a store section: thirty mutants (S1–S30) that each disable one guard in
+`mutants.sh` grew a store section: thirty-eight mutants (S1–S38) that each disable one guard in
 `src/store/`, plus a per-mutant test set. A kernel mutant now runs the kernel suites and a
 store mutant runs the store suites (`--lib --test durable --test durable_crash`); the
 harness prints the test set it used so the log shows which suites had the chance to catch

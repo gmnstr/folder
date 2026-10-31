@@ -196,9 +196,7 @@ impl Journal {
     /// responsible for having gated it (see `DurableHost::durably_record`). The
     /// journal only guarantees that the pair is written whole or not at all.
     pub fn append(&mut self, state: &State) -> Result<CommitRev, StoreError> {
-        if self.poisoned.is_some() {
-            return Err(StoreError::WriteRefused);
-        }
+        self.refuse_if_poisoned()?;
         if state.store != self.store {
             return Err(StoreError::MixedStore { at: self.valid_len, expected: self.store, found: state.store });
         }
@@ -249,9 +247,7 @@ impl Journal {
     /// A stale `<path>.compact.tmp` left by a process that died mid-compaction is
     /// removed before the write: it is not evidence of a checkpoint that landed.
     pub fn compact(&mut self, tip: &State) -> Result<Compaction, StoreError> {
-        if self.poisoned.is_some() {
-            return Err(StoreError::WriteRefused);
-        }
+        self.refuse_if_poisoned()?;
         if tip.store != self.store {
             return Err(StoreError::MixedStore { at: self.valid_len, expected: self.store, found: tip.store });
         }
@@ -381,6 +377,17 @@ impl Journal {
         let mut path = self.path.clone().into_os_string();
         path.push(".compact.tmp");
         PathBuf::from(path)
+    }
+
+    /// A poisoned journal has already seen an I/O error it could not undo; the
+    /// only safe answer is to refuse every later write. Both `append` and
+    /// `compact` ask here, so one guard covers every way a writer can reach the
+    /// file.
+    fn refuse_if_poisoned(&self) -> Result<(), StoreError> {
+        if self.poisoned.is_some() {
+            return Err(StoreError::WriteRefused);
+        }
+        Ok(())
     }
 
     /// Discard an uncommitted candidate, if there is one.
@@ -557,9 +564,14 @@ mod tests {
     use crate::Incarnation;
 
     fn state(rev: u64) -> State {
+        state_of(&["first", "second"], rev)
+    }
+
+    fn state_of(texts: &[&str], rev: u64) -> State {
         let mut history = History::new();
-        history.append("first");
-        history.append("second");
+        for text in texts {
+            history.append(*text);
+        }
         let mut state = Kernel::with_identity(StoreId::new(3), Incarnation::new(1), &history).state().clone();
         state.commit_rev = CommitRev(rev);
         state
@@ -590,6 +602,14 @@ mod tests {
 
         let older = state(1);
         fs::write(&path, checkpoint(StoreId::new(3), &older)).expect("write");
+        assert_eq!(Journal::verify_checkpoint(&path, &tip), Err(StoreError::CompactionUnverified));
+
+        // Same commit revision, different state: the revision comparison agrees
+        // here, so only the encoded-state comparison can refuse it. Without this
+        // case a checkpoint of one state would be renamed over a journal that
+        // holds another and the difference would go unnoticed.
+        let different = state_of(&["first"], 2);
+        fs::write(&path, checkpoint(StoreId::new(3), &different)).expect("write");
         assert_eq!(Journal::verify_checkpoint(&path, &tip), Err(StoreError::CompactionUnverified));
 
         let mut torn = checkpoint(StoreId::new(3), &tip);

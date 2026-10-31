@@ -159,7 +159,7 @@ run_mutant "M11-any-torn-record-is-tail" journal.rs \
   'if self.torn_is_candidate(i) {' '            if true {'
 run_mutant "M12-payload-without-commit-ok" journal.rs \
   'None => return Ok(Pair::Uncommitted),' \
-  '            None => return Ok(Pair::Committed { state: payload.clone(), rev: payload.commit_rev.0 }),'
+  '            None => { chain.commit(i, payload.clone(), payload.commit_rev)?; return Ok(Pair::Committed); }'
 run_mutant "M19-reconciliation-rejection-writes" journal.rs \
   'if matches!(outcome, Reconciliation::Rejected(_)) {' '        if false {'
 
@@ -175,8 +175,8 @@ run_mutant "M24-load-skips-coverage-predicate" kernel.rs \
 run_mutant "M25-load-accepts-accounting-outside-binding" kernel.rs \
   '            if !bound.contains(msg) {' '            if false {'
 run_mutant "M26-recover-skips-binding-check" identity.rs \
-  'kernel.check_binding(&history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
-  '        let _ = &history;'
+  '    kernel.check_binding(history).map_err(|e| RecoverError::InvalidState(Fault::Bind(e)))?;' \
+  '    let _ = &history;'
 
 # --- kernel/fold.rs + acceptance: range rules, accounting, epochs -------------
 run_mutant "M27-ignore-range-coverage" kernel/fold.rs \
@@ -269,8 +269,8 @@ run_mutant "S6-frame-accepts-a-newer-format" $FRAME \
   '    if (major, minor) != (FORMAT_MAJOR, FORMAT_MINOR) {' '    if false {' "$STORE_TESTS"
 run_mutant "S7-frame-accepts-unknown-flags" $FRAME \
   '    if flags != 0 {' '    if false {' "$STORE_TESTS"
-run_mutant "S8-frame-ignores-a-broken-record-checksum" $FRAME \
-  '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], body) != declared {' '    if false {' "$STORE_TESTS"
+run_mutant "S8-frame-ignores-a-broken-record-checksum" $STREAM \
+  '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) != declared {' '    if false {' "$STORE_TESTS"
 STREAM=store/stream.rs
 run_mutant "S9-scan-treats-a-damaged-prefix-as-a-tail" $STREAM \
   '                if find_valid_frame(reader, at + 1, file_len).map_err(ScanError::Store)?.is_some() {' \
@@ -281,16 +281,16 @@ run_mutant "S10-frame-accepts-a-foreign-payload" $FRAME \
 run_mutant "S11-frame-reads-a-short-commit-body" $FRAME \
   '            None => Err(FrameDefect::CommitBodyLength { len: body.len() as u32 }),' \
   '            None => Ok(Kind::Commit { commit_rev: CommitRev(0) }),' "$STORE_TESTS"
-run_mutant "S12-frame-overlooks-reserved-header-bits" $FRAME \
+run_mutant "S12-frame-overlooks-reserved-header-bits" $STREAM \
   '    if header[9] != 0 || header[10] != 0 || header[11] != 0 {' '    if false {' "$STORE_TESTS"
 run_mutant "S13-scan-finds-a-commit-boundary-in-every-record" $STREAM \
   '                if is_commit {' '                if true {' "$STORE_TESTS"
 # This restores the kind predicate the first review removed: the look-ahead must
 # be able to see a record it cannot interpret, or a future format's record after
 # damage is silently truncated instead of refused.
-run_mutant "S14-scan-lookahead-requires-a-known-kind" $FRAME \
-  '    if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 {' \
-  '    if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 || header[8] > KIND_COMMIT {' \
+run_mutant "S14-scan-lookahead-requires-a-known-kind" $STREAM \
+  '        if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 {' \
+  '        if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 || header[8] > 2 {' \
   "$STORE_TESTS"
 
 # --- store/file.rs: append order, rollback, append point ----------------------
@@ -361,7 +361,8 @@ run_mutant "S36-compaction-hides-a-failed-directory-sync" $FILE \
 
 # --- one-pass recovery: the sink rules the record list used to hold -----------
 run_mutant "S37-latest-sink-accepts-two-payloads-in-a-row" $STREAM \
-  '                if let Some((at, pending)) = self.pending.take() {' '                if false {' "$STORE_TESTS"
+  '                if let Some((at, pending)) = self.pending.take() {' \
+  '                if let Some((at, pending)) = self.pending.take().filter(|_| false) {' "$STORE_TESTS"
 run_mutant "S38-latest-sink-accepts-a-commit-without-a-payload" $STREAM \
   '                None => Err(RecoverError::OrphanCommit { at: index, commit_rev }),' \
   '                None => Ok(()),' "$STORE_TESTS"
