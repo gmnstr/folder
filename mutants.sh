@@ -272,6 +272,9 @@ run_mutant "S7-frame-accepts-unknown-flags" $FRAME \
   '    if flags != 0 {' '    if false {' "$STORE_TESTS"
 run_mutant "S8-frame-ignores-a-broken-record-checksum" $STREAM \
   '            Some(checksum) if checksum == declared => {}' '            Some(_) => {}' "$STORE_TESTS"
+run_mutant "S40-small-body-checksum-not-verified" $STREAM \
+  '    if crc32_pair(&header[..FRAME_HEADER_FIELDS], &body) != declared {' \
+  '    if false {' "$STORE_TESTS"
 run_mutant "S9-scan-treats-a-damaged-prefix-as-a-tail" $STREAM \
   '                if find_valid_frame(reader, at + 1, file_len).map_err(ScanError::Store)?.is_some() {' \
   '                if false {' "$STORE_TESTS"

@@ -3,11 +3,11 @@
 Subject: `docs/contract.md`
 Artifact: this repository (crate `acp-transaction-prototype`, lib `acp_txn`,
 std-only, no dependencies)
-Evidence depth: 207 executable tests (35 library + 59 conformance + 28
+Evidence depth: 208 executable tests (35 library + 59 conformance + 28
 reversible-lifecycle + 11 finding reproductions + 29 compression slice + 43
-file-backed store + 2 process-abort durability) + 96/96 killed mutants (55 kernel
-mutants, 38 file-backed-store mutants and three adapter mutants run against the
-real host binary; see §10 and README).
+file-backed store + 2 process-abort durability + 1 tail-memory bound) + 98/98
+killed mutants (55 kernel mutants, 40 file-backed-store mutants and three adapter
+mutants run against the real host binary; see §10 and README).
 
 Round note: this report is the **v1** record (the contract-survival argument) and
 its verdict table is unchanged. The v2 phase — reversible lifecycle, rendered
@@ -379,16 +379,17 @@ refusal is unchanged. The same round pins a replayed revision pair on the file p
 recovery because the commit revision is not the next one — which until now was only a
 property of the in-memory log.
 
-Evidence for this round: `cargo test --offline` → 34 library (19 of them `src/store`
-unit tests) + 59 conformance + 33 durable + 2 process-abort + 11 finding reproductions +
-28 lifecycle + 29 slice = **196 passed**, 0 failed, plus one `compile_fail` doctest. Every
+Evidence for this round: `cargo test --offline` → 35 library (20 of them `src/store`
+unit tests) + 59 conformance + 43 durable + 2 process-abort + 11 finding reproductions +
+28 lifecycle + 29 slice + 1 tail-memory = **208 passed**, 0 failed, plus one `compile_fail`
+doctest. Every
 durable test writes and re-reads real bytes in a scratch directory
 (`ACP_DURABLE_TEST_DIR`, default the process temp dir); the two abort tests kill a real
 child process with `std::process::abort()` after a durable accept and recover in the
 parent. `docs/durable-store.md` §6 splits the claims into what real files establish, what
 injected faults establish, and what is argued from call order.
 
-Mutant coverage for the store is §11: thirty-eight mutants (S1–S38) disable one store guard at a
+Mutant coverage for the store is §11: forty mutants (S1–S40) disable one store guard at a
 time and are all killed, with the catching test recorded for each.
 
 Residual, stated rather than hidden: no power-loss measurement is possible here (no
@@ -451,7 +452,7 @@ that the error names the sync and that the commit-write fault is still armed: th
 reaches its first boundary first, and an implementation that wrote the commit before the
 payload was durable would consume the other fault. That is the property S30 mutates.
 
-Result: 96 mutants, 96 killed, 0 survivors, 0 compile failures (55 kernel, 38 store, 3
+Result: 98 mutants, 98 killed, 0 survivors, 0 compile failures (55 kernel, 40 store, 3
 adapter). Every store mutant's record is in `MUTATION-EVIDENCE.log`, which now carries the
 tree digest of the run it was produced from.
 

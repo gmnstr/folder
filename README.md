@@ -25,12 +25,13 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `34 passed` in the library
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `35 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
 `src/store/` unit tests), `59 passed` in `tests/conformance.rs`, `28 passed` in
 `tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `33 passed` in `tests/durable.rs` and `2 passed` in
-`tests/durable_crash.rs` — 196 in total, plus one `compile_fail` doctest.
+`tests/slice.rs`, `43 passed` in `tests/durable.rs`, `2 passed` in
+`tests/durable_crash.rs` and `1 passed` in `tests/tail_memory.rs` — 208 in total,
+plus one `compile_fail` doctest.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -45,9 +46,9 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
-library, durable, durable_crash for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **96/96 mutants killed**, no survivor
-(55 kernel/identity/tier mutants, 38 file-backed-store mutants and the three adapter
+library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
+restores `src/` from a pristine copy. Observed: **98/98 mutants killed**, no survivor
+(55 kernel/identity/tier mutants, 40 file-backed-store mutants and the three adapter
 mutants below). The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
@@ -123,7 +124,7 @@ store check has no business being caught by a conformance test:
 | S5 | trailing bytes are ignored | `store::codec::tests::trailing_bytes_are_refused` |
 | S6 | the preamble version is not compared | `an_unsupported_major_version_is_refused_explicitly` |
 | S7 | unknown preamble flags are accepted | `every_incompatible_format_is_refused_by_name` |
-| S8 | a record checksum is not verified | `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
+| S8 | a large record body's checksum is not verified | `a_damaged_tail_cannot_make_recovery_allocate_its_declared_length` |
 | S9 | a damaged prefix is read as a tail | `an_unknown_kind_frame_after_damage_fails_closed`, `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
 | S10 | a payload may name another store | `a_preamble_for_another_store_is_refused_and_so_is_a_foreign_payload` |
 | S11 | a commit body of any length is accepted | `every_incompatible_format_is_refused_by_name` |
@@ -154,6 +155,8 @@ store check has no business being caught by a conformance test:
 | S36 | compaction hides a failed directory sync | `a_replacement_whose_directory_sync_failed_is_reported_and_still_valid` |
 | S37 | the latest sink accepts two payloads in a row | `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
 | S38 | the latest sink accepts a commit without a payload | `a_commit_without_a_payload_fails_closed`, `the_streamed_scan_refuses_the_same_sequences_as_the_log` |
+| S39 | the tail search buffers the length a damaged header declares | `a_damaged_tail_cannot_make_recovery_allocate_its_declared_length` |
+| S40 | a small record body's checksum is not verified | `damage_inside_the_committed_prefix_fails_closed`, `store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix` |
 
 Two adapter mutants run the same way, against the real `acp-project` binary and
 `demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
