@@ -121,6 +121,13 @@ pub enum Error {
     /// message verbatim instead of a summary. Reading behind a summary that is not
     /// shown would disclose material the current projection does not stand for.
     NotDisclosed { block: BlockId },
+    /// The accepted block has no anchor to describe it by. This is an invariant
+    /// break, not a disclosure verdict: a fold with neither sources nor children is
+    /// refused as `Defect::EmptySources`, and `State::check_recoverable` re-checks
+    /// accepted state, so every block in accepted state stands somewhere. The
+    /// variant exists so inspection cannot quietly substitute a token no block
+    /// stands at.
+    Unanchored { block: BlockId },
 }
 
 /// How a hit relates to the current projection at the moment it was taken.
@@ -187,6 +194,31 @@ pub struct Found {
 pub struct Hits {
     pub found: Vec<Found>,
     pub truncated: bool,
+}
+
+/// One block's structural status, described without disclosing what it does not.
+///
+/// See `docs/discovery-contract.md` §7. This is a description of accepted state and
+/// the current projection, not a capability and not a read of the material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    /// Who says it, which generation, and which block — no view (§3).
+    pub address: Address,
+    /// Whether the projection shows this block's summary, or has no slot for it.
+    pub disclosure: Disclosure,
+    /// The block's tier rung.
+    pub tier: u8,
+    /// Every message the block transitively stands for.
+    pub covers: Vec<MsgId>,
+    /// The blocks it consumed.
+    pub children: Vec<BlockId>,
+    /// Retrieval depths that remain available, shallowest first. Reported as
+    /// capability, never performed.
+    pub depths: Vec<Depth>,
+    /// The summary hit, present exactly when [`Disclosure::Shown`] holds. `None`
+    /// means the projection does not show this block, so there is no described text
+    /// to carry — structure survives, material does not.
+    pub hit: Option<Found>,
 }
 
 /// How the projection shows a message now.
@@ -331,6 +363,62 @@ pub fn search(kernel: &Kernel, history: &History, query: &Query) -> Result<Hits,
     let truncated = found.len() > query.limit;
     found.truncate(query.limit);
     Ok(Hits { found, truncated })
+}
+
+/// Describe one accepted block: its status, what it stands for, and whatever the
+/// current projection discloses about it.
+///
+/// `block` is the id a block hit carries. The fences run in the order
+/// [`recheck`] uses — retired, render, binding — and nothing is read out before
+/// they pass, so an `Err` never carries structure or text. A block whose coverage an
+/// explicit retain withdrew is accepted state the projection does not show: the
+/// structure is still reported, the summary is not.
+pub fn inspect(kernel: &Kernel, history: &History, block: BlockId) -> Result<Inspection, Error> {
+    let state = kernel.state();
+    let Some(named) = state.blocks.get(&block) else {
+        return Err(Error::Unknown { block });
+    };
+    if let BlockStatus::Retired(retirement) = named.status {
+        return Err(Error::Unavailable { block, retirement });
+    }
+    let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
+    kernel.check_binding(history).map_err(Error::Unbound)?;
+    let shown = summary_slot(&rendered, block);
+    // The projection emitted a token only if it shows the summary. When it does
+    // not, the block's own first transitive source stands in — the number
+    // `Kernel::block_ref` reports — because there is no slot to quote. That lookup
+    // cannot fail for accepted state: a fold with neither sources nor children is
+    // refused as `Defect::EmptySources`, and `State::check_recoverable` re-checks
+    // accepted state, so a missing anchor is reported rather than defaulted to a
+    // token no block stands at.
+    let anchor = match shown.or_else(|| kernel.block_anchor(block)) {
+        Some(token) => token,
+        None => return Err(Error::Unanchored { block }),
+    };
+    let hit = shown.map(|token| {
+        block_found(kernel, named, token, Scope::Visible, Status::Summarised, named.summary.clone())
+    });
+    let (store, incarnation) = kernel.identity();
+    Ok(Inspection {
+        address: Address {
+            store,
+            incarnation,
+            epoch: state.epoch,
+            history_rev: state.history_rev,
+            kernel_rev: state.kernel_rev,
+            target: Target::Block { id: block, anchor, summary_version: named.refolds },
+        },
+        disclosure: if hit.is_some() { Disclosure::Shown } else { Disclosure::Hidden },
+        tier: named.tier,
+        covers: kernel.transitive_sources(block).into_iter().collect(),
+        children: named.children.clone(),
+        // Depths describe what the *current projection* makes available, not what
+        // the block table could serve. A block the projection does not show is
+        // refused by `Scope::BehindSummary` with `Error::NotDisclosed`, so naming a
+        // depth here would advertise a read the disclosure rules refuse.
+        depths: if hit.is_some() { vec![Depth::OneTierUp, Depth::Full] } else { Vec::new() },
+        hit,
+    })
 }
 
 /// Re-establish whether `hit` still describes the current projection.
@@ -1108,5 +1196,169 @@ mod tests {
                 "a hit must quote the token the projection showed"
             );
         }
+    }
+
+    /// A child folded into a parent: the child is retired as `Consumed(parent)`.
+    fn nested() -> (History, Kernel, BlockId, BlockId) {
+        let h = history(&["alpha open", "beta detail", "gamma detail", "delta close", "epsilon tail"]);
+        let mut k = Kernel::new(&h);
+        let child = fold(&mut k, &h, 1, (1, 2), "pair of details");
+        let view = k.issue_view(&h).expect("view");
+        let refs: Vec<_> =
+            [0usize, 3, 4].iter().map(|&i| k.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| if (1..=2).contains(&i) { Disposition::carry(m.id) } else { Disposition::cover(m.id, 0) })
+            .collect();
+        let op = Op::Fold { sources: refs, children: vec![child], summary: "rolled up".to_string(), tier: 2 };
+        let blocks = commit(&mut k, &h, 2, view, vec![op], dispositions);
+        (h, k, child, blocks[0])
+    }
+
+    #[test]
+    fn an_inspection_that_the_projection_shows_carries_the_summary_hit() {
+        let (h, k, block) = folded();
+        let inspection = inspect(&k, &h, block).expect("inspection");
+        assert_eq!(inspection.disclosure, Disclosure::Shown);
+        assert_eq!(inspection.tier, 1);
+        assert_eq!(inspection.covers, vec![MsgId(1), MsgId(2)]);
+        assert_eq!(inspection.children, Vec::new());
+        assert_eq!(inspection.depths, vec![Depth::OneTierUp, Depth::Full]);
+        let hit = inspection.hit.clone().expect("a shown block carries its hit");
+        assert_eq!(hit.status, Status::Summarised);
+        assert_eq!(hit.text, "pair of notes");
+        assert_eq!(
+            inspection.address.target,
+            Target::Block { id: block, anchor: Seq(1), summary_version: 0 },
+            "the anchor is the block's first source and the version is its refold count"
+        );
+        assert_eq!(hit.address, inspection.address);
+    }
+
+    #[test]
+    fn a_block_the_projection_does_not_show_is_inspected_without_its_summary() {
+        let (h, mut k, block) = folded();
+        let view = k.issue_view(&h).expect("view");
+        let withdrawn: Vec<Disposition> = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+        let blocks = commit(&mut k, &h, 2, view, vec![], withdrawn);
+        assert!(blocks.is_empty(), "a disposition-only commit allocates no block");
+        let inspection = inspect(&k, &h, block).expect("inspection");
+        assert_eq!(inspection.disclosure, Disclosure::Hidden);
+        assert_eq!(inspection.hit, None);
+        assert_eq!(inspection.covers, vec![MsgId(1), MsgId(2)], "structure survives, material does not");
+        assert_eq!(inspection.tier, 1, "the tier is structure, not material");
+        assert_eq!(
+            inspection.depths,
+            Vec::new(),
+            "no depth is reachable for a block the search path refuses"
+        );
+        assert_eq!(
+            inspection.address.target,
+            Target::Block { id: block, anchor: Seq(1), summary_version: 0 },
+            "the anchor is the block's own first source, never a default token"
+        );
+    }
+
+    #[test]
+    fn an_inspection_keeps_the_anchor_when_the_projection_stops_showing_the_block() {
+        let (h, mut k, block) = folded();
+        let shown = inspect(&k, &h, block).expect("inspection");
+        let view = k.issue_view(&h).expect("view");
+        let withdrawn: Vec<Disposition> = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+        commit(&mut k, &h, 2, view, vec![], withdrawn);
+        let hidden = inspect(&k, &h, block).expect("inspection");
+        assert_eq!(hidden.disclosure, Disclosure::Hidden);
+        assert_eq!(
+            hidden.address.target, shown.address.target,
+            "the anchor names where the block stands, so losing the slot does not move it"
+        );
+    }
+
+    #[test]
+    fn inspecting_a_block_that_is_not_accepted_names_it() {
+        let (h, k, _block) = folded();
+        assert_eq!(inspect(&k, &h, BlockId(99)), Err(Error::Unknown { block: BlockId(99) }));
+    }
+
+    #[test]
+    fn a_retired_block_is_reported_as_a_retirement_not_as_material() {
+        let (h, mut k, block) = folded();
+        unfold(&mut k, &h, 2, block);
+        assert_eq!(
+            inspect(&k, &h, block),
+            Err(Error::Unavailable { block, retirement: Retirement::Unfolded })
+        );
+    }
+
+    #[test]
+    fn a_consumed_child_reports_its_parent_as_its_retirement() {
+        let (h, k, child, parent) = nested();
+        assert_eq!(
+            inspect(&k, &h, child),
+            Err(Error::Unavailable { block: child, retirement: Retirement::Consumed(parent) })
+        );
+    }
+
+    #[test]
+    fn a_parent_records_the_child_it_consumed() {
+        let (h, k, child, parent) = nested();
+        let inspection = inspect(&k, &h, parent).expect("inspection");
+        assert_eq!(inspection.children, vec![child]);
+        assert_eq!(inspection.tier, 2);
+        assert_eq!(
+            inspection.covers,
+            vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4), MsgId(5)],
+            "coverage is recorded transitively"
+        );
+    }
+
+    #[test]
+    fn inspection_is_a_read_that_mints_nothing() {
+        let (h, k, block) = folded();
+        let before = k.state().clone();
+        let next_view = k.state().next_view;
+        let inspection = inspect(&k, &h, block).expect("inspection");
+        assert!(inspection.hit.is_some());
+        assert_eq!(*k.state(), before);
+        assert_eq!(k.state().next_view, next_view, "asking mints no view id");
+    }
+
+    #[test]
+    fn an_inspection_hit_ages_like_any_other_hit() {
+        let (h, mut k, block) = folded();
+        let hit = inspect(&k, &h, block).expect("inspection").hit.expect("a shown block carries its hit");
+        assert_eq!(recheck(&k, &h, &hit), Freshness::Fresh);
+        restore(&mut k, &h, 2, block);
+        refold(&mut k, &h, 3, block, "pair of notes, revised");
+        assert_eq!(
+            recheck(&k, &h, &hit),
+            Freshness::Stale(StaleReason::SummaryReplaced { block, was: 0, now: 1 })
+        );
+    }
+
+    #[test]
+    fn inspection_refuses_a_history_that_does_not_bind() {
+        let (h, k, block) = folded();
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(MsgId(1), "alpha reply"));
+        assert_eq!(diverged.rev(), h.rev());
+        assert_eq!(inspect(&k, &diverged, block), Err(Error::Unbound(BindError::PrefixDiverged { at: 0 })));
+    }
+
+    #[test]
+    fn an_unreconciled_rewrite_cannot_be_inspected() {
+        let (h, k, block) = folded();
+        let carried = h.carry_all();
+        let mut rewritten = h.clone();
+        rewritten.rewrite(&carried).expect("rewritten");
+        assert_eq!(
+            inspect(&k, &rewritten, block),
+            Err(Error::Unrenderable(ProjectionError::StaleEpoch {
+                expected: Epoch(1),
+                found: rewritten.epoch(),
+            }))
+        );
     }
 }

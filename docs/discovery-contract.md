@@ -165,6 +165,18 @@ append leaves the prefix intact and therefore keeps every hit `Fresh` — the fe
 separates "the history moved on" from "the history no longer says what the kernel
 is bound to".
 
+A precondition this contract relies on but does not enforce: the store's
+freshness fence is only as strong as the rollback floor the host persists. A
+store opened in fencing-only mode carries no rollback floor (`identity.rs:47-49`),
+so the freshness check that would reject a stale incarnation
+(`identity.rs:83-90`) is skipped there; and the floor is advanced by an explicit
+host call to `persist_floor` (`store/host.rs:180-187`), not automatically by
+`accept`, so a host that never calls it leaves `recovery_point` reporting the
+live commit revision rather than a durable floor. Discovery answers are bound to
+the `(kernel, history)` pair in hand; recovery fencing is the store layer's
+contract (`docs/recovery-contract-spec.md`) and is only incidentally exercised
+here.
+
 ## 5. Inspection surface
 
 A hit carries, without a second call:
@@ -215,7 +227,96 @@ the second, both already published and neither touched here.
 - `Visible` runs `check_binding` first and refuses (`Error::Unbound`) when the
   host's history diverged. A refused search discloses nothing.
 
-## 7. Acceptance mapping
+## 7. Block inspection
+
+`search` answers "what matches this pattern". Inspection answers the other question
+the roadmap names: "what is this block?" — its structural status, its tier, what it
+stands for, what remains readable from it — without disclosing text the projection
+does not stand for.
+
+```
+inspect(kernel, history, block: BlockId) -> Result<Inspection, Error>
+```
+
+`block` is the id a block hit carries in `Target::Block { id, .. }`; a message hit
+names no block.
+
+### Outcome order
+
+Inspection applies the same fences, in the same order, that `recheck` applies to an
+existing hit, so the first failing fence names the reason:
+
+1. the block is absent from accepted state → `Error::Unknown { block }`;
+2. the block is retired → `Error::Unavailable { block, retirement }` (§2 D6). The
+   retirement is the block's terminal status — `Unfolded`, or `Consumed(parent)` —
+   and no tier, coverage, child list or summary text is returned with it;
+3. the projection does not render → `Error::Unrenderable(ProjectionError)`; an
+   unreconciled rewrite fails here with `StaleEpoch`, the same state `recheck`
+   answers with `Unverifiable`;
+4. the host's history no longer binds → `Error::Unbound(BindError)`;
+5. the block has no anchor to name → `Error::Unanchored { block }`. This is an
+   invariant break, not a disclosure verdict: a fold with neither sources nor
+   children is refused as `Defect::EmptySources` and `State::check_recoverable`
+   re-checks accepted state, so every accepted block stands somewhere. The case is
+   named so inspection cannot substitute a token no block stands at;
+6. the projection shows no summary slot for the block → `Ok`, disclosed as
+   `Hidden`;
+7. otherwise → `Ok`, disclosed as `Shown`.
+
+Only 6 and 7 return an `Inspection`. Every refusal discloses nothing, and 1–5 run
+before any field is read out.
+
+### What an inspection carries
+
+| field | meaning |
+| --- | --- |
+| `address` | the same descriptive `Address` a hit carries, with `Target::Block { id, anchor, summary_version }` and no view field (§3). The anchor is the token the projection emitted when the summary is shown; when it is not shown there is no emitted token, so the block's own first transitive source stands in — the number `Kernel::block_ref` would report. There is no default token: a block with no anchor is `Error::Unanchored { block }`. |
+| `disclosure` | `Shown` when the render plan emits a summary slot for this block, `Hidden` when it does not. A block is never `Omitted`: omission is about messages (§2 D4). |
+| `tier` | the block's tier rung (`Block::tier`). |
+| `covers` | every message the block transitively stands for — the same set `Provenance::covers` reports, from `Kernel::transitive_sources`. |
+| `children` | the blocks it consumed, as recorded in `Block::children`. |
+| `depths` | the retrieval depths the *current projection* makes available for this block: `[OneTierUp, Full]` when `Shown`, empty when `Hidden`. A hidden block is refused by `Scope::BehindSummary` with `Error::NotDisclosed` (§2 D3), so naming a depth would advertise a read the disclosure rules refuse. Capability reported, never performed. |
+| `hit` | `Some(Found)` exactly when `disclosure` is `Shown` — a summary hit (`Scope::Visible`, `Status::Summarised`) quoting the block's recorded summary. `None` when `Hidden`. |
+
+**D9 — inspection reports structure, never undisclosed text.** Inspection names a
+block explicitly, which is D3's precondition, but naming is not sufficient there
+either: when an explicit `Disposition::retain` has withdrawn the block's coverage,
+the block is accepted state while the projection prints its messages verbatim and no
+summary slot stands for it. Inspection still reports the structure — tier, covered
+identities, children — because those are identities, not bytes, and they are the same
+fields `Kernel::block_ref` and `Kernel::transitive_sources` already give any holder of
+`&Kernel`. It does not report the summary: `hit` is `None`, so there is no `Found` to
+read text from. For the same reason `depths` is empty rather than a promise: the
+search path refuses `BehindSummary` for a block the projection does not show, so no
+depth is currently reachable and none is advertised.
+
+### Freshness
+
+`inspect` is a read taken at one instant and is fresh when returned, exactly like a
+search hit. An inspection does not age: age its material by rechecking the hit it
+carries — `recheck(kernel, history, inspection.hit.expect(..))` applies §4 unchanged,
+including the retired → `SummaryReplaced` → `Unverifiable` → `Unbound` → `Hidden` →
+anchor → text order. A `Hidden` inspection carries no hit, so there is nothing to
+recheck; inspect again and compare `disclosure`, `tier`, `covers` and `children`.
+
+### Parent relation
+
+A block records its children; it never records its parent. The parent relation is
+the child's terminal status, `Retirement::Consumed(parent)`, reported by
+`Error::Unavailable`. An active block therefore has no parent — consumption retires
+the child, so "active and consumed by someone" is not a state accepted state can
+hold — and inspection does not synthesize a `parents` field from a reverse scan,
+because that would report a relation the kernel does not record.
+
+### Non-claims
+
+Inspection proves what the accepted projection and the block table say. It does not
+re-read the bytes the block stands for, does not perform `Depth::Full`, does not
+prove the summary is faithful to its sources (summaries are untrusted data), and
+confers no authority beyond §3 and §6: asking mints no view, no commit and no
+capability.
+
+## 8. Acceptance mapping
 
 | roadmap requirement | where |
 | --- | --- |
@@ -227,4 +328,7 @@ the second, both already published and neither touched here.
 | resolve through the hierarchy | `BehindSummary` + `Provenance.covers/children` |
 | stale/unavailable references fail explicitly | §4, `Error::Unavailable`, `Error::NotDisclosed` |
 | deterministic lexical search, no index | §2 D8 |
+| inspect provenance, tier, coverage, relationships, status, depths | §7 `Inspection` |
+| inspection discloses no material the projection does not show | §7 D9; `a_block_the_projection_does_not_show_is_inspected_without_its_summary` |
+| inspection is a pure read that mints no view or ref | §7; `inspection_is_a_read_that_mints_nothing` |
 | tests: empty, stale, invalidated, disclosure boundaries | `src/discovery.rs` test module |
