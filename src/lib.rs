@@ -22,6 +22,7 @@
 //!   fencing: one writer, one filesystem.
 
 pub mod budget;
+pub mod discovery;
 pub mod history;
 pub mod identity;
 pub mod journal;

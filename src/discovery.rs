@@ -1,0 +1,1112 @@
+//! Discovery: a description of what the current projection discloses.
+//!
+//! The kernel's reference types are instructions. Holding a [`MsgRef`] or a
+//! [`BlockRef`] is the authorisation to propose an operation, and their authority
+//! comes from the state they name being recorded as accepted: a message ref names
+//! a presented view, and a block ref names a block the kernel itself would still
+//! describe. This module issues neither: it answers with [`Found`] values, a plain
+//! description — store, lifetime, epoch, revisions and the target's own identity
+//! token. C1 says identity alone authorises nothing.
+//!
+//! That is a statement about what *asking* does, not an access-control boundary.
+//! A caller holding `&Kernel` can already obtain a `BlockRef` for any live block
+//! through [`Kernel::block_ref`], and a block hit's [`Target::Block`] carries the
+//! same fields, so assembling one from a hit validates while the block is live and
+//! dies with it. Discovery grants nothing there that the kernel had not already
+//! given. A message hit is different in kind: it carries no view, so a `MsgRef`
+//! fabricated from one names a view that was never recorded and fails
+//! [`RefError::UnknownView`]. The tests `a_hit_does_not_validate_as_a_capability`
+//! and `a_block_hit_is_a_description_of_a_capability_not_a_sandbox` pin both
+//! halves of that difference.
+//!
+//! Reads go through [`Kernel::render`], a pure function of accepted state, and
+//! through [`retrieval::block`]. They deliberately avoid `issue_view` /
+//! `issue_render_view`: those write into `state.views` / `state.rendered`, so
+//! asking a question would change accepted state and a hit would be a capability
+//! minted by the act of searching.
+//!
+//! Freshness is a separate question with a separate answer ([`recheck`]). A hit
+//! records the revisions it was taken under, but those revisions are not the
+//! freshness test: an append advances `history_rev` and `kernel_rev` without
+//! making any older material stale. `recheck` re-derives what the projection
+//! discloses now and reports the specific way a hit has aged. See
+//! `docs/discovery-contract.md` for the scopes, disclosure rules and the
+//! freshness vocabulary this module implements.
+//!
+//! [`MsgRef`]: crate::kernel::MsgRef
+//! [`BlockRef`]: crate::kernel::BlockRef
+//! [`RefError::UnknownView`]: crate::kernel::RefError::UnknownView
+
+use crate::history::History;
+use crate::kernel::{
+    BindError, Block, BlockStatus, Kernel, OmitReason, ProjectionError, Rendered, Retirement, State,
+};
+use crate::retrieval::{self, Depth};
+use crate::{BlockId, Epoch, HistoryRev, Incarnation, KernelRev, MsgId, Seq, StoreId};
+
+/// How many hits a query returns unless the caller asks for more.
+pub const DEFAULT_LIMIT: usize = 64;
+
+/// Which disclosure a query asks for. See `docs/discovery-contract.md` §2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Exactly what the current projection shows: verbatim message text and the
+    /// summary text of active blocks.
+    Visible,
+    /// The material one tier beneath one named block, while that block is active
+    /// and bound to the current history. Requires the block in the query: a
+    /// search never widens itself into source text.
+    BehindSummary(BlockId),
+    /// Retired, invalidated and historical material. Deferred: every query in
+    /// this scope is refused, so no withdrawn text can be disclosed by accident.
+    Retired,
+}
+
+/// A discovery query: which scope, which literal pattern, how many hits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub scope: Scope,
+    pub text: String,
+    pub limit: usize,
+}
+
+impl Query {
+    fn new(scope: Scope, text: impl Into<String>) -> Query {
+        Query { scope, text: text.into(), limit: DEFAULT_LIMIT }
+    }
+
+    /// Search the current projection.
+    pub fn visible(text: impl Into<String>) -> Query {
+        Query::new(Scope::Visible, text)
+    }
+
+    /// Search the material behind `block`, which the caller names explicitly.
+    pub fn behind_summary(block: BlockId, text: impl Into<String>) -> Query {
+        Query::new(Scope::BehindSummary(block), text)
+    }
+
+    /// Ask for historical disclosure. Refused in this slice.
+    pub fn retired(text: impl Into<String>) -> Query {
+        Query::new(Scope::Retired, text)
+    }
+
+    /// Cap the number of returned hits.
+    pub fn with_limit(mut self, limit: usize) -> Query {
+        self.limit = limit;
+        self
+    }
+}
+
+/// Why a query was refused. A refusal discloses nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// An empty pattern would match everything; ask for something.
+    EmptyQuery,
+    /// The host's history diverged from the accepted binding, so no projection of
+    /// it can be described as current.
+    Unbound(BindError),
+    /// The accepted state cannot be rendered: an accounting defect, or an epoch
+    /// that has not been reconciled yet.
+    Unrenderable(ProjectionError),
+    /// The scope is not supported in this slice.
+    Unsupported { scope: Scope },
+    /// The named block is not in accepted state.
+    Unknown { block: BlockId },
+    /// The named block is retired: its id is burned and its material is no longer
+    /// accounted for in the current epoch.
+    Unavailable { block: BlockId, retirement: Retirement },
+    /// The named block is accepted but the current projection does not show it. An
+    /// explicit retain withdraws a message's coverage without retiring its block,
+    /// so the block survives as accepted state while the renderer prints the
+    /// message verbatim instead of a summary. Reading behind a summary that is not
+    /// shown would disclose material the current projection does not stand for.
+    NotDisclosed { block: BlockId },
+}
+
+/// How a hit relates to the current projection at the moment it was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Message text the projection shows verbatim.
+    Current,
+    /// A summary standing for material the projection does not show.
+    Summarised,
+    /// Source material disclosed because the caller named its block.
+    Source,
+}
+
+/// What the hit identifies, in the store's own vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Message { id: MsgId, seq: Seq },
+    Block { id: BlockId, anchor: Seq, summary_version: u32 },
+}
+
+/// Where a hit was taken from. A description, not a capability: it names no view,
+/// and identity alone authorises nothing (contract C1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub store: StoreId,
+    pub incarnation: Incarnation,
+    pub epoch: Epoch,
+    pub history_rev: HistoryRev,
+    pub kernel_rev: KernelRev,
+    pub target: Target,
+}
+
+/// What a block stands for, reported with the hit instead of after a second call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    pub tier: u8,
+    /// Every message the block transitively stands for.
+    pub covers: Vec<MsgId>,
+    /// The blocks it consumed.
+    pub children: Vec<BlockId>,
+    /// Retrieval depths the kernel supports for this block, shallowest first —
+    /// [`Depth::OneTierUp`] then [`Depth::Full`]. This is what *could* be read, not
+    /// what this hit disclosed: a `Status::Summarised` hit disclosed only the
+    /// summary, and a `Status::Source` hit one tier. `depths` is the same for every
+    /// block because `retrieval::block` implements both and refuses only retired
+    /// blocks, which are never described by a hit.
+    pub depths: Vec<Depth>,
+}
+
+/// One disclosure, described.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub scope: Scope,
+    pub status: Status,
+    pub address: Address,
+    /// Exactly the bytes the hit stands for, and what [`recheck`] compares.
+    pub text: String,
+    /// `None` for message hits: a message has no block provenance.
+    pub provenance: Option<Provenance>,
+}
+
+/// The hits of one query, and whether the limit cut them short.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hits {
+    pub found: Vec<Found>,
+    pub truncated: bool,
+}
+
+/// How the projection shows a message now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disclosure {
+    /// Verbatim text: retained, or beyond the binding.
+    Shown,
+    /// Represented by a block that is not showing its text inline.
+    Summarised(BlockId),
+    /// Omitted under an explicit rule.
+    Omitted(OmitReason),
+    /// Not part of the current projection at all. An active block whose coverage
+    /// was withdrawn by an explicit retain is accepted state, not current display:
+    /// its messages are printed verbatim and no summary slot stands for it.
+    Hidden,
+}
+
+/// Why a hit no longer describes the current projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaleReason {
+    /// The history has a different epoch, so the hit's epoch no longer interprets.
+    Rewrite { expected: Epoch, found: Epoch },
+    /// The same identity now carries different bytes.
+    ContentChanged(MsgId),
+    /// The same identity now stands at a different order token. Like
+    /// `ContentChanged`, this is a host-divergence guard: within one epoch the
+    /// crate's own history API cannot move an order token, but a host-supplied
+    /// history can disagree with the one the kernel is bound to.
+    Reordered { id: MsgId, was: Seq, now: Seq },
+    /// A refold replaced the summary the hit quoted. The anchor did not move, so
+    /// only the summary version exposes it.
+    SummaryReplaced { block: BlockId, was: u32, now: u32 },
+    /// The block no longer stands at the same position or for the same text.
+    MaterialChanged { block: BlockId },
+}
+
+/// Why a hit describes material that no longer exists as such.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Invalidation {
+    /// Retirement is terminal: the block is provenance, not projection.
+    Retired { block: BlockId, retirement: Retirement },
+    /// The identity is absent from the history or the block from accepted state.
+    /// Absence is reported, never resolved to a neighbour.
+    Absent { target: Target },
+}
+
+/// What [`recheck`] concludes about a hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    /// Same identity, same order token, same disclosed text, same status.
+    Fresh,
+    /// The material is intact but the projection now shows it differently. A
+    /// message that became a summary is not stale.
+    DisclosedDifferently(Disclosure),
+    Stale(StaleReason),
+    Invalidated(Invalidation),
+    /// The hit cannot be judged against this pair: the accepted projection does not
+    /// render, so neither "shown" nor "hidden" is established. A render failure is
+    /// not evidence about disclosure.
+    Unverifiable(ProjectionError),
+    /// The hit cannot be called current against this pair: the host's history no
+    /// longer binds to the kernel. A block hit quotes accepted-state material — a
+    /// summary or the sources recorded when the block was folded — and the
+    /// disclosure a message hit reports also rests on accepted state, so a broken
+    /// pairing leaves neither current. A divergence at the hit's own identity is
+    /// still `ContentChanged`: those bytes are the history's, and that verdict is
+    /// reached first.
+    Unbound(BindError),
+    /// The hit belongs to another store or another host lifetime, so it cannot be
+    /// resolved here at all (C1: an incarnation is never reused).
+    Foreign { witness: (StoreId, Incarnation), kernel: (StoreId, Incarnation) },
+}
+
+/// Answer `query` against the current accepted projection. Reads only.
+pub fn search(kernel: &Kernel, history: &History, query: &Query) -> Result<Hits, Error> {
+    if query.text.is_empty() {
+        return Err(Error::EmptyQuery);
+    }
+    // The deferred scope is refused before any state is read, so widening a query
+    // can never reach withdrawn material.
+    if matches!(query.scope, Scope::Retired) {
+        return Err(Error::Unsupported { scope: query.scope });
+    }
+    // A host whose history diverged has no "current" projection to describe. The
+    // binding is checked before rendering: `render` refuses a stale epoch on its
+    // own, but a prefix that changed without advancing the epoch only shows here.
+    kernel.check_binding(history).map_err(Error::Unbound)?;
+    // One rendered projection answers both scopes: what `Visible` discloses, and
+    // whether the block a `BehindSummary` query names is the summary the
+    // projection actually shows.
+    let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
+    let needle = query.text.to_lowercase();
+    let matches = |text: &str| text.to_lowercase().contains(&needle);
+    let mut found: Vec<Found> = Vec::new();
+    if let Scope::BehindSummary(block) = query.scope {
+        let named = kernel.state().blocks.get(&block).ok_or(Error::Unknown { block })?;
+        if let BlockStatus::Retired(retirement) = named.status {
+            return Err(Error::Unavailable { block, retirement });
+        }
+        // Active is not the same as shown. A block whose last coverage was
+        // withdrawn by an explicit retain is still accepted state, but the
+        // projection prints its messages verbatim and no summary stands for it.
+        let anchor = summary_slot(&rendered, block).ok_or(Error::NotDisclosed { block })?;
+        let retrieved = retrieval::block(kernel, history, block, Depth::OneTierUp)
+            .ok_or(Error::Unknown { block })?;
+        let text = retrieved.text();
+        if matches(&text) {
+            found.push(block_found(kernel, named, anchor, Scope::BehindSummary(block), Status::Source, text));
+        }
+    } else {
+        // `Retired` was refused above, so this arm is `Visible`.
+        let state = kernel.state();
+        for item in &rendered {
+            match item {
+                Rendered::Message { msg, seq, content } => {
+                    if matches(content) {
+                        found.push(Found {
+                            scope: Scope::Visible,
+                            status: Status::Current,
+                            address: Address {
+                                store: state.store,
+                                incarnation: state.incarnation,
+                                epoch: state.epoch,
+                                history_rev: state.history_rev,
+                                kernel_rev: state.kernel_rev,
+                                target: Target::Message { id: *msg, seq: *seq },
+                            },
+                            text: content.clone(),
+                            provenance: None,
+                        });
+                    }
+                }
+                Rendered::Summary { block, summary, first_seq, .. } => {
+                    if matches(summary) {
+                        let named = state.blocks.get(block).ok_or(Error::Unknown { block: *block })?;
+                        found.push(block_found(kernel, named, *first_seq, Scope::Visible, Status::Summarised, summary.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let truncated = found.len() > query.limit;
+    found.truncate(query.limit);
+    Ok(Hits { found, truncated })
+}
+
+/// Re-establish whether `hit` still describes the current projection.
+///
+/// The revisions recorded in the hit are *not* the test: an append advances them
+/// and makes nothing stale. Checks run in the kernel's own order — store,
+/// lifetime, epoch, identity, disclosure — so the first failing fence names the
+/// reason.
+pub fn recheck(kernel: &Kernel, history: &History, hit: &Found) -> Freshness {
+    let (store, incarnation) = kernel.identity();
+    if hit.address.store != store || hit.address.incarnation != incarnation {
+        return Freshness::Foreign {
+            witness: (hit.address.store, hit.address.incarnation),
+            kernel: (store, incarnation),
+        };
+    }
+    if hit.address.epoch != history.epoch() {
+        return Freshness::Stale(StaleReason::Rewrite {
+            expected: hit.address.epoch,
+            found: history.epoch(),
+        });
+    }
+    match hit.address.target {
+        Target::Message { id, seq } => {
+            let Some(message) = history.get(id) else {
+                return Freshness::Invalidated(Invalidation::Absent { target: hit.address.target });
+            };
+            if message.seq != seq {
+                return Freshness::Stale(StaleReason::Reordered { id, was: seq, now: message.seq });
+            }
+            if message.content != hit.text {
+                return Freshness::Stale(StaleReason::ContentChanged(id));
+            }
+            // A divergence at this hit's own identity is `ContentChanged` above,
+            // because the bytes the hit quoted are the history's. Anywhere else in
+            // the prefix still breaks the pairing the projection was accepted
+            // against, and the disclosure this hit reports comes from that accepted
+            // state — so the hit is not fresh against a history the kernel no
+            // longer binds to. An append leaves the prefix intact and stays fresh.
+            if let Err(error) = kernel.check_binding(history) {
+                return Freshness::Unbound(error);
+            }
+            match disclosure(kernel.state(), id) {
+                Disclosure::Shown => Freshness::Fresh,
+                other => Freshness::DisclosedDifferently(other),
+            }
+        }
+        Target::Block { id, anchor, summary_version } => {
+            let state = kernel.state();
+            let Some(block) = state.blocks.get(&id) else {
+                return Freshness::Invalidated(Invalidation::Absent { target: hit.address.target });
+            };
+            if let BlockStatus::Retired(retirement) = block.status {
+                return Freshness::Invalidated(Invalidation::Retired { block: id, retirement });
+            }
+            if block.refolds != summary_version {
+                return Freshness::Stale(StaleReason::SummaryReplaced {
+                    block: id,
+                    was: summary_version,
+                    now: block.refolds,
+                });
+            }
+            // The hit quotes the token the projection emitted for this summary. A
+            // projection that cannot be rendered is not the same as one that no
+            // longer shows the block: reporting `Hidden` there would assert a
+            // disclosure fact the kernel never established, so the failure keeps its
+            // own verdict instead of collapsing into "not shown".
+            let rendered = match kernel.render(history) {
+                Ok(rendered) => rendered,
+                Err(error) => return Freshness::Unverifiable(error),
+            };
+            // A block hit quotes material the kernel kept when it accepted the
+            // fold, not bytes it re-read from the history. That makes it current
+            // only while the history still binds to the kernel: if the host's
+            // prefix diverged, an explicit retain withdrew nothing and the summary
+            // is unchanged, so without this fence the hit would be called fresh
+            // precisely when no "current" projection exists to be fresh against.
+            if let Err(error) = kernel.check_binding(history) {
+                return Freshness::Unbound(error);
+            }
+            // A hit only describes the projection while the projection still stands
+            // for that block. A withdrawn cover leaves the block accepted and inert:
+            // the material is printed verbatim, so nothing is disclosed "behind" it.
+            let Some(shown) = summary_slot(&rendered, id) else {
+                return Freshness::DisclosedDifferently(Disclosure::Hidden);
+            };
+            // The anchor is compared against the token this projection emits, not
+            // against a re-derived one, because the token a hit quoted is the one the
+            // model saw. It is a guard rather than a demonstrable state: the renderer
+            // derives the token from the block's first transitive source, so nothing
+            // the accepted state can do moves it, and only a host whose own history
+            // disagrees with the binding can — the same boundary at which
+            // `Kernel::validate_block_ref` keeps `AnchorMoved`.
+            if shown != anchor {
+                return Freshness::Stale(StaleReason::MaterialChanged { block: id });
+            }
+            // A summary hit quoted the summary; a source hit quoted the material
+            // one tier beneath it. Either way the hit is stale once the bytes it
+            // named are no longer the bytes that stand there.
+            let now = match hit.scope {
+                Scope::BehindSummary(_) => retrieval::block(kernel, history, id, Depth::OneTierUp).map(|r| r.text()),
+                _ => Some(block.summary.clone()),
+            };
+            match now {
+                Some(text) if text == hit.text => Freshness::Fresh,
+                _ => Freshness::Stale(StaleReason::MaterialChanged { block: id }),
+            }
+        }
+    }
+}
+
+/// The order token the projection itself gave the block's summary, if the
+/// projection shows one. Reading the anchor here rather than re-deriving it from
+/// accepted state keeps a hit quoting the position the model actually saw; the
+/// renderer derives that token from the block's first transitive source
+/// (`Kernel::block_anchor`), which is also why withdrawing one cover does not move
+/// it.
+fn summary_slot(rendered: &[Rendered], block: BlockId) -> Option<Seq> {
+    rendered.iter().find_map(|item| match item {
+        Rendered::Summary { block: shown, first_seq, .. } if *shown == block => Some(*first_seq),
+        _ => None,
+    })
+}
+
+fn block_found(kernel: &Kernel, block: &Block, anchor: Seq, scope: Scope, status: Status, text: String) -> Found {
+    let (store, incarnation) = kernel.identity();
+    let state = kernel.state();
+    Found {
+        scope,
+        status,
+        address: Address {
+            store,
+            incarnation,
+            epoch: state.epoch,
+            history_rev: state.history_rev,
+            kernel_rev: state.kernel_rev,
+            target: Target::Block {
+                id: block.id,
+                anchor,
+                summary_version: block.refolds,
+            },
+        },
+        text,
+        provenance: Some(Provenance {
+            tier: block.tier,
+            covers: kernel.transitive_sources(block.id).into_iter().collect(),
+            children: block.children.clone(),
+            depths: vec![Depth::OneTierUp, Depth::Full],
+        }),
+    }
+}
+
+/// What the projection discloses for one message. A message beyond the binding has
+/// no accounting entry and is rendered verbatim, so absence of an entry is `Shown`.
+fn disclosure(state: &State, id: MsgId) -> Disclosure {
+    match state.accounting.get(&id) {
+        None => Disclosure::Shown,
+        Some(accounted) => match (accounted.retain, accounted.cover, accounted.omit) {
+            (_, _, Some(reason)) => Disclosure::Omitted(reason),
+            (true, _, _) => Disclosure::Shown,
+            (false, Some(block), None) => Disclosure::Summarised(block),
+            (false, None, None) => Disclosure::Shown,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Authored, History};
+    use crate::kernel::{
+        AcceptOutcome, BindError, BlockRef, BlockStatus, Disposition, FoldRange, MsgRef, Op,
+        ProposalDef, RefError,
+    };
+    use crate::{ProposalId, ViewId};
+
+    // -----------------------------------------------------------------------
+    // helpers
+    // -----------------------------------------------------------------------
+
+    fn history(texts: &[&str]) -> History {
+        let mut h = History::new();
+        for text in texts {
+            h.append(*text);
+        }
+        h
+    }
+
+    fn carry_all(h: &History) -> Vec<Disposition> {
+        h.items().iter().map(|m| Disposition::carry(m.id)).collect()
+    }
+
+    /// Fold `span` (inclusive indices) into one block, covering exactly that span.
+    fn fold(kernel: &mut Kernel, h: &History, proposal: u64, span: (usize, usize), summary: &str) -> BlockId {
+        let view = kernel.issue_view(h).expect("view");
+        let op = {
+            let issued = kernel.view(view).expect("issued view");
+            Op::FoldRange {
+                range: FoldRange {
+                    start: issued.msg_ref_at(span.0).expect("start ref").into(),
+                    end: issued.msg_ref_at(span.1).expect("end ref").into(),
+                },
+                children: vec![],
+                summary: summary.to_string(),
+                tier: 1,
+            }
+        };
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                if (span.0..=span.1).contains(&i) {
+                    Disposition::cover(m.id, 0)
+                } else {
+                    Disposition::retain(m.id)
+                }
+            })
+            .collect();
+        let blocks = commit(kernel, h, proposal, view, vec![op], dispositions);
+        blocks.first().copied().expect("one block")
+    }
+
+    /// Commit one block-action proposal that keeps every current disposition.
+    fn act(kernel: &mut Kernel, h: &History, proposal: u64, op: Op) {
+        let view = kernel.issue_view(h).expect("view");
+        let _ = commit(kernel, h, proposal, view, vec![op], carry_all(h));
+    }
+
+    fn commit(
+        kernel: &mut Kernel,
+        h: &History,
+        proposal: u64,
+        view: ViewId,
+        ops: Vec<Op>,
+        dispositions: Vec<Disposition>,
+    ) -> Vec<BlockId> {
+        let def = ProposalDef { id: ProposalId(proposal), base_view: view, ops, dispositions };
+        let prepared = kernel.prepare(h, def).expect("prepared");
+        match kernel.accept(h, &prepared).expect("accepted") {
+            AcceptOutcome::Committed { blocks, .. } => blocks,
+            other => panic!("expected a commit, got {other:?}"),
+        }
+    }
+
+    fn restore(kernel: &mut Kernel, h: &History, proposal: u64, block: BlockId) {
+        let r = kernel.block_ref(block).expect("live block");
+        act(kernel, h, proposal, Op::Restore { block: r });
+    }
+
+    fn unfold(kernel: &mut Kernel, h: &History, proposal: u64, block: BlockId) {
+        let r = kernel.block_ref(block).expect("live block");
+        act(kernel, h, proposal, Op::Unfold { block: r });
+    }
+
+    fn refold(kernel: &mut Kernel, h: &History, proposal: u64, block: BlockId, summary: &str) {
+        let r = kernel.block_ref(block).expect("live block");
+        act(kernel, h, proposal, Op::Refold { block: r, summary: summary.to_string(), tier: None });
+    }
+
+    /// Two messages folded into one block, with a third still visible.
+    fn folded() -> (History, Kernel, BlockId) {
+        let h = history(&["alpha request", "beta answer", "gamma aside"]);
+        let mut k = Kernel::new(&h);
+        let block = fold(&mut k, &h, 1, (0, 1), "pair of notes");
+        (h, k, block)
+    }
+
+    // -----------------------------------------------------------------------
+    // empty and boundary results
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn an_empty_projection_has_nothing_to_disclose() {
+        let h = History::new();
+        let k = Kernel::new(&h);
+        let hits = search(&k, &h, &Query::visible("anything")).expect("search");
+        assert!(hits.found.is_empty());
+        assert!(!hits.truncated);
+    }
+
+    #[test]
+    fn an_empty_pattern_is_refused() {
+        let h = history(&["alpha"]);
+        let k = Kernel::new(&h);
+        assert_eq!(search(&k, &h, &Query::visible("")).unwrap_err(), Error::EmptyQuery);
+    }
+
+    #[test]
+    fn the_current_projection_discloses_text_it_shows() {
+        let h = history(&["alpha request", "beta answer"]);
+        let k = Kernel::new(&h);
+        let hits = search(&k, &h, &Query::visible("BETA")).expect("search");
+        assert_eq!(hits.found.len(), 1, "case-insensitive literal match");
+        let hit = &hits.found[0];
+        assert_eq!(hit.scope, Scope::Visible);
+        assert_eq!(hit.status, Status::Current);
+        assert_eq!(hit.text, "beta answer");
+        assert_eq!(hit.address.target, Target::Message { id: h.items()[1].id, seq: h.items()[1].seq });
+        assert!(hit.provenance.is_none(), "a message has no block provenance");
+    }
+
+    #[test]
+    fn matching_is_deterministic() {
+        let (h, k, _) = folded();
+        let upper = search(&k, &h, &Query::visible("PAIR")).expect("search");
+        let lower = search(&k, &h, &Query::visible("pair")).expect("search");
+        assert_eq!(upper, lower);
+        assert_eq!(search(&k, &h, &Query::visible("pair")).expect("search"), lower);
+    }
+
+    #[test]
+    fn the_limit_truncates_and_says_so() {
+        let mut h = History::new();
+        for i in 0..5 {
+            h.append(format!("message {i}"));
+        }
+        let k = Kernel::new(&h);
+        let hits = search(&k, &h, &Query::visible("message").with_limit(2)).expect("search");
+        assert_eq!(hits.found.len(), 2);
+        assert!(hits.truncated, "a cut list must not claim completeness");
+        let all = search(&k, &h, &Query::visible("message")).expect("search");
+        assert_eq!(all.found.len(), 5);
+        assert!(!all.truncated);
+    }
+
+    // -----------------------------------------------------------------------
+    // disclosure boundaries
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_covered_message_is_not_disclosed_by_the_current_scope() {
+        let (h, k, _) = folded();
+        let hits = search(&k, &h, &Query::visible("alpha")).expect("search");
+        assert!(hits.found.is_empty(), "the summary stands for the message; its text is not current");
+        let summaries = search(&k, &h, &Query::visible("pair of notes")).expect("search");
+        assert_eq!(summaries.found.len(), 1);
+        assert_eq!(summaries.found[0].status, Status::Summarised);
+        assert_eq!(summaries.found[0].text, "pair of notes");
+    }
+
+    #[test]
+    fn the_material_behind_a_summary_needs_an_explicit_request() {
+        let (h, k, block) = folded();
+        let hits = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search");
+        assert_eq!(hits.found.len(), 1);
+        let hit = &hits.found[0];
+        assert_eq!(hit.scope, Scope::BehindSummary(block));
+        assert_eq!(hit.status, Status::Source);
+        assert_eq!(hit.text, "alpha request\nbeta answer", "one tier up, verbatim, in order");
+        let provenance = hit.provenance.as_ref().expect("block provenance");
+        assert_eq!(provenance.tier, 1);
+        assert_eq!(provenance.covers, vec![h.items()[0].id, h.items()[1].id]);
+        assert_eq!(provenance.depths, vec![Depth::OneTierUp, Depth::Full]);
+    }
+
+    #[test]
+    fn the_scope_decides_what_a_pattern_can_reach() {
+        let (h, k, block) = folded();
+        // The summary text is not the source text.
+        assert!(search(&k, &h, &Query::behind_summary(block, "pair of notes")).expect("search").found.is_empty());
+        // And a message outside the block stays visible while the block's do not.
+        assert_eq!(search(&k, &h, &Query::visible("gamma")).expect("search").found.len(), 1);
+    }
+
+    #[test]
+    fn historical_material_is_deferred_not_disclosed() {
+        let (h, k, _) = folded();
+        assert_eq!(
+            search(&k, &h, &Query::retired("alpha")).unwrap_err(),
+            Error::Unsupported { scope: Scope::Retired }
+        );
+    }
+
+    #[test]
+    fn a_retired_block_is_unavailable_behind_its_summary() {
+        let (h, mut k, block) = folded();
+        unfold(&mut k, &h, 2, block);
+        assert_eq!(
+            search(&k, &h, &Query::behind_summary(block, "alpha")).unwrap_err(),
+            Error::Unavailable { block, retirement: Retirement::Unfolded }
+        );
+        // The text is current again, and the summary that stood for it is gone.
+        assert!(search(&k, &h, &Query::visible("pair of notes")).expect("search").found.is_empty());
+        assert_eq!(search(&k, &h, &Query::visible("alpha")).expect("search").found.len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_block_is_named_not_guessed() {
+        let (h, k, _) = folded();
+        assert_eq!(search(&k, &h, &Query::behind_summary(BlockId(99), "alpha")).unwrap_err(), Error::Unknown { block: BlockId(99) });
+    }
+
+    #[test]
+    fn restoring_a_block_leaves_it_disclosable_behind_its_summary() {
+        // Discriminates the hypothesis that a restored block is not "currently
+        // disclosed". Restoration is only the eligibility flag a refold needs; the
+        // renderer keeps printing the summary, so the material stays behind it.
+        let (h, mut k, block) = folded();
+        restore(&mut k, &h, 2, block);
+        assert!(k.state().blocks.get(&block).expect("block").restored);
+        let hits = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search");
+        assert_eq!(hits.found.len(), 1);
+        assert_eq!(hits.found[0].status, Status::Source);
+    }
+
+    #[test]
+    fn a_block_the_projection_no_longer_shows_discloses_nothing() {
+        // Discriminates: "accepted and active" is not "currently disclosed". An
+        // explicit retain withdraws a message's coverage without retiring its
+        // block, so the block survives as accepted state while the renderer prints
+        // the messages verbatim. Reading one tier beneath a summary the projection
+        // does not show would disclose material the projection no longer stands for.
+        let (h, mut k, block) = folded();
+        let shown = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search");
+        assert_eq!(shown.found.len(), 1);
+        assert_eq!(shown.found[0].status, Status::Source);
+
+        let view = k.issue_view(&h).expect("view");
+        let withdrawn: Vec<Disposition> = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+        let blocks = commit(&mut k, &h, 2, view, vec![], withdrawn);
+        assert!(blocks.is_empty(), "a disposition-only commit allocates no block");
+
+        let still = k.state().blocks.get(&block).expect("block survives").status;
+        assert_eq!(still, BlockStatus::Active, "the block is accepted state, not retired");
+        let visible = search(&k, &h, &Query::visible("alpha")).expect("search");
+        assert_eq!(visible.found.len(), 1, "the projection prints the text verbatim");
+        assert_eq!(visible.found[0].status, Status::Current);
+        assert_eq!(
+            search(&k, &h, &Query::behind_summary(block, "alpha")).unwrap_err(),
+            Error::NotDisclosed { block }
+        );
+        assert_eq!(recheck(&k, &h, &shown.found[0]), Freshness::DisclosedDifferently(Disclosure::Hidden));
+    }
+
+    // -----------------------------------------------------------------------
+    // freshness
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn an_append_does_not_make_a_hit_stale() {
+        let h = history(&["alpha request"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let mut h = h;
+        h.append("delta follow-up");
+        assert!(k.state().history_rev < h.rev(), "the revision moved under the hit");
+        assert_eq!(recheck(&k, &h, &hit), Freshness::Fresh);
+    }
+
+    #[test]
+    fn folding_a_message_changes_what_is_disclosed_not_what_it_is() {
+        let h = history(&["alpha request", "beta answer"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let mut k = k;
+        let block = fold(&mut k, &h, 1, (0, 1), "pair of notes");
+        assert_eq!(recheck(&k, &h, &hit), Freshness::DisclosedDifferently(Disclosure::Summarised(block)));
+    }
+
+    #[test]
+    fn unfolding_brings_the_text_and_the_hit_back() {
+        let h = history(&["alpha request", "beta answer"]);
+        let mut k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let block = fold(&mut k, &h, 1, (0, 1), "pair of notes");
+        unfold(&mut k, &h, 2, block);
+        assert_eq!(recheck(&k, &h, &hit), Freshness::Fresh);
+    }
+
+    #[test]
+    fn a_refold_supersedes_a_summary_hit() {
+        let (h, mut k, block) = folded();
+        let hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
+        restore(&mut k, &h, 2, block);
+        refold(&mut k, &h, 3, block, "a better pair");
+        match recheck(&k, &h, &hit) {
+            Freshness::Stale(StaleReason::SummaryReplaced { block: named, was, now }) => {
+                assert_eq!(named, block);
+                assert_eq!(was, 0);
+                assert!(now > was, "the summary version advanced");
+            }
+            other => panic!("expected a superseded summary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_retired_block_invalidates_its_hits() {
+        let (h, mut k, block) = folded();
+        let hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
+        unfold(&mut k, &h, 2, block);
+        assert_eq!(
+            recheck(&k, &h, &hit),
+            Freshness::Invalidated(Invalidation::Retired { block, retirement: Retirement::Unfolded })
+        );
+    }
+
+    #[test]
+    fn a_rewrite_stales_a_hit_by_epoch_before_anything_else() {
+        let h = history(&["alpha request", "beta answer"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let mut rewritten = h.clone();
+        let carried: Vec<Authored> = rewritten.carry_all();
+        rewritten.rewrite(&carried).expect("rewritten");
+        assert_ne!(h.epoch(), rewritten.epoch());
+        assert_eq!(
+            recheck(&k, &rewritten, &hit),
+            Freshness::Stale(StaleReason::Rewrite { expected: h.epoch(), found: rewritten.epoch() })
+        );
+    }
+
+    #[test]
+    fn a_hit_rechecked_against_a_history_that_never_held_it_is_absent() {
+        let h = history(&["alpha request"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let elsewhere = History::new();
+        assert_eq!(
+            recheck(&k, &elsewhere, &hit),
+            Freshness::Invalidated(Invalidation::Absent { target: hit.address.target })
+        );
+    }
+
+    #[test]
+    fn a_hit_quoted_from_a_diverged_history_is_stale_not_fresh() {
+        let h = history(&["alpha request"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(MsgId(1), "alpha reply"));
+        assert_eq!(diverged.rev(), h.rev());
+        assert_eq!(recheck(&k, &diverged, &hit), Freshness::Stale(StaleReason::ContentChanged(MsgId(1))));
+    }
+
+    #[test]
+    fn a_message_hit_is_not_fresh_against_a_history_that_diverged_elsewhere() {
+        let h = history(&["alpha request", "beta answer"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(MsgId(2), "beta reply"));
+        assert_eq!(diverged.rev(), h.rev());
+        assert_eq!(recheck(&k, &diverged, &hit), Freshness::Unbound(BindError::PrefixDiverged { at: 1 }));
+    }
+
+    #[test]
+    fn a_hit_from_another_lifetime_is_foreign() {
+        let h = history(&["alpha request"]);
+        let k = Kernel::new(&h);
+        let hit = search(&k, &h, &Query::visible("alpha")).expect("search").found.remove(0);
+        let other = Kernel::with_identity(StoreId(9), Incarnation(4), &h);
+        assert_eq!(
+            recheck(&other, &h, &hit),
+            Freshness::Foreign { witness: (StoreId(0), Incarnation(0)), kernel: (StoreId(9), Incarnation(4)) }
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // no mutation, no capability
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn discovery_is_a_read() {
+        let (h, k, block) = folded();
+        let before = k.state().clone();
+        let _ = search(&k, &h, &Query::visible("pair"));
+        let hit = search(&k, &h, &Query::visible("pair")).expect("search").found.remove(0);
+        let _ = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search");
+        let _ = recheck(&k, &h, &hit);
+        assert_eq!(&before, k.state(), "searching and rechecking changed accepted state");
+    }
+
+    #[test]
+    fn no_view_is_minted_by_asking() {
+        let (h, k, block) = folded();
+        let before = k.state().next_view;
+        let _ = search(&k, &h, &Query::visible("pair")).expect("search");
+        let _ = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search");
+        assert_eq!(k.state().next_view, before, "a query must not issue a view");
+    }
+
+    #[test]
+    fn a_hit_does_not_validate_as_a_capability() {
+        let (h, k, _) = folded();
+        let hit = search(&k, &h, &Query::visible("gamma")).expect("search").found.remove(0);
+        let Target::Message { id, seq } = hit.address.target else { panic!("message hit") };
+        // The strongest thing a caller can build from a hit: the same seven fields,
+        // with the one field the hit does not carry — a recorded view — invented. The
+        // id invented here is the one the kernel would mint next, so the failure is
+        // not an artifact of a stale number.
+        let unwarranted = ViewId(k.state().next_view);
+        let fabricated = MsgRef {
+            store: hit.address.store,
+            incarnation: hit.address.incarnation,
+            epoch: hit.address.epoch,
+            view: unwarranted,
+            id,
+            seq,
+            content: hit.text.clone(),
+        };
+        assert_eq!(k.validate_ref(&h, &fabricated), Err(RefError::UnknownView(unwarranted)));
+    }
+
+    #[test]
+    fn a_block_hit_is_a_description_of_a_capability_not_a_sandbox() {
+        // The honest limit of "a hit confers nothing": the block fields a hit carries
+        // are the same fields `Kernel::block_ref` gives to any holder of `&Kernel`, so
+        // assembling them does produce a ref the kernel honours while the block is
+        // live. Discovery guarantees that asking mints nothing — not that accepted
+        // state hides anything from a caller who already holds the kernel.
+        let (h, mut k, block) = folded();
+        let hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
+        let Target::Block { id: named, anchor, summary_version } = hit.address.target else {
+            panic!("block hit")
+        };
+        let assembled = BlockRef {
+            store: hit.address.store,
+            incarnation: hit.address.incarnation,
+            epoch: hit.address.epoch,
+            block: named,
+            anchor,
+            summary_version,
+        };
+        assert_eq!(k.validate_block_ref(&assembled), Ok(named));
+        let view = k.issue_view(&h).expect("view");
+        let op = Op::Unfold { block: k.block_ref(block).expect("live block") };
+        commit(&mut k, &h, 2, view, vec![op], carry_all(&h));
+        // Retirement is what makes the assembly inert, and the hit says so first.
+        assert_eq!(k.validate_block_ref(&assembled), Err(RefError::RetiredBlock(named)));
+        assert_eq!(recheck(&k, &h, &hit), Freshness::Invalidated(Invalidation::Retired { block: named, retirement: Retirement::Unfolded }));
+    }
+
+    #[test]
+    fn a_diverged_host_is_refused_before_anything_is_disclosed() {
+        let h = history(&["alpha request"]);
+        let k = Kernel::new(&h);
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(h.items()[0].id, "tampered"));
+        assert_eq!(diverged.rev(), h.rev(), "same epoch and revision, different bytes");
+        assert!(matches!(
+            search(&k, &diverged, &Query::visible("alpha")),
+            Err(Error::Unbound(BindError::PrefixDiverged { .. }))
+        ));
+    }
+
+    #[test]
+    fn an_unreconciled_rewrite_is_refused() {
+        let h = history(&["alpha request"]);
+        let k = Kernel::new(&h);
+        let mut rewritten = h.clone();
+        let carried: Vec<Authored> = rewritten.carry_all();
+        rewritten.rewrite(&carried).expect("rewritten");
+        assert!(matches!(
+            search(&k, &rewritten, &Query::visible("alpha")),
+            Err(Error::Unbound(BindError::EpochDiverged { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_summary_hit_keeps_its_anchor_when_one_cover_is_withdrawn() {
+        // Discriminates where the anchor comes from. The projection stands a summary
+        // at the block's first transitive source, so retaining the message at that
+        // token does not move the summary for the purposes of a hit — even though the
+        // printed summary now comes after that verbatim text. Deriving the anchor
+        // from the earliest remaining cover would move it and call a fresh hit a
+        // moved span.
+        let (h, mut k, block) = folded();
+        let hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
+
+        let view = k.issue_view(&h).expect("view");
+        let partial: Vec<Disposition> = h
+            .items()
+            .iter()
+            .map(|m| if m.id == MsgId(1) { Disposition::retain(m.id) } else { Disposition::carry(m.id) })
+            .collect();
+        let blocks = commit(&mut k, &h, 2, view, vec![], partial);
+        assert!(blocks.is_empty(), "a disposition-only commit allocates no block");
+        assert_eq!(k.state().blocks.get(&block).expect("block survives").status, BlockStatus::Active);
+
+        let after = search(&k, &h, &Query::visible("pair of notes")).expect("search");
+        assert_eq!(after.found.len(), 1, "the summary is still shown");
+        assert_eq!(after.found[0].address.target, hit.address.target, "the hit still stands at the same token");
+        assert_eq!(recheck(&k, &h, &hit), Freshness::Fresh);
+
+        let verbatim = search(&k, &h, &Query::visible("alpha")).expect("search");
+        assert_eq!(verbatim.found.len(), 1);
+        assert_eq!(verbatim.found[0].status, Status::Current, "the withdrawn cover prints verbatim");
+    }
+
+    #[test]
+    fn a_projection_that_cannot_be_rendered_is_not_reported_as_hidden() {
+        // A host that rewrote history and has not reconciled yet: the hit's epoch
+        // matches the history it is rechecked against, so the epoch fence above does
+        // not answer, but the kernel's accepted projection still describes the
+        // previous epoch and nothing can be rendered from the pair. "Hidden" would
+        // assert a disclosure the kernel never established.
+        let (h, k, _) = folded();
+        let mut hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
+        let mut rewritten = h.clone();
+        let carried: Vec<Authored> = rewritten.carry_all();
+        rewritten.rewrite(&carried).expect("rewritten");
+        hit.address.epoch = rewritten.epoch();
+        assert_eq!(
+            recheck(&k, &rewritten, &hit),
+            Freshness::Unverifiable(ProjectionError::StaleEpoch {
+                expected: k.state().epoch,
+                found: rewritten.epoch(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_summary_hit_is_not_fresh_against_a_diverged_history() {
+        // The summary bytes are the kernel's own record of the fold, so nothing in
+        // the projection moves when the host's history diverges. Reporting `Fresh`
+        // there would call a hit current against a pair that no longer binds.
+        let (h, k, block) = folded();
+        let hit = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search").found.remove(0);
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(MsgId(1), "alpha reply"));
+        assert_eq!(diverged.rev(), h.rev(), "the host diverged without advancing the revision");
+        assert_eq!(
+            recheck(&k, &diverged, &hit),
+            Freshness::Unbound(BindError::PrefixDiverged { at: 0 })
+        );
+    }
+
+    #[test]
+    fn a_behind_summary_hit_is_not_fresh_against_a_diverged_history() {
+        // Same defect through the other scope: a source hit quotes the sources the
+        // kernel recorded at fold time, which are not re-read from the history.
+        let (h, k, block) = folded();
+        let hit = search(&k, &h, &Query::behind_summary(block, "beta")).expect("search").found.remove(0);
+        assert_eq!(hit.status, Status::Source);
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(MsgId(2), "beta retort"));
+        assert_eq!(
+            recheck(&k, &diverged, &hit),
+            Freshness::Unbound(BindError::PrefixDiverged { at: 1 })
+        );
+    }
+
+    #[test]
+    fn an_append_still_leaves_a_summary_hit_fresh() {
+        // The binding fence must not turn ordinary growth into a verdict: an append
+        // leaves the prefix intact, so the hit stays current.
+        let (h, k, block) = folded();
+        let hit = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search").found.remove(0);
+        let mut grown = h.clone();
+        grown.append("delta tail");
+        assert_eq!(recheck(&k, &grown, &hit), Freshness::Fresh);
+    }
+
+    #[test]
+    fn a_summary_hit_quotes_the_anchor_the_projection_shows() {
+        // The anchor in a block hit is the order token the render plan emitted for
+        // that summary, read from the projection rather than looked up a second way
+        // that could disagree with, or fail for, a block that plainly exists.
+        let (h, k, block) = folded();
+        let rendered = k.render(&h).expect("render");
+        let expected = rendered
+            .iter()
+            .find_map(|item| match item {
+                Rendered::Summary { block: shown, first_seq, .. } if *shown == block => Some(*first_seq),
+                _ => None,
+            })
+            .expect("the summary is shown");
+        let visible = search(&k, &h, &Query::visible("pair of notes")).expect("search");
+        let behind = search(&k, &h, &Query::behind_summary(block, "alpha")).expect("search");
+        for hit in visible.found.iter().chain(behind.found.iter()) {
+            assert_eq!(
+                hit.address.target,
+                Target::Block { id: block, anchor: expected, summary_version: 0 },
+                "a hit must quote the token the projection showed"
+            );
+        }
+    }
+}
