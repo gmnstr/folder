@@ -11,7 +11,8 @@ ordered append with an atomic commit gate, while `DurableHost` in `src/store/`
 writes that same log to a real file — versioned preamble, CRC-framed
 payload/commit records, a canonical byte codec, fsync ordering and checkpoint
 replacement. Both recorders run the same validity gate before a commit becomes
-durable. Compression policy, token budgeting, tier growth and retrieval are
+durable. Compression policy — the prefix default and an advisory span selector
+beyond it — token budgeting, tier growth and retrieval are
 shipped as pure functions in their own modules, outside the kernel; the kernel
 never calls them.
 
@@ -614,6 +615,11 @@ The kernel is authoritative over accepted state and calls none of these:
 - `src/budget.rs` — `estimate_tokens` (chars/4), `view_tokens`, `over_budget`,
   `nudge_due` with a flat `NUDGE_GROWTH_TOKENS = 50_000`.
 - `src/tiers.rs` — `SUMMARY`/`ROLLUP`/`ARCHIVE`, `deeper`, `for_children`.
+- `src/selection.rs` — `select(kernel, history, render_view, policy)`: one advisory
+  span beyond the oldest prefix, with its binding recorded and the kernel's own range
+  rules restated rather than bypassed; `Selection::proposal` turns it into a
+  `ProposalDef` the kernel still has to accept. Optional — `next_fold` remains the
+  prefix default. See [`docs/advisory-selection.md`](docs/advisory-selection.md).
 - `src/retrieval.rs` — `block(kernel, history, id, Depth::OneTierUp | Full)`: a
   read that expands a summary without mutating the kernel.
 
@@ -676,6 +682,7 @@ src/identity.rs   recovery identity: RecoveryPoint, fencing checks, adoption
 src/policy.rs     compression policy: which run to fold next (pure)
 src/budget.rs     token estimation, budget headroom, nudge growth (pure)
 src/tiers.rs      summary/rollup/archive tier arithmetic (pure)
+src/selection.rs  advisory span selection beyond the oldest prefix (pure)
 src/retrieval.rs  read-only expansion of a summary to one tier up or full
 src/rollout.rs    Codex rollout JSONL reader (JSON values, records, grouping)
 src/bin/acp-fold-demo.rs  end-to-end fold/commit/render/continuation driver
@@ -687,6 +694,7 @@ tests/slice.rs    compression slice: range rules, accounting, render, continuati
 demo/codex-rollout-sample.jsonl  demo/summary.txt
 mutants.sh
 docs/contract.md  docs/assessment.md  docs/compression-slice.md
+docs/advisory-selection.md
 docs/kernel-v2-contract.md  docs/recovery-contract-spec.md
 ```
 

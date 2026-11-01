@@ -30,6 +30,7 @@ pub mod kernel;
 pub mod policy;
 pub mod retrieval;
 pub mod rollout;
+pub mod selection;
 pub mod store;
 pub mod tiers;
 
