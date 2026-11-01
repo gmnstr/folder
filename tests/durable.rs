@@ -958,6 +958,62 @@ fn a_floor_ahead_of_the_journal_is_a_rollback() {
 }
 
 #[test]
+fn a_persisted_floor_detects_a_restore_that_a_live_position_would_accept() {
+    // Discriminates: rollback detection compares the recovered position with the
+    // floor it is given, so what matters is *which* live point was captured. A point
+    // taken before the lost commit describes a position the restore can satisfy, and
+    // handing it back accepts the restored journal. A point re-taken afterwards
+    // reports the later commit and does detect the restore — the difference is
+    // memory, not liveness. Only the value written outside the journal survives the
+    // restore that removes the commits it counted (`docs/recovery-contract-spec.md`,
+    // G2), which is why the floor is written after each commit and never moves
+    // backwards.
+    let s = Scratch::new("floor-persisted");
+    let h = hist(4);
+    let path = s.path("journal");
+    let floor = FloorFile::new(&s.path("floor"), store());
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+
+    fold_once(&mut host, &h, 1, 0, 1, "one");
+    let stale_point = host.recovery_point().rollback_floor.expect("a committed position");
+    assert_eq!(stale_point, RollbackSeq(1), "the live point reports the commit, not the floor");
+    assert_eq!(host.persist_floor(&floor).expect("persist after the commit"), RollbackSeq(1));
+    let ancient = fs::read(&path).expect("read the journal at one commit");
+
+    fold_once(&mut host, &h, 2, 2, 3, "two");
+    assert_eq!(host.persist_floor(&floor).expect("persist after the second commit"), RollbackSeq(2));
+    let retaken_point = host.recovery_point().rollback_floor.expect("a committed position");
+    assert_eq!(retaken_point, RollbackSeq(2), "a point taken after the commit reports it");
+    drop(host);
+
+    // A restore puts the older bytes back, so the journal is one commit behind a
+    // floor that outlived it — the exact shape of the stale-restore case.
+    fs::write(&path, &ancient).expect("restore the older journal");
+
+    assert_eq!(
+        open_with_floor(&path, &h, 2, stale_point.0).err(),
+        None,
+        "a point captured before the lost commit describes a position the restore satisfies"
+    );
+    assert_eq!(
+        open_with_floor(&path, &h, 3, retaken_point.0).err(),
+        Some(OpenError::Recover(RecoverError::RollbackDetected {
+            durable: RollbackSeq(1),
+            floor: RollbackSeq(2),
+        })),
+        "a point re-taken after the lost commit reports it, so liveness is not the difference"
+    );
+    assert_eq!(
+        open_with_floor(&path, &h, 4, floor.read().expect("floor read").expect("persisted floor").0).err(),
+        Some(OpenError::Recover(RecoverError::RollbackDetected {
+            durable: RollbackSeq(1),
+            floor: RollbackSeq(2),
+        })),
+        "the persisted floor is what makes the restore a rollback"
+    );
+}
+
+#[test]
 fn a_damaged_floor_fails_closed_instead_of_reading_as_absent() {
     // Discriminates: absent and damaged are different answers. Reading a damaged
     // floor as absent would turn a floor that exists into `fencing_only`.

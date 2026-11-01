@@ -163,6 +163,12 @@ impl DurableHost {
     /// Same answer as [`crate::journal::Host::recovery_point`]: namespace plus
     /// position, never the lifetime, because a persisted incarnation is the one
     /// value that must not be reused.
+    ///
+    /// What it reports is the position that is durable *now*, so handing it back to
+    /// [`DurableHost::recover`] re-derives the fence from the state it judges and
+    /// can never report a rollback. The value is usable as a fence only once it is
+    /// written outside the journal — [`DurableHost::persist_floor`] — because that
+    /// copy survives the restore that removes the commits it counted.
     pub fn recovery_point(&self) -> RecoveryPoint {
         RecoveryPoint {
             store: self.journal.store(),
