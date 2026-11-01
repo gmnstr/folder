@@ -98,11 +98,19 @@
 //!
 //! ## Tiers
 //!
-//! A span over messages proposes [`crate::tiers::SUMMARY`]. Hierarchical selection —
-//! children, rollups, tier progression — is deliberately not produced here; the
-//! kernel already validates a declared child list and enforces non-descent for
-//! proposals that supply one. The span records no children, and the proposal this
-//! module emits declares none.
+//! A span over messages proposes [`crate::tiers::SUMMARY`]; a [`Rollup`] proposes
+//! one level above its deepest child. Two different jobs, deliberately separate:
+//!
+//! * the span is *selection* — it reads the projection, decides which stretch is
+//!   worth summarising next, and declares no children;
+//! * the rollup is *hierarchy* — it consumes blocks that already exist, declares
+//!   them as children and no new material, and asks for nothing but the level the
+//!   children justify.
+//!
+//! [`rollup`] plans the first level the state allows and stops there. Deeper levels
+//! are the host's, one commit later: the block this one makes becomes a child the
+//! next call can see. There is no tree planner here and no attempt to fit a whole
+//! hierarchy into one pass.
 //!
 //! ## Dispositions
 //!
@@ -118,7 +126,7 @@ use crate::kernel::{
     Accounted, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef, RangePoint, RenderSlot, RenderView, State,
 };
 use crate::tiers;
-use crate::{Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId};
+use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId};
 
 /// What to protect. Both fields are preferences: the kernel has no opinion about
 /// either, and a host that wants a different span does not need this module.
@@ -349,6 +357,17 @@ pub enum SelectionError {
     EmptySummary,
     /// The summary is the text it was meant to replace.
     SummaryIsSourceText,
+    /// A rollup named fewer than two blocks. One block is not a level.
+    RollupTooSmall,
+    /// A block the rollup named is gone: retired, carried into another epoch, or
+    /// covering different material than when the rollup was picked.
+    RollupMoved { block: BlockId },
+    /// The children do not cover one unbroken stretch of the history.
+    RollupNotContiguous { block: BlockId },
+    /// Strict ascent has run out: the deepest child already sits at the top of the
+    /// scale, so no level above it exists. The kernel would accept a tie here; the
+    /// policy does not make one.
+    TierExhausted,
 }
 
 impl std::fmt::Display for SelectionError {
@@ -362,6 +381,16 @@ impl std::fmt::Display for SelectionError {
             }
             SelectionError::EmptySummary => write!(f, "summary is empty"),
             SelectionError::SummaryIsSourceText => write!(f, "summary is identical to its source text"),
+            SelectionError::RollupTooSmall => write!(f, "a rollup needs at least two children"),
+            SelectionError::RollupMoved { block } => {
+                write!(f, "block {} is not the block this rollup was picked from", block.0)
+            }
+            SelectionError::RollupNotContiguous { block } => {
+                write!(f, "block {} does not continue the stretch the rollup covers", block.0)
+            }
+            SelectionError::TierExhausted => {
+                write!(f, "the children are already at the top of the tier scale")
+            }
             SelectionError::Stale(why) => match why {
                 SelectionStaleness::ViewDropped(view) => write!(f, "render view {} is gone", view.0),
                 SelectionStaleness::EpochMoved { planned, found } => {
@@ -648,4 +677,214 @@ fn whole_groups(index: &RunIndex<'_>, span: &[Message], first: usize, last: usiz
         None => true,
         Some(group) => matches!(index.groups.get(&group), Some(&(glo, ghi)) if glo >= first && ghi <= last),
     })
+}
+
+// ---------------------------------------------------------------------------
+// rollups: one block over blocks that already exist
+// ---------------------------------------------------------------------------
+
+/// How much a rollup may consume at once.
+///
+/// One field, because the host knows its own budget and this module does not. A
+/// cap of one can never make a rollup — two children are the smallest that can —
+/// which is a legitimate way to switch the policy off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollupPolicy {
+    /// Blocks a single rollup may consume. The scan stops at the cap and leaves
+    /// the rest for the next call, so a host that wants a wider fan-in raises it
+    /// rather than waiting for the policy to grow one on its own.
+    pub max_children: usize,
+}
+
+impl Default for RollupPolicy {
+    fn default() -> Self {
+        RollupPolicy { max_children: 2 }
+    }
+}
+
+/// One level up: a block that consumes blocks instead of messages.
+///
+/// The children are named in history order and their material is contiguous, so
+/// the block this describes replaces one unbroken stretch of the history. The
+/// covered messages are only a record of what the children already hold; the
+/// kernel moves their coverage up when the children are consumed, so the plan
+/// carries them and restates nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rollup {
+    /// The blocks to consume, in history order.
+    pub children: Vec<BlockId>,
+    /// The messages those blocks cover, in history order.
+    pub covered: Vec<MsgId>,
+    /// One tier above the deepest child, as `tiers::for_children_checked` says.
+    pub tier: u8,
+}
+
+impl Rollup {
+    /// Turn the rollup into the one-op proposal that consumes its children.
+    ///
+    /// The kernel is the authority; what this checks is that the rollup still
+    /// describes the state it was picked from. A child that was consumed, folded
+    /// away, carried into a new epoch or that no longer covers the same messages is
+    /// refused here rather than planned against — the kernel would refuse most of
+    /// those too, but it cannot see that a child now covers *different* material
+    /// when the proposal carries instead of restating.
+    ///
+    /// The tier is recomputed from the live children and never taken from
+    /// `self.tier`: a hand-built `Rollup` cannot skip a level, and running out of
+    /// scale is [`SelectionError::TierExhausted`] rather than a legal `u8::MAX` tie.
+    pub fn proposal(
+        &self,
+        kernel: &Kernel,
+        history: &History,
+        id: ProposalId,
+        base_view: ViewId,
+        summary: &str,
+    ) -> Result<ProposalDef, SelectionError> {
+        if self.children.len() < 2 {
+            return Err(SelectionError::RollupTooSmall);
+        }
+        let mut tiers_of_children = Vec::with_capacity(self.children.len());
+        let mut expected = 0usize;
+        let mut previous: Option<usize> = None;
+        for child in &self.children {
+            let Some(block) = kernel.state().blocks.get(child) else {
+                return Err(SelectionError::RollupMoved { block: *child });
+            };
+            if !block.is_active() || block.epoch != kernel.state().epoch {
+                return Err(SelectionError::RollupMoved { block: *child });
+            }
+            let (first, last) = covered_extent(kernel, history, *child)
+                .ok_or(SelectionError::RollupMoved { block: *child })?;
+            if let Some(previous) = previous {
+                if first != previous + 1 {
+                    return Err(SelectionError::RollupNotContiguous { block: *child });
+                }
+            }
+            previous = Some(last);
+            tiers_of_children.push(block.tier);
+            // The material moved up when the child was made; the record has to
+            // match it, or this rollup describes a state that is not here.
+            for message in &history.items()[first..=last] {
+                match self.covered.get(expected) {
+                    Some(msg) if *msg == message.id => expected += 1,
+                    _ => return Err(SelectionError::RollupMoved { block: *child }),
+                }
+            }
+        }
+        if expected != self.covered.len() {
+            let block = self.children.first().copied().ok_or(SelectionError::RollupTooSmall)?;
+            return Err(SelectionError::RollupMoved { block });
+        }
+        let tier = tiers::for_children_checked(&tiers_of_children).ok_or(SelectionError::TierExhausted)?;
+        let joined = self
+            .covered
+            .iter()
+            .filter_map(|id| history.items().iter().find(|m| m.id == *id))
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        match fold::summary_refusal(summary, &joined) {
+            None => {}
+            Some(SummaryRefusal::Empty) => return Err(SelectionError::EmptySummary),
+            Some(SummaryRefusal::IsSourceText) => return Err(SelectionError::SummaryIsSourceText),
+        }
+        let dispositions = history.items().iter().map(|m| Disposition::carry(m.id)).collect();
+        Ok(ProposalDef {
+            id,
+            base_view,
+            ops: vec![Op::Fold {
+                sources: Vec::new(),
+                children: self.children.clone(),
+                summary: summary.to_string(),
+                tier,
+            }],
+            dispositions,
+        })
+    }
+}
+
+/// The first rollup the state allows, if any.
+///
+/// One ordered pass over the live blocks: each is measured by the messages it
+/// still covers, the pass groups blocks whose material is adjacent, and the first
+/// group of two or more becomes the rollup. Nothing is planned deeper than one
+/// level — the host calls this again after the commit, so a second level sees the
+/// block this one made.
+///
+/// Adjacency is required, although the kernel accepts non-adjacent children. It
+/// accepts them because it cannot know better: a rollup of messages one to two and
+/// five to six commits with covers `[1, 2, 5, 6]` and renders one summary whose
+/// span still holds the loose messages three and four. Such a block claims a
+/// stretch it does not own, so the policy does not make one.
+pub fn rollup(kernel: &Kernel, history: &History, policy: &RollupPolicy) -> Option<Rollup> {
+    let mut rows: Vec<(BlockId, u8, usize, usize)> = Vec::new();
+    for (id, block) in &kernel.state().blocks {
+        if !block.is_active() {
+            continue;
+        }
+        // A block whose material is not one unbroken stretch cannot be grouped
+        // honestly, and a restored block covers nothing at all.
+        if let Some((first, last)) = covered_extent(kernel, history, *id) {
+            rows.push((*id, block.tier, first, last));
+        }
+    }
+    rows.sort_by_key(|row| (row.2, row.0.0));
+
+    let mut group: Vec<(BlockId, u8, usize, usize)> = Vec::new();
+    for row in rows {
+        let adjacent = group.last().is_some_and(|last| row.2 == last.3 + 1);
+        if !group.is_empty() && (!adjacent || group.len() == policy.max_children) {
+            if group.len() >= 2 {
+                return build_rollup(history, &group);
+            }
+            group.clear();
+        }
+        group.push(row);
+        if group.len() >= 2 && group.len() == policy.max_children {
+            return build_rollup(history, &group);
+        }
+    }
+    if group.len() >= 2 {
+        build_rollup(history, &group)
+    } else {
+        None
+    }
+}
+
+fn build_rollup(history: &History, group: &[(BlockId, u8, usize, usize)]) -> Option<Rollup> {
+    let tiers_of_children: Vec<u8> = group.iter().map(|row| row.1).collect();
+    let tier = tiers::for_children_checked(&tiers_of_children)?;
+    let children = group.iter().map(|row| row.0).collect();
+    let mut covered = Vec::new();
+    for row in group {
+        covered.extend(history.items()[row.2..=row.3].iter().map(|m| m.id));
+    }
+    Some(Rollup { children, covered, tier })
+}
+
+/// Where a block's material starts and ends in the history, when it covers one
+/// unbroken stretch of it.
+///
+/// Read from the accounting, not from the block's declared sources: after a rollup
+/// the coverage moved up and the child's own source list no longer describes what
+/// it stands for. `None` means the block covers nothing — a restored block, or one
+/// whose material has already moved — or covers a stretch with holes in it, which
+/// nothing may group.
+fn covered_extent(kernel: &Kernel, history: &History, block: BlockId) -> Option<(usize, usize)> {
+    let mut first = None;
+    let mut last = None;
+    let mut covered = 0usize;
+    for (at, message) in history.items().iter().enumerate() {
+        if matches!(kernel.state().accounting.get(&message.id), Some(a) if a.cover == Some(block)) {
+            first.get_or_insert(at);
+            last = Some(at);
+            covered += 1;
+        }
+    }
+    let (first, last) = (first?, last?);
+    if covered == last - first + 1 {
+        Some((first, last))
+    } else {
+        None
+    }
 }

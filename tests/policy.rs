@@ -8,10 +8,12 @@ use acp_txn::budget;
 use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
 use acp_txn::kernel::{
-    AcceptOutcome, Accounted, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef, RangeError,
-    RangePoint, Rendered, RenderSlot,
+    AcceptOutcome, Accounted, BlockStatus, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef,
+    RangeError, RangePoint, Rendered, RenderSlot, Retirement,
 };
-use acp_txn::selection::{select, SelectionError, SelectionPolicy, SelectionStaleness};
+use acp_txn::selection::{
+    rollup, select, Rollup, RollupPolicy, SelectionError, SelectionPolicy, SelectionStaleness,
+};
 use acp_txn::tiers;
 use acp_txn::{BlockId, GroupId, MsgId, ProposalId, ViewId};
 
@@ -1036,4 +1038,291 @@ fn the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again() {
         Some(Accounted { retain: false, cover: Some(BlockId(1)), omit: None }),
         "the accepted plan covers the message the earlier commit dropped"
     );
+}
+
+// ---------------------------------------------------------------------------
+// rollups: one level over blocks that already exist
+// ---------------------------------------------------------------------------
+
+/// Fold a stretch into a block and carry everything else, so a fixture can hold
+/// several blocks at once. `commit_range` restates the other messages as retained,
+/// which silently drops the coverage of any block that was already there.
+fn commit_block(host: &mut Host, h: &History, proposal: u64, start: usize, end: usize, summary: &str) -> BlockId {
+    commit_block_at_tier(host, h, proposal, start, end, summary, tiers::SUMMARY)
+}
+
+fn commit_block_at_tier(
+    host: &mut Host,
+    h: &History,
+    proposal: u64,
+    start: usize,
+    end: usize,
+    summary: &str,
+    tier: u8,
+) -> BlockId {
+    let base = host.kernel.issue_view(h).expect("base view");
+    let mut op = range_op(host.kernel.view(base).expect("view"), start, end, summary);
+    match &mut op {
+        Op::FoldRange { tier: chosen, .. } => *chosen = tier,
+        other => panic!("expected a range fold, got {other:?}"),
+    }
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(at, m)| if at >= start && at <= end { Disposition::cover(m.id, 0) } else { Disposition::carry(m.id) })
+        .collect();
+    let p = host.kernel.prepare(h, def(proposal, base, vec![op], dispositions)).expect("prepared");
+    match host.kernel.accept(h, &p).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+fn status_of(host: &Host, block: BlockId) -> BlockStatus {
+    host.kernel.state().blocks.get(&block).expect("a live block").status
+}
+
+fn cover_of(host: &Host, msg: MsgId) -> Option<BlockId> {
+    host.kernel.state().accounting.get(&msg).and_then(|a| a.cover)
+}
+
+/// Two blocks over adjacent material become one block one level above them, and the
+/// kernel retires both children and moves their coverage up to the new block.
+#[test]
+fn an_adjacent_pair_of_blocks_rolls_up() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+    assert_eq!((first, second), (BlockId(1), BlockId(2)));
+
+    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a rollup");
+    assert_eq!(picked.children, vec![BlockId(1), BlockId(2)]);
+    assert_eq!(picked.covered, vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)]);
+    assert_eq!(picked.tier, tiers::deeper(tiers::SUMMARY), "one level above the children");
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = picked
+        .proposal(&host.kernel, &h, ProposalId(3), base, "the first four messages")
+        .expect("proposal");
+    let accepted = host.kernel.prepare(&h, p).expect("prepared");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &accepted).expect("accepted") else {
+        panic!("expected a commit");
+    };
+    assert_eq!(blocks, vec![BlockId(3)], "the rollup is one op and one block");
+    assert_eq!(
+        status_of(&host, BlockId(1)),
+        BlockStatus::Retired(Retirement::Consumed(BlockId(3))),
+        "the first child is consumed by the block that stands for it"
+    );
+    assert_eq!(
+        status_of(&host, BlockId(2)),
+        BlockStatus::Retired(Retirement::Consumed(BlockId(3))),
+        "the second child is consumed too"
+    );
+    for msg in 1..=4 {
+        assert_eq!(
+            cover_of(&host, MsgId(msg)),
+            Some(BlockId(3)),
+            "the coverage of message {} moved up to the rollup",
+            msg
+        );
+    }
+}
+
+/// A rollup asks for the level its children justify, and a second level is a second
+/// call after the first commit — the policy never plans two levels at once.
+#[test]
+fn a_rollup_asks_for_the_level_its_children_justify() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+
+    let first_level = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a rollup");
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = first_level
+        .proposal(&host.kernel, &h, ProposalId(3), base, "the first four messages")
+        .expect("proposal");
+    let prepared = host.kernel.prepare(&h, p).expect("prepared");
+    assert!(matches!(
+        host.kernel.accept(&h, &prepared).expect("accepted"),
+        AcceptOutcome::Committed { .. }
+    ));
+    let rolled = BlockId(3);
+
+    let tail = commit_block(&mut host, &h, 4, 4, 5, "messages five and six");
+    let second_level = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a second rollup");
+    assert_eq!(second_level.children, vec![rolled, tail]);
+    assert_eq!(
+        second_level.tier,
+        tiers::deeper(tiers::ROLLUP),
+        "one above the deepest child, which is the rollup under it"
+    );
+}
+
+/// At the top of the scale no level above exists: the kernel would accept a tie, the
+/// policy does not ask for one.
+#[test]
+fn a_rollup_at_the_top_of_the_scale_is_refused() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let top = commit_block_at_tier(&mut host, &h, 1, 0, 1, "at the top", u8::MAX);
+    let next = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+
+    assert_eq!(
+        rollup(&host.kernel, &h, &RollupPolicy::default()),
+        None,
+        "no level exists above u8::MAX, so nothing is picked"
+    );
+    let hand_built = Rollup {
+        children: vec![top, next],
+        covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+        tier: tiers::ROLLUP,
+    };
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        hand_built
+            .proposal(&host.kernel, &h, ProposalId(3), base, "all four")
+            .unwrap_err(),
+        SelectionError::TierExhausted,
+        "the tier is recomputed from the children, never taken from the rollup"
+    );
+}
+
+/// A child that is gone is refused before anything is planned: missing, unfolded, or
+/// covering material it no longer stands for.
+#[test]
+fn a_rollup_over_a_block_that_is_gone_is_refused() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+
+    let missing = Rollup {
+        children: vec![first, BlockId(99)],
+        covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+        tier: tiers::ROLLUP,
+    };
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        missing
+            .proposal(&host.kernel, &h, ProposalId(3), base, "all four")
+            .unwrap_err(),
+        SelectionError::RollupMoved { block: BlockId(99) },
+        "a block the kernel does not hold cannot be consumed"
+    );
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let unfold = Op::Unfold { block: host.kernel.block_ref(second).expect("live block") };
+    let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::carry(m.id)).collect();
+    let p = host.kernel.prepare(&h, def(3, base, vec![unfold], dispositions)).expect("prepared");
+    assert!(matches!(
+        host.kernel.accept(&h, &p).expect("accepted"),
+        AcceptOutcome::Committed { .. }
+    ));
+    assert_eq!(status_of(&host, second), BlockStatus::Retired(Retirement::Unfolded));
+
+    let retired = Rollup {
+        children: vec![first, second],
+        covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+        tier: tiers::ROLLUP,
+    };
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        retired
+            .proposal(&host.kernel, &h, ProposalId(4), base, "all four")
+            .unwrap_err(),
+        SelectionError::RollupMoved { block: second },
+        "an unfolded child is not a child any more"
+    );
+}
+
+/// Children two blocks apart are refused by the policy, although the kernel accepts
+/// them — see `the_kernel_still_accepts_a_rollup_the_policy_would_refuse`.
+#[test]
+fn a_rollup_over_non_adjacent_blocks_is_refused() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    let second = commit_block(&mut host, &h, 2, 4, 5, "messages five and six");
+    assert_eq!(rollup(&host.kernel, &h, &RollupPolicy::default()), None, "nothing adjacent to pair up");
+
+    let spanned = Rollup {
+        children: vec![first, second],
+        covered: vec![MsgId(1), MsgId(2), MsgId(5), MsgId(6)],
+        tier: tiers::ROLLUP,
+    };
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        spanned
+            .proposal(&host.kernel, &h, ProposalId(3), base, "two ends")
+            .unwrap_err(),
+        SelectionError::RollupNotContiguous { block: second },
+        "the second child does not continue the stretch the first one ends"
+    );
+}
+
+/// Characterisation, not endorsement: the kernel accepts a rollup over non-adjacent
+/// children, and the block it makes claims a stretch it does not own — messages one
+/// and two with five and six covered, three and four still loose inside its span.
+/// The policy refuses to make one; the kernel does not refuse to accept one.
+#[test]
+fn the_kernel_still_accepts_a_rollup_the_policy_would_refuse() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    let second = commit_block(&mut host, &h, 2, 4, 5, "messages five and six");
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let op = Op::Fold {
+        sources: Vec::new(),
+        children: vec![first, second],
+        summary: "two ends".to_string(),
+        tier: tiers::ROLLUP,
+    };
+    let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::carry(m.id)).collect();
+    let p = host
+        .kernel
+        .prepare(&h, def(3, base, vec![op], dispositions))
+        .expect("the kernel accepts non-adjacent children");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else {
+        panic!("expected a commit");
+    };
+    assert_eq!(blocks, vec![BlockId(3)], "observed kernel behaviour: the rollup commits");
+    assert_eq!(
+        [
+            cover_of(&host, MsgId(1)),
+            cover_of(&host, MsgId(2)),
+            cover_of(&host, MsgId(5)),
+            cover_of(&host, MsgId(6)),
+        ],
+        [Some(BlockId(3)); 4],
+        "observed kernel behaviour: the children's coverage moved up"
+    );
+    assert_eq!(
+        (cover_of(&host, MsgId(3)), cover_of(&host, MsgId(4))),
+        (None, None),
+        "observed kernel behaviour: messages three and four stay loose inside the span the block now renders"
+    );
+}
+
+/// The fan-in cap bounds one rollup; the rest of the stretch is left for the next
+/// call, so a wider cap is a decision the host makes, not one the policy drifts into.
+#[test]
+fn a_rollup_respects_the_fan_in_cap() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+    commit_block(&mut host, &h, 3, 4, 5, "messages five and six");
+
+    let capped = rollup(&host.kernel, &h, &RollupPolicy { max_children: 2 }).expect("a rollup");
+    assert_eq!(capped.children.len(), 2, "a cap of two consumes two");
+    assert_eq!(capped.children, vec![BlockId(1), BlockId(2)]);
+
+    let wider = rollup(&host.kernel, &h, &RollupPolicy { max_children: 3 }).expect("a rollup");
+    assert_eq!(wider.children, vec![BlockId(1), BlockId(2), BlockId(3)]);
+    assert_eq!(wider.covered.len(), 6, "three children cover six messages");
 }

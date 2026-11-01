@@ -167,3 +167,9 @@ and `the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again ... ok
   windows; no measurement was taken because the change adds one pass over messages the
   window has just read.
 - Independent delta review of this snapshot is still owed.
+
+## Follow-on: the rollup slice
+
+The next slice builds on this one: `docs/evidence/2026-11-01-ct104-selection-rollup.md` adds a
+`rollup` policy that consumes existing blocks as explicit children, with the same split between
+policy and kernel (the kernel accepts non-adjacent children; the policy refuses to propose them).

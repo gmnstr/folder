@@ -62,7 +62,7 @@ refusal — every retry drops messages, none adds them.
 | --- | --- | --- |
 | the last `keep_recent` **slots** are never proposed | they are the context the model is still working with | — |
 | the span is a stretch of the **history**, not a run of slots | endpoints are order tokens, and every message between them belongs to the span | `RangeError::NotContiguous` |
-| a summary slot ends a run | a span cannot carry a block, and rollups are not produced here | `RangeError::UnnamedBlockInSpan` |
+| a summary slot ends a run | a span cannot carry a block (`rollup()`, below, is the separate path that folds blocks) | `RangeError::UnnamedBlockInSpan` |
 | every member of every group it touches lies inside it, at both edges | a group is indivisible | `RangeError::BoundarySplitsGroup` |
 | no message in the span already carries an accepted cover | coverage would be spent twice | `RangeError::OverlapsCommitted` |
 | no live block lies wholly inside the span | a restored block still stands even though no accounting entry points at it | `RangeError::UnnamedBlockInSpan` |
@@ -147,6 +147,15 @@ Four things are true at once here, and they are easy to conflate:
    (`a_commit_that_omitted_selected_material_is_refused_before_planning`). A pinned message is
    named the same way rather than discovered at `prepare`
    (`a_commit_that_pinned_selected_material_is_named_before_the_kernel_is_asked`).
+
+   The guarantee is `proposal`, not `prepare`. A caller that builds a plan by hand — or
+   skips `Selection::proposal` and goes straight to `prepare` — can commit the resurrection
+   of an omitted message, because the omission moves no fence: the epoch stays, the history
+   revision stays, and a plain cover over dropped material is not an overlap. Nothing below
+   the policy refuses it
+   (`the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again`); the advisory
+   API's promise is that it never hands out such a plan, not that the kernel would refuse
+   one.
 4. **A kernel revision alone is not staleness.** An independent commit may land between
    `select` and `prepare` without touching the span, and refusing that case would forbid
    exactly the independent-block work this layer exists to allow. `Selection` therefore
@@ -194,13 +203,37 @@ the retry loop can evaluate, and duplicating a rule that the kernel also enforce
 than a selection that proposes spans the kernel then refuses — the kernel stays the acceptance
 authority in every case.
 
-## Tiers and children
+## Tiers, children and rollups
 
-A span over messages proposes `tiers::SUMMARY`. Hierarchical selection — children,
-rollups, tier progression — is not produced here. The kernel already validates a declared
-child list and enforces tier non-descent for proposals that supply one; this module simply
-declares no children. `SelectionPolicy` and `SelectedSpan` stay open to a children field
-in a later slice without changing `select`'s contract.
+A span over messages proposes `tiers::SUMMARY`. A `Rollup` proposes one level above its
+deepest child. The two are different jobs: the span is *selection* — it reads the projection,
+decides what is worth summarising next, and declares no children; the rollup is *hierarchy* —
+it consumes blocks that already exist, declares them as children and no new material.
+
+`rollup(&kernel, &history, &RollupPolicy { max_children })` answers with one candidate or
+`None`. It walks the live blocks once in history order, groups the ones whose material is
+adjacent, stops a group at `max_children`, and asks `tiers::for_children_checked` for the
+level above the deepest child. `Rollup::proposal` re-checks the candidate against the kernel
+it is about to be prepared against — every child still active, still in this epoch, still
+covering the stretch the rollup saw — then emits one `Op::Fold { sources: vec![], children,
+summary, tier }` with `Disposition::carry` for every message. The tier is never taken from the
+`Rollup`: it is recomputed from the children, and a group already at `u8::MAX` is
+`SelectionError::TierExhausted` rather than a tie (`a_rollup_at_the_top_of_the_scale_is_refused`).
+Carrying is enough because consuming a child moves its coverage up to the parent — the plan
+restates no message at all.
+
+Children must be **adjacent in the history**, with no loose message between one child's stretch
+and the next. The kernel does not require that: a rollup over messages one–two and five–six
+commits, and the block it makes renders a span containing messages three and four while
+covering neither (`the_kernel_still_accepts_a_rollup_the_policy_would_refuse`, measured on CT
+104). A summary that stands for a stretch it does not own is exactly the shape this layer
+exists to avoid, so the policy refuses to build one (`a_rollup_over_non_adjacent_blocks_is_refused`)
+and leaves such a plan to a caller who writes it by hand.
+
+One call, one level. Deeper rollups are the host's: commit this block, call `rollup` again, and
+the new block is a child the next call can see (`a_rollup_asks_for_the_level_its_children_justify`).
+There is no tree planner here, and the window search above is not reused — a rollup reads the
+accounting, not the projection.
 
 ## Non-claims
 
