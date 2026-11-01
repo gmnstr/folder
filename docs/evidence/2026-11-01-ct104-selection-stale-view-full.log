@@ -1,0 +1,45 @@
+hostfile_replace_entries: mkstemp: Read-only file system
+     Running unittests src/lib.rs (target/debug/deps/acp_txn-a082ab3465c0b49a)
+running 92 tests
+test result: ok. 92 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+     Running unittests src/bin/acp-fold-demo.rs (target/debug/deps/acp_fold_demo-ec5f70585113d8d2)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/acp-lifecycle-demo.rs (target/debug/deps/acp_lifecycle_demo-1397382f33d270ca)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/conformance.rs (target/debug/deps/conformance-6fd4acf966fa3348)
+running 67 tests
+test result: ok. 67 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/durable.rs (target/debug/deps/durable-6592a889573c16c9)
+running 51 tests
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.98s
+     Running tests/durable_crash.rs (target/debug/deps/durable_crash-40d5ee45b0c28c6c)
+running 2 tests
+running 1 test
+running 1 test
+running 1 test
+running 1 test
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running tests/findings.rs (target/debug/deps/findings-1f0e95e9b78deb62)
+running 12 tests
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/lifecycle.rs (target/debug/deps/lifecycle-aaf79e64eb8af067)
+running 30 tests
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/policy.rs (target/debug/deps/policy-f2099fa9d68ed8dc)
+running 29 tests
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+     Running tests/projection_cost.rs (target/debug/deps/projection_cost-ef7653e900906c5d)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running tests/slice.rs (target/debug/deps/slice-c491a36ac6d3f49b)
+running 29 tests
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/tail_memory.rs (target/debug/deps/tail_memory-6eaac9fe9ef16200)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+   Doc-tests acp_txn
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+EXIT 0

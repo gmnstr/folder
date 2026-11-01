@@ -4,6 +4,10 @@ Date: 2026-11-01. Host: CT 104 `h1-runner` (reached through `pct exec 104` on th
 lab host `10.250.250.6`). Nothing was committed or pushed; the worktree is left dirty for
 review.
 
+This file records the state of `0f51792`. The freshness, source-structure and starvation
+work that follows it is in `2026-11-01-ct104-selection-freshness.md`, which renames two of the
+tests listed under "Discrimination" here and changes which of them refuses first.
+
 ## What was added
 
 One library module and one test target. No kernel rule, no contract file and no committed

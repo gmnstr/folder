@@ -8,7 +8,7 @@ use crate::{
     BlockId, CommitRev, Epoch, GroupId, HistoryRev, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId,
 };
 
-mod fold;
+pub(crate) mod fold;
 
 pub use fold::{FoldRange, RangeError, RangePoint, RenderSlot, RenderView, Rendered};
 
@@ -758,7 +758,18 @@ impl Kernel {
                 }
             });
         }
-        let view = RenderView { id, store: self.store, incarnation: self.incarnation, epoch, history_rev: self.state.history_rev, slots };
+        let view = RenderView {
+            id,
+            store: self.store,
+            incarnation: self.incarnation,
+            epoch,
+            // The revision the slots were just rendered from, not the revision the
+            // kernel last accepted: an appended history renders correctly and the
+            // view must describe itself accurately, or a caller holding the newest
+            // history would be told its own view is stale.
+            history_rev: history.rev(),
+            slots,
+        };
         self.state.next_view += 1;
         self.state.rendered.insert(id, view.clone());
         Ok(view)
@@ -1109,7 +1120,7 @@ impl Kernel {
 
     /// What is accepted for this message now. Nothing accepted means retained,
     /// which is what a pristine projection does anyway.
-    fn accepted(&self, msg: MsgId) -> Accounted {
+    pub(crate) fn accepted(&self, msg: MsgId) -> Accounted {
         self.state.accounting.get(&msg).copied().unwrap_or(Accounted { retain: true, cover: None, omit: None })
     }
 

@@ -486,17 +486,35 @@ fn check_range_coverage(
     Ok(())
 }
 
+/// The two ways a caller-supplied summary is not a summary: empty after trimming,
+/// or the source text copied through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SummaryRefusal {
+    Empty,
+    IsSourceText,
+}
+
 /// A caller-supplied summary must be a summary: non-empty after trimming, and not
 /// the source text copied through. Both spellings ask the same question, so they
-/// share one answer.
-pub(crate) fn check_summary(oi: usize, summary: &str, joined: &str) -> Result<(), Fault> {
+/// share one answer — and the answer lives here, once, so a caller that wants to
+/// refuse a blank summary early asks this function instead of restating the rule.
+pub(crate) fn summary_refusal(summary: &str, joined: &str) -> Option<SummaryRefusal> {
     if summary.trim().is_empty() {
-        return Err(Fault::Range { op: oi, err: RangeError::EmptySummary });
+        return Some(SummaryRefusal::Empty);
     }
     if summary.trim() == joined.trim() {
-        return Err(Fault::Range { op: oi, err: RangeError::SummaryIsSourceText });
+        return Some(SummaryRefusal::IsSourceText);
     }
-    Ok(())
+    None
+}
+
+pub(crate) fn check_summary(oi: usize, summary: &str, joined: &str) -> Result<(), Fault> {
+    let err = match summary_refusal(summary, joined) {
+        None => return Ok(()),
+        Some(SummaryRefusal::Empty) => RangeError::EmptySummary,
+        Some(SummaryRefusal::IsSourceText) => RangeError::SummaryIsSourceText,
+    };
+    Err(Fault::Range { op: oi, err })
 }
 
 fn check_range_summary(oi: usize, summary: &str, span: &[&Message]) -> Result<(), Fault> {

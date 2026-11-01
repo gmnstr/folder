@@ -16,19 +16,29 @@
 //! span can always express it as a `ProposalDef` of its own; nothing here is
 //! mandatory.
 //!
-//! **A plan is bound to a view and a revision, and the caller must check the
-//! binding.** A `Selection` records the render view it was planned from, that
-//! view's epoch and history revision, and the messages the plan reasons about.
-//! [`Selection::staleness`] reports the first of those that moved. The kernel
-//! never sees the render view — `ProposalDef::base_view` names a
+//! **A plan is bound to a view, a revision and the accounting it read, and the
+//! binding is checked on the way out.** A `Selection` records the render view it
+//! was planned from, that view's epoch and history revision, every message the
+//! plan reasons about, and the accepted disposition of every message it proposes.
+//! [`Selection::staleness`] reports the first of those that moved, including a
+//! message whose accounting changed underneath the span
+//! ([`SelectionStaleness::MaterialMoved`]), and [`Selection::proposal`] runs the
+//! same check before it builds anything — a host cannot reach a plan without it.
+//! The kernel never sees the render view — `ProposalDef::base_view` names a
 //! [`View`](crate::kernel::View), and a render-view id is rejected there with
-//! `Defect::UnknownBaseView` — so this binding is advice to the caller, not a
-//! fence the kernel enforces. A plan is deliberately *not* bound to a kernel
-//! revision: an independent commit that lands between planning and `prepare`
-//! leaves the span intact, and refusing it would forbid exactly the
-//! independent-block work this layer exists to allow. What the kernel does
-//! enforce is independent and stronger: a `ProposalDef` assembled from a stale
-//! selection fails `prepare`/`accept` through the ordinary path (`StaleHistory`,
+//! `Defect::UnknownBaseView` — so the view binding is advice to the kernel rather
+//! than a fence it enforces. The accounting binding is the part that closes the
+//! gap `prepare` leaves open: `prepare` revalidates every structural rule, but it
+//! cannot notice that a newer commit took a message out of the projection, because
+//! a plain cover over dropped material is not an overlap — it would quietly stand
+//! that message again. Refusing it is the whole point of the check.
+//!
+//! A plan is deliberately *not* bound to a kernel revision: an independent commit
+//! that lands between planning and `prepare` and touches nothing inside the span
+//! leaves the plan usable, and refusing it would forbid exactly the
+//! independent-block work this layer exists to allow. What the kernel enforces on
+//! its own is complementary: a `ProposalDef` assembled from a stale selection
+//! fails `prepare`/`accept` through the ordinary path (`StaleHistory`,
 //! `UnknownBaseView`, or a range/coverage rejection), because `prepare` stamps
 //! the revision that exists now.
 //!
@@ -38,6 +48,13 @@
 //! host supplies a summary; [`Selection::proposal`] takes that summary and refuses
 //! the two shapes the kernel would refuse anyway (blank, or identical to the
 //! source text).
+//!
+//! **The source is structured, not just joined.** `source_text` is the newline join
+//! the kernel compares a summary against, and it is not a boundary record: a message
+//! whose content contains a newline is indistinguishable there from two messages.
+//! [`SelectedSpan::sources`] carries each message's identity, sequence, group and
+//! content instead, so a host can rebuild the span without re-reading the history and
+//! cannot invent or lose a boundary.
 //!
 //! ## What `select` will and will not propose
 //!
@@ -64,11 +81,20 @@
 //!   policy refuses it rather than restating a pin as a plain cover. Restating a
 //!   pin as a pinned cover is deferred. A message that is merely retained without
 //!   any cover is indistinguishable from a never-bound message and is ordinary
-//!   material to summarise.
+//!   material to summarise. Coverage is not the only claim a block makes either: a
+//!   block whose text was restored still stands, and the kernel refuses any span
+//!   that contains it (`RangeError::UnnamedBlockInSpan`). Nothing in the accounting
+//!   points at such a block, so the span is refused here on the block's own extent
+//!   instead.
 //! - **It replaces at least `min_covered` messages**, because a one-message
 //!   summary saves nothing — the same minimum `next_fold` applies.
 //!
-//! No snapping, no widening, no neighbour expansion: a refused span is refused.
+//! No snapping and no widening: a refused candidate is never repaired by pulling
+//! the refused material back in. It is retried shorter, though, so a run that opens
+//! with a pinned message does not swallow the foldable material behind it, and a run
+//! that ends in a group crossing the recent tail does not swallow the material in
+//! front of it — the span simply starts after the first refusal and ends before the
+//! second.
 //!
 //! ## Tiers
 //!
@@ -87,11 +113,12 @@
 
 use crate::budget;
 use crate::history::{History, Message};
+use crate::kernel::fold::{self, SummaryRefusal};
 use crate::kernel::{
-    Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef, RangePoint, RenderSlot, RenderView, State,
+    Accounted, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef, RangePoint, RenderSlot, RenderView, State,
 };
 use crate::tiers;
-use crate::{Epoch, HistoryRev, MsgId, ProposalId, ViewId};
+use crate::{Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId};
 
 /// What to protect. Both fields are preferences: the kernel has no opinion about
 /// either, and a host that wants a different span does not need this module.
@@ -113,6 +140,27 @@ impl Default for SelectionPolicy {
     }
 }
 
+/// One message the span replaces, as the history holds it: its identity, its
+/// position, its group and its content.
+///
+/// [`SelectedSpan::source_text`] joins the same contents with newlines, which is
+/// exactly what the kernel's `SummaryIsSourceText` check compares and is enough to
+/// write a summary from — but it is not a boundary record. A message that contains
+/// a newline is indistinguishable there from two messages. This is the form a host
+/// can rebuild the source from without re-reading the history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceMessage {
+    /// The message's own identity.
+    pub msg: MsgId,
+    /// Its position in the history the span was read from.
+    pub seq: Seq,
+    /// The group it belongs to, if any. A span never carries part of a group, so
+    /// every member of a group named here is also in the span.
+    pub group: Option<GroupId>,
+    /// Exactly the content the render slot carried.
+    pub content: String,
+}
+
 /// One span the policy recommends replacing. It is a proposal, not a reservation:
 /// the refs inside it are the ones the render view showed, and they stop being
 /// valid the moment the history or kernel moves.
@@ -125,11 +173,23 @@ pub struct SelectedSpan {
     /// Messages the span covers, oldest first. Derived from the history between
     /// the endpoints, so it is complete by construction.
     pub covered: Vec<MsgId>,
+    /// The same messages, in the same order, with the content and group membership
+    /// the history holds for each. Structured so a boundary inside a message cannot
+    /// be mistaken for a boundary between messages.
+    pub sources: Vec<SourceMessage>,
+    /// Accepted disposition of each covered message, in `covered` order, as the
+    /// kernel recorded it when the span was planned. Structured rather than a
+    /// digest so a moved entry can be named: which message, what it was, what it
+    /// is. A message the kernel had no disposition for is recorded as retained —
+    /// the pristine default — so a commit that merely restates a retain does not
+    /// invalidate the span.
+    pub accounted: Vec<Accounted>,
     /// The tier the policy selects for this span.
     pub tier: u8,
-    /// The text the span replaces: every covered message's content, in order.
-    /// The host needs it to write a summary, and the kernel's own check compares
-    /// a summary to it.
+    /// The text the span replaces: every covered message's content, in order, joined
+    /// by newlines. This is what a summary is written from and what the kernel's
+    /// `SummaryIsSourceText` check compares, so it must stay exactly this. It is not
+    /// a boundary record — [`Self::sources`] is.
     pub source_text: String,
     /// Estimated tokens the projection stops counting if this span is accepted,
     /// using the estimator named in [`crate::budget`]. An estimate, never a
@@ -160,12 +220,16 @@ impl Selection {
     }
 
     /// Whether the state a `Selection` was planned against is still the state in
-    /// front of the caller. The kernel does not check this; the caller must.
+    /// front of the caller. [`Selection::proposal`] runs this before it builds a
+    /// plan, so the check is not something a caller can forget.
     ///
     /// A kernel revision that moved is *not* staleness: an independent commit may
-    /// land between planning and `prepare` without touching the span. Only a moved
-    /// epoch or a moved history revision — or a view the kernel no longer holds —
-    /// invalidates the span itself.
+    /// land between planning and `prepare` without touching the span. What does
+    /// invalidate the span is a moved epoch, a moved history revision, a view the
+    /// kernel no longer holds, or a message inside the span whose accepted
+    /// disposition is no longer the one the plan restates — a newer commit that
+    /// covered, pinned, dropped or omitted it. Outside the span, nothing is
+    /// compared.
     pub fn staleness(&self, kernel: &Kernel, history: &History) -> SelectionStaleness {
         if kernel.render_view(self.view).is_none() {
             return SelectionStaleness::ViewDropped(self.view);
@@ -175,6 +239,14 @@ impl Selection {
         }
         if history.rev() != self.history_rev {
             return SelectionStaleness::HistoryMoved { planned: self.history_rev, found: history.rev() };
+        }
+        if let Some(span) = &self.span {
+            for (msg, planned) in span.covered.iter().zip(&span.accounted) {
+                let found = kernel.accepted(*msg);
+                if found != *planned {
+                    return SelectionStaleness::MaterialMoved { msg: *msg, planned: *planned, found };
+                }
+            }
         }
         SelectionStaleness::Fresh
     }
@@ -195,19 +267,39 @@ impl Selection {
     /// `prepare` looks the base view up among `View`s only and rejects a
     /// render-view id with `UnknownBaseView`.
     ///
+    /// The selection is re-checked against `kernel` and `history` first, so a plan
+    /// can only be built from a span that still describes the projection in front
+    /// of the caller ([`Selection::staleness`]); anything else is
+    /// [`SelectionError::Stale`] and no plan exists to submit. That check is the
+    /// reason this method needs the kernel: a newer commit that drops a selected
+    /// message is invisible to `prepare`, and only this comparison catches it.
+    ///
     /// The summary is checked for the two shapes the kernel refuses anyway, so a
     /// host learns about a blank summary locally instead of through a failed
     /// acceptance. An empty selection becomes an empty proposal: it commits
     /// nothing and is the caller's signal that no span was worth proposing.
-    pub fn proposal(&self, id: ProposalId, base_view: ViewId, summary: &str) -> Result<ProposalDef, SelectionError> {
+    pub fn proposal(
+        &self,
+        kernel: &Kernel,
+        history: &History,
+        id: ProposalId,
+        base_view: ViewId,
+        summary: &str,
+    ) -> Result<ProposalDef, SelectionError> {
+        let staleness = self.staleness(kernel, history);
+        if !staleness.is_fresh() {
+            return Err(SelectionError::Stale(staleness));
+        }
         let mut ops = Vec::new();
         if let Some(span) = &self.span {
-            let trimmed = summary.trim();
-            if trimmed.is_empty() {
-                return Err(SelectionError::EmptySummary);
-            }
-            if trimmed == span.source_text.trim() {
-                return Err(SelectionError::SummaryIsSourceText);
+            // One rule, one implementation: the kernel decides what a summary is, and
+            // this asks it. Restating "empty after trimming" and "not the source text"
+            // here would be a second spelling free to drift from the first; the only
+            // thing the selector adds is *when* the answer is asked for.
+            match fold::summary_refusal(summary, &span.source_text) {
+                None => {}
+                Some(SummaryRefusal::Empty) => return Err(SelectionError::EmptySummary),
+                Some(SummaryRefusal::IsSourceText) => return Err(SelectionError::SummaryIsSourceText),
             }
             ops.push(Op::FoldRange {
                 range: FoldRange { start: span.start.clone(), end: span.end.clone() },
@@ -228,6 +320,11 @@ pub enum SelectionStaleness {
     ViewDropped(ViewId),
     EpochMoved { planned: Epoch, found: Epoch },
     HistoryMoved { planned: HistoryRev, found: HistoryRev },
+    /// A message inside the span is no longer accounted for the way the plan
+    /// restates it: a newer commit covered it, pinned it, dropped it or omitted it.
+    /// `planned` is what the selection recorded, `found` what the kernel accepts
+    /// now.
+    MaterialMoved { msg: MsgId, planned: Accounted, found: Accounted },
     Fresh,
 }
 
@@ -245,6 +342,9 @@ pub enum SelectionError {
     StaleView { view: Epoch, history: Epoch },
     /// The render view rendered an earlier revision than the history holds.
     StaleRevision { view: HistoryRev, history: HistoryRev },
+    /// The selection no longer describes the kernel and history it was handed —
+    /// see [`SelectionStaleness`] for which part moved.
+    Stale(SelectionStaleness),
     /// The summary is blank after trimming.
     EmptySummary,
     /// The summary is the text it was meant to replace.
@@ -262,6 +362,23 @@ impl std::fmt::Display for SelectionError {
             }
             SelectionError::EmptySummary => write!(f, "summary is empty"),
             SelectionError::SummaryIsSourceText => write!(f, "summary is identical to its source text"),
+            SelectionError::Stale(why) => match why {
+                SelectionStaleness::ViewDropped(view) => write!(f, "render view {} is gone", view.0),
+                SelectionStaleness::EpochMoved { planned, found } => {
+                    write!(f, "the history moved from epoch {} to epoch {} since the selection", planned.0, found.0)
+                }
+                SelectionStaleness::HistoryMoved { planned, found } => write!(
+                    f,
+                    "the history moved from revision {} to revision {} since the selection",
+                    planned.0, found.0
+                ),
+                SelectionStaleness::MaterialMoved { msg, planned, found } => write!(
+                    f,
+                    "message {} was accounted {:?} when selected and is accounted {:?} now",
+                    msg.0, planned, found
+                ),
+                SelectionStaleness::Fresh => write!(f, "the selection is fresh"),
+            },
         }
     }
 }
@@ -283,7 +400,7 @@ pub fn select(
     if view.history_rev != history.rev() {
         return Err(SelectionError::StaleRevision { view: view.history_rev, history: history.rev() });
     }
-    let ctx = Ctx { history, state: kernel.state(), policy };
+    let ctx = Ctx { kernel, history, state: kernel.state(), policy };
     let end = view.slots.len().saturating_sub(policy.keep_recent);
     let mut run: Vec<&RenderSlot> = Vec::new();
     let mut span: Option<SelectedSpan> = None;
@@ -293,7 +410,7 @@ pub fn select(
             // A summary slot ends the run: a span may not carry a block, and the
             // next run starts on the far side of it.
             RenderSlot::Summary { .. } => {
-                span = candidate(&ctx, &run);
+                span = run_candidate(&ctx, &run);
                 run.clear();
                 if span.is_some() {
                     break;
@@ -302,7 +419,7 @@ pub fn select(
         }
     }
     if span.is_none() {
-        span = candidate(&ctx, &run);
+        span = run_candidate(&ctx, &run);
     }
     Ok(Selection {
         view: view.id,
@@ -314,35 +431,158 @@ pub fn select(
 }
 
 struct Ctx<'a> {
+    kernel: &'a Kernel,
     history: &'a History,
     state: &'a State,
     policy: &'a SelectionPolicy,
 }
 
+/// Try the run as a span, and if it is refused, try shorter spans inside it.
+///
+/// A refusal is local: a pinned message at the start of a run says nothing about
+/// the material behind it, a group that crosses the recent tail says nothing about
+/// the material in front of it, and a refusal at both ends says nothing about what
+/// sits between them. Shrinking from one end only would starve the material behind
+/// a refusal at the head, and shrinking from both ends one drop at a time would
+/// still miss a segment that is bounded by obstacles on both sides — the run
+/// `[pinned, a, b, c, cut-group]` has no legal prefix and no legal suffix, but
+/// `[a, b, c]` is a perfectly good span.
+///
+/// So every contiguous window is tried, longest first and then leftmost first. The
+/// first one that holds is the answer; nothing else about the run changes.
+/// Dropping is the only repair. A span is never widened to absorb a refusal: the
+/// refused material stays where it is, outside the span, and the kernel restates it
+/// as it stands.
+///
+/// The run is located in the history once, before any window is tried, so trying a
+/// window costs the window and not the history. The window count is quadratic in the
+/// run either way; what the index removes is the history behind each of them. A
+/// window that survives the contiguity check is then read once — its own messages for
+/// groups, coverage and the summary, plus a scan of the live blocks — so a run that
+/// yields no span and whose every window passes that check is cubic in its length and
+/// pays one scan of the blocks per window. That is the price of a local refusal, paid
+/// deliberately: the alternative is a rule that snaps.
+fn run_candidate(ctx: &Ctx<'_>, run: &[&RenderSlot]) -> Option<SelectedSpan> {
+    let shortest = ctx.policy.min_covered.max(1);
+    if run.len() < shortest {
+        return None;
+    }
+    let index = RunIndex::new(ctx.history, run);
+    for len in (shortest..=run.len()).rev() {
+        for start in 0..=run.len() - len {
+            if let Some(span) = candidate(ctx, &index, run, start, len) {
+                return Some(span);
+            }
+        }
+    }
+    None
+}
+
+/// Where every slot of a run sits in the history.
+///
+/// A run is a subsequence of the history, not a slice of it: whenever a commit
+/// omitted a message the projection stops rendering it, so two slots that are
+/// neighbours in the run can be far apart in the history. Locating the run once
+/// turns "what does this window cover?" into two lookups instead of a scan, which
+/// is what keeps the window search from being quadratic in the history as well as
+/// in the run.
+struct RunIndex<'a> {
+    /// Every message of the history, in order.
+    items: &'a [Message],
+    /// For each slot of the run, its position in `items`. `None` when the history
+    /// does not hold that message: the projection cannot invent one, and this is
+    /// the cheap way to find out rather than trusting it.
+    pos: Vec<Option<usize>>,
+    /// How many of the first `i` slots were located, for every `i` up to the run's
+    /// length. `located[i + 1] - located[i]` is one when slot `i` was found, so a
+    /// window's slot count can be compared with its located count in constant time.
+    /// Endpoints alone are not enough: a slot the history does not hold sits between
+    /// two contiguous ones without moving either.
+    located: Vec<usize>,
+    /// First and last position of every group in the history. A group is whole or
+    /// absent, so a span that holds one of its members has to hold this extent.
+    groups: std::collections::HashMap<GroupId, (usize, usize)>,
+}
+
+impl<'a> RunIndex<'a> {
+    fn new(history: &'a History, run: &[&RenderSlot]) -> RunIndex<'a> {
+        let items = history.items();
+        let mut groups: std::collections::HashMap<GroupId, (usize, usize)> = std::collections::HashMap::new();
+        for (at, message) in items.iter().enumerate() {
+            if let Some(group) = message.group {
+                groups.entry(group).and_modify(|bounds| bounds.1 = at).or_insert((at, at));
+            }
+        }
+        let mut pos = Vec::with_capacity(run.len());
+        let mut at = 0;
+        for slot in run {
+            let RenderSlot::Message { msg } = slot else {
+                pos.push(None);
+                continue;
+            };
+            while at < items.len() && items[at].seq.0 < msg.seq.0 {
+                at += 1;
+            }
+            if at < items.len() && items[at].id == msg.id {
+                pos.push(Some(at));
+                at += 1;
+            } else {
+                pos.push(None);
+            }
+        }
+        let mut located = Vec::with_capacity(pos.len() + 1);
+        located.push(0);
+        for found in &pos {
+            let seen = located.last().copied().unwrap_or(0) + usize::from(found.is_some());
+            located.push(seen);
+        }
+        RunIndex { items, pos, located, groups }
+    }
+
+    /// The stretch of the history a window covers, when it covers a contiguous one
+    /// at all.
+    ///
+    /// Two questions, both constant time. First every slot of the window has to be a
+    /// message the history holds — a window whose ends are contiguous proves nothing
+    /// about a slot between them that was never located, so the located count has to
+    /// equal the window length. Then the ends have to be contiguous: the slots were
+    /// located in order, so when the last position is exactly `len - 1` past the
+    /// first, the window covers every message between its endpoints and nothing else.
+    /// A larger gap is a message the projection hid, which the kernel calls
+    /// `RangeError::NotContiguous`.
+    fn window(&self, start: usize, len: usize) -> Option<(usize, usize)> {
+        let end = start + len.checked_sub(1)?;
+        if self.located.get(end + 1)? - self.located.get(start)? != len {
+            return None;
+        }
+        let first = self.pos.get(start).copied().flatten()?;
+        let last = self.pos.get(end).copied().flatten()?;
+        if last + 1 - first == len {
+            Some((first, last))
+        } else {
+            None
+        }
+    }
+}
+
 /// Turn a run of message slots into a span when every rule holds, or into nothing.
-fn candidate(ctx: &Ctx<'_>, run: &[&RenderSlot]) -> Option<SelectedSpan> {
-    let first = run.first()?;
-    let last = run.last()?;
-    let (RenderSlot::Message { msg: start_ref }, RenderSlot::Message { msg: end_ref }) = (first, last) else {
+fn candidate(ctx: &Ctx<'_>, index: &RunIndex<'_>, run: &[&RenderSlot], start: usize, len: usize) -> Option<SelectedSpan> {
+    let slots = run.get(start..start + len)?;
+    let (RenderSlot::Message { msg: start_ref }, RenderSlot::Message { msg: end_ref }) =
+        (slots.first()?, slots.last()?)
+    else {
         return None;
     };
 
     // The span is a stretch of the history, so derive it from the history: every
-    // message between the endpoints, in order.
-    let span_of: Vec<&Message> =
-        ctx.history.items().iter().filter(|m| m.seq.0 >= start_ref.seq.0 && m.seq.0 <= end_ref.seq.0).collect();
-    if span_of.len() != run.len() {
-        // The projection hid or added a message inside the endpoints, so the run
-        // is not the span. The kernel would call the gap `NotContiguous`.
-        return None;
-    }
-    if !run.iter().zip(span_of.iter()).all(|(slot, m)| matches!(slot, RenderSlot::Message { msg } if msg.id == m.id)) {
-        return None;
-    }
+    // message between the endpoints, in order. A window that skips one is not a
+    // span and is refused here, before anything else is asked about it.
+    let (first, last) = index.window(start, len)?;
+    let span_of = &index.items[first..=last];
     if span_of.len() < ctx.policy.min_covered {
         return None;
     }
-    if !whole_groups(ctx.history, &span_of) {
+    if !whole_groups(index, span_of, first, last) {
         return None;
     }
     // Coverage already spent is not restated. A pinned message is covered *and*
@@ -352,6 +592,32 @@ fn candidate(ctx: &Ctx<'_>, run: &[&RenderSlot]) -> Option<SelectedSpan> {
     if span_of.iter().any(|m| matches!(ctx.state.accounting.get(&m.id), Some(a) if a.cover.is_some())) {
         return None;
     }
+    // Dropped material is not material, whatever the view still shows. A view issued
+    // before a commit that omitted one of its messages keeps listing it: the history
+    // did not move, so nothing older notices, and the accounting now says the kernel
+    // would not render it. Standing it again is the resurrection the kernel cannot
+    // see — a plain cover over omitted material is not an overlap — so the question
+    // is asked of the accounting here, per message, and not of the view.
+    if span_of
+        .iter()
+        .any(|m| matches!(ctx.state.accounting.get(&m.id), Some(a) if !a.retain && a.cover.is_none()))
+    {
+        return None;
+    }
+    // A block that still stands inside the endpoints makes the span unacceptable
+    // even when no disposition points at it: a restored block renders inline and
+    // carries no cover, so the accounting cannot see it, and the kernel refuses
+    // such a span as `RangeError::UnnamedBlockInSpan`. The block's own extent
+    // answers the same question here.
+    let lo = span_of.first()?.seq;
+    let hi = span_of.last()?.seq;
+    let stands_inside = ctx.kernel.state().blocks.iter().any(|(id, block)| {
+        block.is_active()
+            && matches!(ctx.kernel.block_span(*id), Some((blo, bhi)) if blo.0 >= lo.0 && bhi.0 <= hi.0)
+    });
+    if stands_inside {
+        return None;
+    }
 
     let source_text = span_of.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
     let estimated_release = span_of.iter().map(|m| budget::estimate_tokens(&m.content)).sum();
@@ -359,6 +625,11 @@ fn candidate(ctx: &Ctx<'_>, run: &[&RenderSlot]) -> Option<SelectedSpan> {
         start: RangePoint::Msg(MsgRef::clone(start_ref)),
         end: RangePoint::Msg(MsgRef::clone(end_ref)),
         covered: span_of.iter().map(|m| m.id).collect(),
+        sources: span_of
+            .iter()
+            .map(|m| SourceMessage { msg: m.id, seq: m.seq, group: m.group, content: m.content.clone() })
+            .collect(),
+        accounted: span_of.iter().map(|m| ctx.kernel.accepted(m.id)).collect(),
         tier: tiers::SUMMARY,
         source_text,
         estimated_release,
@@ -369,16 +640,12 @@ fn candidate(ctx: &Ctx<'_>, run: &[&RenderSlot]) -> Option<SelectedSpan> {
 /// must be inside it, at both edges. The kernel checks the same rule on the range
 /// endpoints (`RangeError::BoundarySplitsGroup`); checking it here means the policy
 /// never proposes a span the host would have to widen.
-fn whole_groups(history: &History, span: &[&Message]) -> bool {
-    let mut groups = std::collections::BTreeSet::new();
-    for message in span {
-        if let Some(group) = message.group {
-            groups.insert(group);
-        }
-    }
-    let lo = span.first().map(|m| m.seq.0).unwrap_or(0);
-    let hi = span.last().map(|m| m.seq.0).unwrap_or(0);
-    groups.into_iter().all(|group| {
-        history.members(group).iter().all(|m| m.seq.0 >= lo && m.seq.0 <= hi)
+///
+/// `first` and `last` are the span's positions in the history, which is what the
+/// group extents in [`RunIndex`] are measured against.
+fn whole_groups(index: &RunIndex<'_>, span: &[Message], first: usize, last: usize) -> bool {
+    span.iter().all(|message| match message.group {
+        None => true,
+        Some(group) => matches!(index.groups.get(&group), Some(&(glo, ghi)) if glo >= first && ghi <= last),
     })
 }

@@ -8,8 +8,8 @@ use acp_txn::budget;
 use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
 use acp_txn::kernel::{
-    AcceptOutcome, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RangeError, RangePoint, Rendered,
-    RenderSlot,
+    AcceptOutcome, Accounted, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef, RangeError,
+    RangePoint, Rendered, RenderSlot,
 };
 use acp_txn::selection::{select, SelectionError, SelectionPolicy, SelectionStaleness};
 use acp_txn::tiers;
@@ -115,7 +115,7 @@ fn a_render_view_is_not_a_base_view() {
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
-    let p = selection.proposal(ProposalId(2), view.id, "messages three to six").expect("proposal");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(2), view.id, "messages three to six").expect("proposal");
     let err = host.kernel.prepare(&h, p).unwrap_err();
     assert_eq!(err, Fault::Defect(Defect::UnknownBaseView(view.id)));
 }
@@ -165,7 +165,7 @@ fn a_middle_span_commits_and_keeps_both_neighbours() {
     assert!(selection.staleness(&host.kernel, &h).is_fresh());
 
     let base = host.kernel.issue_view(&h).expect("base view");
-    let p = selection.proposal(ProposalId(2), base, "messages three to six").expect("proposal");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(2), base, "messages three to six").expect("proposal");
     let prepared = host.kernel.prepare(&h, p).expect("prepared");
     let blocks = match host.kernel.accept(&h, &prepared).expect("accepted") {
         AcceptOutcome::Committed { blocks, .. } => blocks,
@@ -182,23 +182,36 @@ fn a_middle_span_commits_and_keeps_both_neighbours() {
 
 #[test]
 fn the_committed_plan_cannot_be_accepted_twice() {
-    // Discriminates: acceptance revalidates. Once the span is committed the same
-    // proposal is no longer legal — the kernel names the block now sitting inside
-    // the range rather than quietly restating it.
+    // Discriminates: acceptance revalidates, and so does planning. Once the span is
+    // committed the same selection no longer describes the projection — the policy
+    // refuses to rebuild the plan — and the kernel refuses the same prepared plan a
+    // second time without any help from it.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
     let base = host.kernel.issue_view(&h).expect("base view");
-    let p = selection.proposal(ProposalId(2), base, "messages three to six").expect("proposal");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(2), base, "messages three to six").expect("proposal");
     let prepared = host.kernel.prepare(&h, p).expect("prepared");
-    host.kernel.accept(&h, &prepared).expect("accepted");
+    let first = host.kernel.accept(&h, &prepared).expect("accepted");
+    let AcceptOutcome::Committed { commit_rev, .. } = first else {
+        panic!("expected a commit, got {first:?}");
+    };
 
     let base = host.kernel.issue_view(&h).expect("base view");
-    let again = selection.proposal(ProposalId(3), base, "messages three to six").expect("proposal");
-    let err = host.kernel.prepare(&h, again).unwrap_err();
-    assert!(
-        matches!(err, Fault::Range { op: 0, err: RangeError::UnnamedBlockInSpan { block } } if block == BlockId(2)),
-        "expected the consumed span to be named, got {err:?}"
+    let again = selection.proposal(&host.kernel, &h, ProposalId(3), base, "messages three to six");
+    assert_eq!(
+        again.unwrap_err(),
+        SelectionError::Stale(SelectionStaleness::MaterialMoved {
+            msg: MsgId(3),
+            planned: Accounted { retain: true, cover: None, omit: None },
+            found: Accounted { retain: false, cover: Some(BlockId(2)), omit: None },
+        }),
+        "the span it proposed has been committed under it"
+    );
+    assert_eq!(
+        host.kernel.accept(&h, &prepared).expect("a repeat yields its receipt"),
+        AcceptOutcome::Duplicate { commit_rev },
+        "the kernel does not apply an accepted plan twice"
     );
 }
 
@@ -214,7 +227,7 @@ fn an_empty_selection_proposes_nothing() {
     assert!(selection.is_empty());
 
     let base = host.kernel.issue_view(&h).expect("base view");
-    let p = selection.proposal(ProposalId(1), base, "unused").expect("proposal");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(1), base, "unused").expect("proposal");
     assert!(p.ops.is_empty());
     let prepared = host.kernel.prepare(&h, p).expect("prepared");
     assert_eq!(host.kernel.accept(&h, &prepared).expect("accepted"), AcceptOutcome::NoOp);
@@ -275,16 +288,90 @@ fn a_selection_reports_the_movement_it_cannot_prevent() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_group_cut_by_the_recent_tail_is_not_proposed() {
-    // Discriminates: the run ends inside the group at messages 3 and 4, so the span
-    // is refused instead of being widened to swallow message 4 or emitted with half
-    // a group for the kernel to reject as `BoundarySplitsGroup`.
+fn a_group_cut_by_the_recent_tail_does_not_starve_the_prefix() {
+    // Discriminates: the run ends inside the group at messages 3 and 4, so no span may
+    // carry half of it (`BoundarySplitsGroup`) and nothing is widened to swallow
+    // message 4 — but the material in front of the group is still foldable, and a run
+    // that stops at the first refusal would never propose it.
     let h = hist_with_pair(6);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let policy = SelectionPolicy { keep_recent: 3, min_covered: 2 };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
-    assert!(selection.is_empty(), "a span over messages 1..3 would carry half of the group");
+    let span = selection.span.as_ref().expect("the prefix before the cut group is foldable");
+    assert_eq!(span.covered, vec![MsgId(1), MsgId(2)], "the span ends before the group it cannot take");
+    assert!(!span.covered.contains(&MsgId(3)) && !span.covered.contains(&MsgId(4)));
+
+    // And the span is not merely plausible: the kernel accepts exactly this plan.
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(1), base, "messages one and two").expect("proposal");
+    let prepared = host.kernel.prepare(&h, p).expect("prepare");
+    let outcome = host.kernel.accept(&h, &prepared).expect("accept");
+    assert!(
+        matches!(&outcome, AcceptOutcome::Committed { blocks, .. } if blocks == &vec![BlockId(1)]),
+        "expected one block over messages one and two, got {outcome:?}"
+    );
+}
+
+#[test]
+fn material_between_two_refusals_is_still_proposed() {
+    // Discriminates: the run is bounded on both sides. A restored block still stands
+    // over messages one and two even though no accounting entry points at it, so every
+    // window that holds it whole is refused; the group at messages six and seven is cut
+    // by the recent tail, so every window that reaches it is refused too. No prefix and
+    // no suffix survives both refusals, yet messages two through five are ordinary
+    // material and a policy that only shrinks from the ends leaves them on the table.
+    //
+    // A pin or a plain cover cannot play the interior obstacle: a block renders a
+    // summary slot at the position it stands for, and that slot ends the run. Only an
+    // inert block leaves the run intact and still refuses the spans over it.
+    let g = GroupId(7);
+    let mut h = History::new();
+    for i in 1..=5 {
+        h.append(format!("message {i}"));
+    }
+    h.append_grouped(vec![("message 6".to_string(), Some(g)), ("message 7".to_string(), Some(g))])
+        .expect("group");
+    h.append("message 8");
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    assert_eq!(commit_range(&mut host, &h, 1, 0, 1, "messages one and two"), BlockId(1));
+
+    // Restore it: the accounting goes back to plain retains, so nothing points at the
+    // block any more, but it stays active and `check_span_blocks` still refuses a span
+    // that swallows it whole.
+    let v = host.kernel.issue_view(&h).expect("view");
+    let block = host.kernel.block_ref(BlockId(1)).expect("live block");
+    let dispositions = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+    let p = def(2, v, vec![Op::Restore { block }], dispositions);
+    let prepared = host.kernel.prepare(&h, p).expect("prepare");
+    host.kernel.accept(&h, &prepared).expect("accept");
+
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    assert!(
+        view.slots.iter().all(|slot| matches!(slot, RenderSlot::Message { .. })),
+        "the restored block renders inline, so one run reaches from message one to the cut group"
+    );
+
+    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2 };
+    let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
+    let span = selection.span.as_ref().expect("the material between the two refusals is foldable");
+    assert_eq!(
+        span.covered,
+        vec![MsgId(2), MsgId(3), MsgId(4), MsgId(5)],
+        "the span starts after the block it cannot take whole and ends before the cut group"
+    );
+    assert_eq!(span.source_text, "message 2\nmessage 3\nmessage 4\nmessage 5");
+
+    // And the kernel accepts exactly this plan: the block is only partly overlapped,
+    // which `check_span_blocks` allows.
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(3), base, "messages two to five").expect("proposal");
+    let prepared = host.kernel.prepare(&h, p).expect("prepare");
+    let outcome = host.kernel.accept(&h, &prepared).expect("accept");
+    assert!(
+        matches!(&outcome, AcceptOutcome::Committed { blocks, .. } if blocks == &vec![BlockId(2)]),
+        "expected one block over messages two to five, got {outcome:?}"
+    );
 }
 
 #[test]
@@ -398,10 +485,555 @@ fn a_summary_the_kernel_would_refuse_is_refused_locally() {
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
     let base = host.kernel.issue_view(&h).expect("base view");
-    assert_eq!(selection.proposal(ProposalId(2), base, "   ").unwrap_err(), SelectionError::EmptySummary);
+    assert_eq!(selection.proposal(&host.kernel, &h, ProposalId(2), base, "   ").unwrap_err(), SelectionError::EmptySummary);
     let source = selection.span.as_ref().expect("span").source_text.clone();
     assert_eq!(
-        selection.proposal(ProposalId(2), base, &source).unwrap_err(),
+        selection.proposal(&host.kernel, &h, ProposalId(2), base, &source).unwrap_err(),
         SelectionError::SummaryIsSourceText
+    );
+}
+
+// ---------------------------------------------------------------------------
+// selection-to-prepare race
+//
+// The kernel fences `prepare` against `accept`. It does not fence `select`
+// against `prepare`: a commit that lands in between is only seen if it changed
+// something the plan restates. Everything below pins down which changes the
+// selection can see today.
+// ---------------------------------------------------------------------------
+
+/// Commits one proposal of dispositions without any ops, i.e. restates the whole
+/// binding and changes exactly the entries named by `change`.
+fn restate(host: &mut Host, h: &History, proposal: u64, change: &dyn Fn(MsgId) -> Option<Disposition>) {
+    let dispositions = h
+        .items()
+        .iter()
+        .map(|m| change(m.id).unwrap_or(Disposition::retain(m.id)))
+        .collect();
+    let base = host.kernel.issue_view(h).expect("base view");
+    let p = host.kernel.prepare(h, def(proposal, base, Vec::new(), dispositions)).expect("prepared");
+    host.kernel.accept(h, &p).expect("accepted");
+}
+
+#[test]
+fn a_commit_that_omitted_selected_material_is_refused_before_planning() {
+    // Discriminates: the destructive direction. Message 3 is inside the span and
+    // a newer commit drops it from the projection. The kernel's own checks cannot
+    // see that — a plain cover over dropped material is not an overlap — so the
+    // selection has to name it, and no plan may be built from it.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    assert_eq!(
+        selection.span.as_ref().expect("span").covered,
+        (1..=6).map(MsgId).collect::<Vec<_>>()
+    );
+
+    restate(&mut host, &h, 1, &|id| {
+        (id == MsgId(3)).then(|| Disposition::omit(id, OmitReason::PolicyBudget))
+    });
+    let dropped = host.kernel.render(&h).expect("render");
+    assert!(
+        !dropped.iter().any(|r| matches!(r, Rendered::Message { msg, .. } if *msg == MsgId(3))),
+        "the newer commit took message 3 out of the projection"
+    );
+
+    let moved = SelectionStaleness::MaterialMoved {
+        msg: MsgId(3),
+        planned: Accounted { retain: true, cover: None, omit: None },
+        found: Accounted { retain: false, cover: None, omit: Some(OmitReason::PolicyBudget) },
+    };
+    assert_eq!(selection.staleness(&host.kernel, &h), moved, "the omission is named, not waved through");
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        selection
+            .proposal(&host.kernel, &h, ProposalId(2), base, "messages one to six")
+            .unwrap_err(),
+        SelectionError::Stale(moved),
+        "no plan exists for material the projection has dropped"
+    );
+    assert_eq!(
+        host.kernel.state().accounting.get(&MsgId(3)),
+        Some(&Accounted { retain: false, cover: None, omit: Some(OmitReason::PolicyBudget) }),
+        "the dropped message is still dropped"
+    );
+}
+
+#[test]
+fn a_commit_that_pinned_selected_material_is_named_before_the_kernel_is_asked() {
+    // Discriminates: the additive direction. `prepare` would refuse this plan as
+    // well, but only after a plan exists; the selection names the moved entry
+    // itself, so the policy never proposes a span the kernel has already covered.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let ops = vec![range_op(host.kernel.view(base).expect("view"), 2, 3, "messages three and four")];
+    let dispositions = h
+        .items()
+        .iter()
+        .map(|m| match m.id {
+            MsgId(3) => Disposition::pinned_cover(m.id, 0),
+            MsgId(4) => Disposition::cover(m.id, 0),
+            _ => Disposition::retain(m.id),
+        })
+        .collect();
+    let p = host.kernel.prepare(&h, def(1, base, ops, dispositions)).expect("prepared");
+    host.kernel.accept(&h, &p).expect("accepted");
+
+    let moved = SelectionStaleness::MaterialMoved {
+        msg: MsgId(3),
+        planned: Accounted { retain: true, cover: None, omit: None },
+        found: Accounted { retain: true, cover: Some(BlockId(1)), omit: None },
+    };
+    assert_eq!(selection.staleness(&host.kernel, &h), moved);
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        selection
+            .proposal(&host.kernel, &h, ProposalId(2), base, "messages one to six")
+            .unwrap_err(),
+        SelectionError::Stale(moved)
+    );
+
+    // The kernel still refuses a plan of the same shape on its own: the block that
+    // now covers message 4 lies inside the span and the op does not name it.
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let covered: Vec<MsgId> = (1..=6).map(MsgId).collect();
+    let op = range_op(host.kernel.view(base).expect("view"), 0, 5, "messages one to six");
+    let plan = def(2, base, vec![op], cover_with(&h, &covered));
+    match host.kernel.prepare(&h, plan) {
+        Err(Fault::Range { err: RangeError::UnnamedBlockInSpan { block }, .. }) => {
+            assert_eq!(block, BlockId(1));
+        }
+        other => panic!("expected the kernel to name the block inside the span, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_pinned_message_at_the_head_of_a_run_does_not_starve_the_rest_of_it() {
+    // Discriminates: candidate starvation. Message 2 is pinned, so the run
+    // [2, 3, 4] cannot be a span; the policy retries one message later and
+    // proposes the intact group behind the refusal instead of dropping the run.
+    let h = hist_with_pair(6);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let dispositions = vec![
+        Disposition::cover(MsgId(1), 0),
+        Disposition::pinned_cover(MsgId(2), 0),
+        Disposition::retain(MsgId(3)),
+        Disposition::retain(MsgId(4)),
+        Disposition::retain(MsgId(5)),
+        Disposition::retain(MsgId(6)),
+    ];
+    let v = host.kernel.issue_view(&h).expect("view");
+    let ops = vec![range_op(host.kernel.view(v).expect("view"), 0, 1, "message one")];
+    let p = host.kernel.prepare(&h, def(1, v, ops, dispositions)).expect("prepared");
+    host.kernel.accept(&h, &p).expect("accepted");
+
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let slots: Vec<&str> = view
+        .slots
+        .iter()
+        .map(|s| match s {
+            RenderSlot::Summary { .. } => "summary",
+            RenderSlot::Message { .. } => "message",
+        })
+        .collect();
+    assert_eq!(slots, ["summary", "message", "message", "message", "message", "message"]);
+
+    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2 };
+    let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
+    let span = selection.span.as_ref().expect("the intact pair behind the pin");
+    assert_eq!(span.covered, vec![MsgId(3), MsgId(4)], "the span starts after the refusal");
+    assert_eq!(span.accounted, vec![Accounted { retain: true, cover: None, omit: None }; 2]);
+
+    // And the span the policy now proposes is one the kernel accepts, end to end.
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let plan = selection
+        .proposal(&host.kernel, &h, ProposalId(2), base, "messages three and four")
+        .expect("proposal");
+    let prepared = host.kernel.prepare(&h, plan).expect("prepared");
+    match host.kernel.accept(&h, &prepared).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => assert_eq!(blocks, vec![BlockId(2)]),
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the render view's own revision
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_render_view_names_the_revision_it_rendered() {
+    // Discriminates: a render view describes the slots in it. Stamping the
+    // kernel's accepted revision instead makes a view of an appended history
+    // describe itself as older than the slots it carries, and `select` refuses a
+    // projection that is in fact current.
+    let base = hist(8);
+    let mut host = Host::bootstrap(base.clone()).expect("bootstrap");
+    let mut h = base;
+    h.append("message 9");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    assert_eq!(view.slots.len(), 9, "the view rendered the history it was handed");
+    assert_eq!(
+        view.history_rev,
+        h.rev(),
+        "REPRODUCTION: the view rendered revision 9 but names the kernel's revision 8"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// blocks that no disposition points at
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_restored_block_is_never_inside_the_proposed_span() {
+    // Discriminates: a restored block still stands, and the kernel refuses any
+    // span that contains it. Nothing in the accounting points at it, so the
+    // message-level cover check cannot see it — only the block's own extent can.
+    let (h, mut host) = summarized_host();
+    let v = host.kernel.issue_view(&h).expect("view");
+    let r = host.kernel.block_ref(BlockId(1)).expect("live block");
+    let dispositions = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+    let p = host.kernel.prepare(&h, def(2, v, vec![Op::Restore { block: r }], dispositions)).expect("prepared");
+    host.kernel.accept(&h, &p).expect("accepted");
+
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    assert!(
+        matches!(view.slots[0], RenderSlot::Message { ref msg } if msg.id == MsgId(1)),
+        "the restored text stands inline"
+    );
+
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let span = selection.span.as_ref().expect("the material behind the restored block");
+    assert_eq!(
+        span.covered.first().copied(),
+        Some(MsgId(2)),
+        "the span starts past the restored block, so the block is not wholly inside it"
+    );
+    assert!(!span.covered.contains(&MsgId(1)), "the block's own first source stays out");
+
+    // Partial overlap is the kernel's call, not the policy's: `check_span_blocks`
+    // refuses a block that lies wholly inside the span, and this span starts inside
+    // the restored block's extent. Mirroring that rule rather than being stricter
+    // keeps the run behind the block available.
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let plan = selection.proposal(&host.kernel, &h, ProposalId(3), base, "messages two to six").expect("proposal");
+    host.kernel.prepare(&h, plan).expect("the kernel accepts the span the policy proposes");
+
+    // The run taken whole is what the kernel refuses, and the policy stops short of
+    // it instead of learning that at `prepare`.
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let covered: Vec<MsgId> = (1..=6).map(MsgId).collect();
+    let op = range_op(host.kernel.view(base).expect("view"), 0, 5, "messages one to six");
+    match host.kernel.prepare(&h, def(4, base, vec![op], cover_with(&h, &covered))) {
+        Err(Fault::Range { err: RangeError::UnnamedBlockInSpan { block }, .. }) => assert_eq!(block, BlockId(1)),
+        other => panic!("expected the kernel to name the restored block, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_independent_commit_leaves_the_selection_usable() {
+    // Discriminates: the other direction — freshness is about the material the span
+    // restates, not about the kernel revision. A commit that touches nothing inside
+    // it (here the recent tail) bumps `kernel_rev` while leaving the span's messages
+    // exactly as they were, so the selection stays usable and the plan still commits.
+    //
+    // The commit outside the span is built out of `carry`, not out of `retain`: a
+    // retained message is an *assertion* about that message, and asserting message one
+    // back as retained would silently drop the block that already covers it. `carry`
+    // copies the accounting that exists, which is what "touches nothing" means. The
+    // assertion after the commit is what makes the difference visible.
+    let (h, mut host) = summarized_host();
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    assert_eq!(
+        selection.span.as_ref().expect("span").covered,
+        (3..=6).map(MsgId).collect::<Vec<_>>()
+    );
+
+    let elsewhere = {
+        let base = host.kernel.issue_view(&h).expect("base view");
+        let ops = vec![range_op(host.kernel.view(base).expect("view"), 6, 7, "messages seven and eight")];
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .map(|m| match m.seq.0 {
+                7 | 8 => Disposition::cover(m.id, 0),
+                _ => Disposition::carry(m.id),
+            })
+            .collect();
+        let p = host.kernel.prepare(&h, def(2, base, ops, dispositions)).expect("prepared");
+        match host.kernel.accept(&h, &p).expect("accepted") {
+            AcceptOutcome::Committed { blocks, .. } => {
+                assert_eq!(blocks, vec![BlockId(2)]);
+                blocks[0]
+            }
+            other => panic!("expected a commit, got {other:?}"),
+        }
+    };
+    assert_eq!(elsewhere, BlockId(2));
+    assert_eq!(
+        host.kernel.state().accounting.get(&MsgId(1)).copied(),
+        Some(Accounted { retain: false, cover: Some(BlockId(1)), omit: None }),
+        "the block that was already there is copied, not restated"
+    );
+    assert_eq!(
+        selection.staleness(&host.kernel, &h),
+        SelectionStaleness::Fresh,
+        "a commit outside the span is not movement inside it"
+    );
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = selection.proposal(&host.kernel, &h, ProposalId(3), base, "messages three to six").expect("proposal");
+    let prepared = host.kernel.prepare(&h, p).expect("prepared");
+    match host.kernel.accept(&h, &prepared).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => assert_eq!(blocks, vec![BlockId(3)]),
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_dropped_message_outside_the_span_is_carried_not_resurrected() {
+    // Carry copies the accounting that exists now, reason included. A commit that
+    // drops a message outside the span is not movement inside it, so the span stays
+    // usable — but the fold must not quietly stand that message again on the way
+    // through, which is exactly what restating it as a plain retain would do.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    assert_eq!(
+        selection.span.as_ref().expect("span").covered,
+        (1..=6).map(MsgId).collect::<Vec<_>>()
+    );
+
+    restate(&mut host, &h, 1, &|id| (id == MsgId(7)).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
+    assert_eq!(
+        selection.staleness(&host.kernel, &h),
+        SelectionStaleness::Fresh,
+        "message 7 is outside the span, so the span still describes itself"
+    );
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let def = selection.proposal(&host.kernel, &h, ProposalId(2), base, "messages one to six").expect("proposal");
+    let carried = def.dispositions.iter().find(|d| d.msg == MsgId(7)).expect("message 7 is accounted for");
+    assert!(carried.carry, "a message outside the span is carried, not restated");
+
+    let prepared = host.kernel.prepare(&h, def).expect("prepared");
+    host.kernel.accept(&h, &prepared).expect("accepted");
+
+    assert_eq!(
+        host.kernel.state().accounting.get(&MsgId(7)).copied(),
+        Some(Accounted { retain: false, cover: None, omit: Some(OmitReason::PolicyBudget) }),
+        "the reason the newer commit gave survives the fold"
+    );
+    let rendered = host.kernel.render(&h).expect("render");
+    assert!(
+        !rendered.iter().any(|r| matches!(r, Rendered::Message { msg, .. } if *msg == MsgId(7))),
+        "the fold did not stand the dropped message again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// structured source
+// ---------------------------------------------------------------------------
+
+/// The span a default policy finds over `h`.
+fn span_of(h: &History) -> acp_txn::selection::SelectedSpan {
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(h).expect("render view");
+    let selection = select(&host.kernel, h, &view, &SelectionPolicy::default()).expect("selection");
+    selection.span.expect("a span")
+}
+
+#[test]
+fn a_span_keeps_each_message_identity_and_group() {
+    // Discriminates: the structured source names the history's own messages — identity,
+    // sequence and group — instead of positions inside a joined string, so a host that
+    // rebuilds the span cannot lose a message, invent one, or lose its group.
+    let h = hist_with_pair(6);
+    let span = span_of(&h);
+    assert_eq!(span.covered, vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)]);
+    assert_eq!(
+        span.sources.iter().map(|s| s.msg).collect::<Vec<_>>(),
+        span.covered,
+        "one source entry per covered message, in covered order"
+    );
+    for (source, item) in span.sources.iter().zip(h.items().iter()) {
+        assert_eq!(source.msg, item.id);
+        assert_eq!(source.seq, item.seq);
+        assert_eq!(source.group, item.group);
+        assert_eq!(source.content, item.content);
+    }
+    assert_eq!(span.sources[2].group, Some(GroupId(1)), "message 3 is half of the pair");
+    assert_eq!(span.sources[3].group, Some(GroupId(1)), "message 4 is the other half");
+    assert_eq!(span.sources[0].group, None, "message 1 belongs to no group");
+    assert_eq!(
+        span.source_text,
+        span.sources.iter().map(|s| s.content.as_str()).collect::<Vec<_>>().join("\n"),
+        "the joined text is still exactly the form the kernel compares a summary against"
+    );
+}
+
+#[test]
+fn a_newline_inside_a_message_is_not_a_message_boundary() {
+    // Discriminates: two histories whose spans join to the same text. `source_text`
+    // cannot tell them apart — and must not, because the kernel compares a summary
+    // against exactly that join — so only `sources` carries the boundary.
+    let first = {
+        let mut h = History::new();
+        h.append("alpha\nbeta".to_string());
+        h.append("gamma".to_string());
+        h.append("tail one".to_string());
+        h.append("tail two".to_string());
+        h
+    };
+    let second = {
+        let mut h = History::new();
+        h.append("alpha".to_string());
+        h.append("beta\ngamma".to_string());
+        h.append("tail one".to_string());
+        h.append("tail two".to_string());
+        h
+    };
+    let a = span_of(&first);
+    let b = span_of(&second);
+    assert_eq!(a.covered, vec![MsgId(1), MsgId(2)]);
+    assert_eq!(b.covered, vec![MsgId(1), MsgId(2)]);
+    assert_eq!(a.source_text, "alpha\nbeta\ngamma");
+    assert_eq!(a.source_text, b.source_text, "the same text by construction");
+    assert_eq!(a.sources[0].content, "alpha\nbeta");
+    assert_eq!(a.sources[1].content, "gamma");
+    assert_eq!(b.sources[0].content, "alpha");
+    assert_eq!(b.sources[1].content, "beta\ngamma");
+    assert_ne!(a.sources, b.sources, "the same text, two different sources");
+}
+
+#[test]
+fn a_window_that_spans_a_hidden_message_is_refused() {
+    // Message three is omitted, so the run reads one, two, four, five, six: no
+    // window that reaches across the omission is a stretch of the history, however
+    // plausible its two endpoints look apart.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    restate(&mut host, &h, 1, &|id| (id == MsgId(3)).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
+
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let span = selection.span.expect("the material after the omission is still foldable");
+    assert_eq!(span.covered, vec![MsgId(4), MsgId(5), MsgId(6)], "a span may not reach across a message the projection cannot show");
+    assert_eq!(span.sources.len(), 3);
+    assert_eq!(span.source_text, "message 4\nmessage 5\nmessage 6");
+}
+
+#[test]
+fn a_sparse_projection_has_no_span() {
+    // Every other message is omitted, so no two slots of the run are neighbours in
+    // the history and no window of two or more messages is a span. This asserts the
+    // answer only, at a size where the search has to examine a lot of windows to
+    // reach it; what that costs is measured in
+    // `docs/evidence/2026-11-01-ct104-selection-index.md`, not here, because a test
+    // that asserts a duration fails on a loaded machine rather than on a defect.
+    let h = hist(2000);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    restate(&mut host, &h, 1, &|id| (id.0 % 2 == 0).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
+
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    assert!(selection.is_empty(), "no window spans an omission, so there is nothing to propose");
+}
+
+#[test]
+fn a_window_is_not_proved_by_its_endpoints_alone() {
+    // The kernel cannot issue a view whose slot is not a message it holds — it renders
+    // from the same history — but `select` takes a projection and decides for itself
+    // whether a window is a stretch of the history. Ends that are contiguous say
+    // nothing about a slot between them that the history does not hold, so the screen
+    // counts located slots instead of trusting the pair.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let mut view = host.kernel.issue_render_view(&h).expect("render view");
+    match &mut view.slots[1] {
+        RenderSlot::Message { msg } => msg.id = MsgId(99),
+        other => panic!("expected a message slot, got {other:?}"),
+    }
+
+    let policy = SelectionPolicy { keep_recent: 0, min_covered: 2 };
+    let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
+    let span = selection.span.expect("the located material is still foldable");
+    assert_eq!(
+        span.covered,
+        vec![MsgId(3), MsgId(4), MsgId(5), MsgId(6)],
+        "every slot of a window has to be a message the window covers"
+    );
+    assert!(!span.covered.contains(&MsgId(2)), "a slot the history does not hold is not foldable material");
+}
+
+/// The view is a claim about the projection, and a projection can move without the
+/// history moving: a commit that omits a message changes what the kernel would
+/// render and leaves `history.rev()` alone, so a view issued before it still lists
+/// the message. Freshness cannot see this either way — the selection snapshots the
+/// accounting *now*, finds the omission already recorded there, and calls itself
+/// fresh. The question the selector has to ask instead is whether the material the
+/// view shows is still material at all.
+#[test]
+fn a_view_issued_before_an_omission_does_not_still_hold_it() {
+    // Discriminates: the exact high-severity case. Issue the view, then drop message
+    // three behind it. Reading the old view with the new accounting must not produce
+    // a span over message three, because the plan would stand it again.
+    //
+    // This test is about the selector only. It asks what the policy proposes and stops
+    // there, so it keeps holding whatever the kernel decides to accept — the kernel's
+    // own behaviour is characterised separately, in
+    // `the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again`.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    restate(&mut host, &h, 1, &|id| (id == MsgId(3)).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
+
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let span = selection.span.expect("the material after the omission is still foldable");
+    assert_eq!(
+        span.covered,
+        vec![MsgId(4), MsgId(5), MsgId(6)],
+        "a message the kernel no longer renders is not material the policy may stand again"
+    );
+    assert_eq!(span.source_text, "message 4\nmessage 5\nmessage 6");
+}
+
+#[test]
+fn the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again() {
+    // Characterisation of the kernel as it stands today, not a claim about how it ought
+    // to behave. A commit that omits a message leaves no cover behind, so a later plan
+    // that plainly covers that message is not an overlap and the kernel accepts it: the
+    // message comes back, now hidden under a block. Nothing in this round changes the
+    // kernel; the assertion exists so that the omission guard in `select` is read as the
+    // only thing standing between a stale view and resurrected material.
+    //
+    // Historical note: if the kernel ever grows a rule that refuses such a plan, this is
+    // the test that changes — to the refusal — and
+    // `a_view_issued_before_an_omission_does_not_still_hold_it` is expected to keep
+    // passing unchanged, because it never asks the kernel to accept anything.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    restate(&mut host, &h, 1, &|id| (id == MsgId(3)).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let ops = vec![range_op(host.kernel.view(base).expect("view"), 0, 5, "messages one to six")];
+    let covered: Vec<MsgId> = (1..=6).map(MsgId).collect();
+    let p = host.kernel.prepare(&h, def(2, base, ops, cover_with(&h, &covered))).expect("prepared");
+    assert!(
+        matches!(host.kernel.accept(&h, &p).expect("accepted"), AcceptOutcome::Committed { .. }),
+        "the kernel accepts a plan that covers the omitted message, so select has to refuse it"
+    );
+    assert_eq!(
+        host.kernel.state().accounting.get(&MsgId(3)).copied(),
+        Some(Accounted { retain: false, cover: Some(BlockId(1)), omit: None }),
+        "the accepted plan covers the message the earlier commit dropped"
     );
 }
