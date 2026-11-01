@@ -12,7 +12,7 @@ use acp_txn::kernel::{
     RangeError, RangePoint, Rendered, RenderSlot, Retirement,
 };
 use acp_txn::selection::{
-    rollup, select, Rollup, RollupPolicy, SelectionError, SelectionPolicy, SelectionStaleness,
+    rollup, select, select_with, Rollup, RollupPolicy, SelectionError, SelectionPolicy, SelectionStaleness,
 };
 use acp_txn::tiers;
 use acp_txn::{BlockId, GroupId, MsgId, ProposalId, ViewId};
@@ -298,7 +298,7 @@ fn a_group_cut_by_the_recent_tail_does_not_starve_the_prefix() {
     let h = hist_with_pair(6);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let policy = SelectionPolicy { keep_recent: 3, min_covered: 2 };
+    let policy = SelectionPolicy { keep_recent: 3, min_covered: 2, ..SelectionPolicy::default() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.as_ref().expect("the prefix before the cut group is foldable");
     assert_eq!(span.covered, vec![MsgId(1), MsgId(2)], "the span ends before the group it cannot take");
@@ -354,7 +354,7 @@ fn material_between_two_refusals_is_still_proposed() {
         "the restored block renders inline, so one run reaches from message one to the cut group"
     );
 
-    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2 };
+    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, ..SelectionPolicy::default() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.as_ref().expect("the material between the two refusals is foldable");
     assert_eq!(
@@ -385,7 +385,7 @@ fn a_partial_group_is_never_proposed() {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
     for keep_recent in 0..=6 {
-        let policy = SelectionPolicy { keep_recent, min_covered: 2 };
+        let policy = SelectionPolicy { keep_recent, min_covered: 2, ..SelectionPolicy::default() };
         let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
         if let Some(span) = selection.span {
             let has_three = span.covered.contains(&MsgId(3));
@@ -647,7 +647,7 @@ fn a_pinned_message_at_the_head_of_a_run_does_not_starve_the_rest_of_it() {
         .collect();
     assert_eq!(slots, ["summary", "message", "message", "message", "message", "message"]);
 
-    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2 };
+    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, ..SelectionPolicy::default() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.as_ref().expect("the intact pair behind the pin");
     assert_eq!(span.covered, vec![MsgId(3), MsgId(4)], "the span starts after the refusal");
@@ -965,7 +965,7 @@ fn a_window_is_not_proved_by_its_endpoints_alone() {
         other => panic!("expected a message slot, got {other:?}"),
     }
 
-    let policy = SelectionPolicy { keep_recent: 0, min_covered: 2 };
+    let policy = SelectionPolicy { keep_recent: 0, min_covered: 2, ..SelectionPolicy::default() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.expect("the located material is still foldable");
     assert_eq!(
@@ -1483,4 +1483,228 @@ fn a_rollup_with_versions_of_the_wrong_length_is_refused_as_moved() {
         picked.proposal(&host.kernel, &h, ProposalId(5), base, "all four").is_ok(),
         "the pick itself is still usable; only the doctored copies are not"
     );
+}
+
+// ---------------------------------------------------------------------------
+// cost: the estimator seam and the gross-release floor
+// ---------------------------------------------------------------------------
+
+/// One token per character. Three times what `CharsPerToken` reports for
+/// nine-character ASCII, and a different number for every input that is not a
+/// multiple of four.
+struct OnePerChar;
+
+impl budget::Estimator for OnePerChar {
+    fn tokens(&self, text: &str) -> u64 {
+        text.chars().count() as u64
+    }
+}
+
+#[test]
+fn the_callers_estimator_decides_the_release_and_so_the_floor() {
+    // Discriminates: the release figure comes from the estimator the caller passed, not
+    // from a rule private to this module. `hist(8)` is eight nine-character messages, so
+    // the six-message prefix a default policy leaves foldable is 18 tokens under the
+    // shipped rule and 54 under one-per-character. A floor of 30 sits between the two:
+    // the span is refused when measured with the default rule and proposed when measured
+    // with the caller's. A selection that kept its own copy of the ÷4 rule — or ignored
+    // the parameter — would give the same answer twice and fail one of these assertions.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+
+    let shipped = select(&host.kernel, &h, &view, &SelectionPolicy::default())
+        .expect("selection")
+        .span
+        .expect("a span");
+    assert_eq!(shipped.covered.len(), 6, "the six messages before the recent tail");
+    assert_eq!(shipped.estimated_release, 18, "six messages of nine characters, four characters per token");
+
+    let measured = select_with(&host.kernel, &h, &view, &SelectionPolicy::default(), &OnePerChar)
+        .expect("selection")
+        .span
+        .expect("a span");
+    assert_eq!(measured.covered, shipped.covered, "the same span, measured differently");
+    assert_eq!(measured.source_text, shipped.source_text);
+    assert_eq!(measured.estimated_release, 54, "six messages of nine characters, one token per character");
+
+    let policy = SelectionPolicy { min_release: 30, ..SelectionPolicy::default() };
+    assert!(
+        select(&host.kernel, &h, &view, &policy).expect("selection").is_empty(),
+        "18 estimated tokens do not clear a floor of 30"
+    );
+    let gated = select_with(&host.kernel, &h, &view, &policy, &OnePerChar).expect("selection");
+    let span = gated.span.expect("54 estimated tokens clear the same floor");
+    assert_eq!(span.covered, shipped.covered);
+    assert_eq!(span.estimated_release, 54);
+}
+
+#[test]
+fn a_span_below_the_release_floor_is_simply_not_proposed() {
+    // Discriminates: the refusal style. A floor above every candidate ends in an empty
+    // selection — `Ok`, `is_empty`, `span: None` — and not in an error, so a host reads
+    // the same "nothing to do" it reads when the structural rules refuse and does not
+    // have to tell "too small to bother" apart from "nothing foldable".
+    //
+    // Every window over this projection is refused for cost: the longest is the
+    // six-message 18-token prefix, and the floor is 19. The ungated policy over the same
+    // projection still proposes that prefix, so the emptiness is the floor's doing.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+
+    let policy = SelectionPolicy { min_release: 19, ..SelectionPolicy::default() };
+    let selection = select(&host.kernel, &h, &view, &policy).expect("an empty selection is not an error");
+    assert!(selection.is_empty());
+    assert!(selection.span.is_none());
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = selection
+        .proposal(&host.kernel, &h, ProposalId(1), base, "nothing")
+        .expect("an empty selection still proposes");
+    assert!(p.ops.is_empty(), "there is no span, so there is nothing to plan");
+    let prepared = host.kernel.prepare(&h, p).expect("prepared");
+    assert_eq!(host.kernel.accept(&h, &prepared).expect("accepted"), AcceptOutcome::NoOp);
+
+    let ungated = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    assert_eq!(ungated.span.expect("a span").estimated_release, 18);
+}
+
+#[test]
+fn a_span_at_exactly_the_release_floor_is_proposed() {
+    // Discriminates: the comparison. The gate refuses with `<`; a `<=` would refuse the
+    // span whose gross release is exactly the floor, so the boundary is asserted from
+    // both sides: 18 proposes, 19 empties (the previous test).
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+
+    let policy = SelectionPolicy { min_release: 18, ..SelectionPolicy::default() };
+    let span = select(&host.kernel, &h, &view, &policy)
+        .expect("selection")
+        .span
+        .expect("a span exactly at the floor is proposed");
+    assert_eq!(span.estimated_release, 18);
+    assert_eq!(span.covered, vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4), MsgId(5), MsgId(6)]);
+}
+
+#[test]
+fn the_floor_removes_candidates_and_never_reorders_them() {
+    // Discriminates: the gate is a filter, not a ranking. The fixture is the restored
+    // block over messages one and two, where first-fit reaches the four-message window
+    // over messages two to five. A floor of exactly that window's gross release leaves
+    // it standing, and the gated selection is the ungated one field for field: same
+    // endpoints, same covered messages, same source text, same order. Nothing about
+    // which window is tried first depends on the floor.
+    let g = GroupId(7);
+    let mut h = History::new();
+    for i in 1..=5 {
+        h.append(format!("message {i}"));
+    }
+    h.append_grouped(vec![("message 6".to_string(), Some(g)), ("message 7".to_string(), Some(g))])
+        .expect("group");
+    h.append("message 8");
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    assert_eq!(commit_range(&mut host, &h, 1, 0, 1, "messages one and two"), BlockId(1));
+    let v = host.kernel.issue_view(&h).expect("view");
+    let block = host.kernel.block_ref(BlockId(1)).expect("live block");
+    let dispositions = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+    let p = def(2, v, vec![Op::Restore { block }], dispositions);
+    let prepared = host.kernel.prepare(&h, p).expect("prepare");
+    host.kernel.accept(&h, &prepared).expect("accept");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+
+    let ungated = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let before = ungated.span.expect("the material between the two refusals is foldable");
+    assert_eq!(before.estimated_release, 12, "four messages of nine characters");
+
+    let policy = SelectionPolicy { min_release: 12, ..SelectionPolicy::default() };
+    let gated = select(&host.kernel, &h, &view, &policy).expect("selection");
+    let after = gated.span.expect("the first candidate clears the floor and is kept");
+    assert_eq!(after.start, before.start);
+    assert_eq!(after.end, before.end);
+    assert_eq!(after.covered, before.covered);
+    assert_eq!(after.source_text, before.source_text);
+    assert_eq!(after.estimated_release, before.estimated_release);
+    assert_eq!(gated.order, ungated.order);
+
+    // One token higher and this window — the only four-message one in the run — is gone,
+    // which is refusal, not substitution: no shorter window is promoted in its place,
+    // because every shorter window is smaller still.
+    let policy = SelectionPolicy { min_release: 13, ..SelectionPolicy::default() };
+    assert!(select(&host.kernel, &h, &view, &policy).expect("selection").is_empty());
+}
+
+#[test]
+fn a_tie_between_equal_release_windows_keeps_the_earlier_one() {
+    // Discriminates: a ranking of candidates against each other. Two runs, one on
+    // either side of a summary, each holding a four-message window worth 12 gross
+    // tokens. Selection is a first fit in history order, so the earlier run is
+    // proposed and the later one is never reached; a policy that ordered candidates by
+    // anything else — release, recency, position — could reach the second and would
+    // fail here, and a gated tree that kept the floor but reordered ties would too.
+    let h = hist(12);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let v = host.kernel.issue_view(&h).expect("view");
+    let view = host.kernel.view(v).expect("view");
+    let first: Vec<MsgId> = h.items()[0..=1].iter().map(|m| m.id).collect();
+    let second: Vec<MsgId> = h.items()[6..=7].iter().map(|m| m.id).collect();
+    let ops = vec![
+        range_op(view, 0, 1, "messages one and two"),
+        range_op(view, 6, 7, "messages seven and eight"),
+    ];
+    let dispositions = h
+        .items()
+        .iter()
+        .map(|m| {
+            if first.contains(&m.id) {
+                Disposition::cover(m.id, 0)
+            } else if second.contains(&m.id) {
+                Disposition::cover(m.id, 1)
+            } else {
+                Disposition::retain(m.id)
+            }
+        })
+        .collect();
+    let p = def(1, v, ops, dispositions);
+    let prepared = host.kernel.prepare(&h, p).expect("prepare");
+    host.kernel.accept(&h, &prepared).expect("accept");
+
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let policy = SelectionPolicy { keep_recent: 0, ..SelectionPolicy::default() };
+    let span = select(&host.kernel, &h, &view, &policy)
+        .expect("selection")
+        .span
+        .expect("a span");
+    assert_eq!(
+        span.covered,
+        vec![MsgId(3), MsgId(4), MsgId(5), MsgId(6)],
+        "the earlier of two equally large candidates wins"
+    );
+    assert_eq!(span.estimated_release, 12);
+    let later: u64 = (9..=12).map(|i| budget::estimate_tokens(&format!("message {i}"))).sum();
+    assert_eq!(later, span.estimated_release, "the other run releases exactly as much");
+}
+
+#[test]
+fn a_budget_deficit_is_never_negative() {
+    // Discriminates: unsigned deficit arithmetic at the integration boundary. The
+    // projection below is two nine-character messages, six estimated tokens.
+    // `headroom` saturates at zero — over budget is no headroom, not a wrapped
+    // ~1.8e19 — and a host that wants a signed-size deficit computes
+    // `view_tokens(&view, &estimator).saturating_sub(limit)` itself; `over_budget` is the strict
+    // `>`, so a projection that exactly fills its limit is full but not over.
+    let h = hist(2);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let used = budget::view_tokens(&view, &budget::CharsPerToken);
+    assert_eq!(used, 6, "two messages of nine characters, rounded up per message");
+
+    assert_eq!(budget::headroom(&view, 0, &budget::CharsPerToken), 0);
+    assert_eq!(budget::headroom(&view, used - 1, &budget::CharsPerToken), 0, "over budget is no headroom");
+    assert_eq!(budget::headroom(&view, used, &budget::CharsPerToken), 0, "exactly full is no headroom either");
+    assert_eq!(budget::headroom(&view, used + 4, &budget::CharsPerToken), 4);
+    assert_eq!(used.saturating_sub(used + 4), 0, "the host-side deficit saturates too");
+    assert!(budget::over_budget(&view, used - 1, &budget::CharsPerToken));
+    assert!(!budget::over_budget(&view, used, &budget::CharsPerToken), "equal to the limit is not over it");
+    assert!(!budget::over_budget(&view, u64::MAX, &budget::CharsPerToken));
 }

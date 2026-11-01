@@ -1,0 +1,21 @@
+== sparse run 1 (2000 messages, every even one omitted)
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.11s
+
+elapsed_ms=109
+== sparse run 2 (2000 messages, every even one omitted)
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.11s
+
+elapsed_ms=109
+== sparse run 3 (2000 messages, every even one omitted)
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 0.11s
+
+elapsed_ms=110
+policy suite run 1 elapsed_ms=112
+policy suite run 2 elapsed_ms=113
+policy suite run 3 elapsed_ms=112
+lib suite run 1 elapsed_ms=21
+lib suite run 2 elapsed_ms=8
+lib suite run 3 elapsed_ms=8

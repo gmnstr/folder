@@ -1,8 +1,10 @@
 # Advisory selection beyond the oldest prefix
 
-**Status:** Phase 3 slice, additive. It changes no kernel rule, no contract file and no
-committed API. `src/policy.rs` is untouched, and `next_fold` still means exactly what
-`docs/compression-slice.md` says it means.
+**Status:** Phase 3 slice, additive, still advisory. It changes no kernel rule and no
+contract file. `src/policy.rs` is untouched, and `next_fold` still means exactly what
+`docs/compression-slice.md` says it means. Inside the advisory layer this slice adds a
+policy field and a function — `SelectionPolicy::min_release` and `selection::select_with`
+— which adds to a type the layer owns and changes no kernel contract.
 
 ## What this slice is for
 
@@ -22,6 +24,8 @@ it does not replace `next_fold`: a host that wants the prefix strategy keeps cal
 ```rust
 let view = kernel.issue_render_view(&history)?;                 // what the model saw
 let sel  = selection::select(&kernel, &history, &view, &SelectionPolicy::default())?;
+// or, with a size model of the host's own, and a floor to go with it:
+let sel  = selection::select_with(&kernel, &history, &view, &policy, &MyEstimator)?;
 let base = kernel.issue_view(&history)?;                         // a View, not a RenderView
 let def  = sel.proposal(&kernel, &history, ProposalId::next(), base, "summary text")?;
 let p    = kernel.prepare(&history, def)?;
@@ -67,6 +71,7 @@ refusal — every retry drops messages, none adds them.
 | no message in the span already carries an accepted cover | coverage would be spent twice | `RangeError::OverlapsCommitted` |
 | no live block lies wholly inside the span | a restored block still stands even though no accounting entry points at it | `RangeError::UnnamedBlockInSpan` |
 | at least `min_covered` messages | a one-message summary saves nothing | — |
+| it releases at least `min_release` estimated **gross** tokens | a fold that frees almost nothing is not worth the summary it costs | — |
 
 The pinned case is the one worth naming. A covered-but-retained message still reaches the
 model, so restating it as a plain cover would drop material the host asked to keep.
@@ -121,6 +126,80 @@ looked, the selection stays `Fresh`, and `proposal` — which asks only freshnes
 the kernel then refuses with `RangeError::UnnamedBlockInSpan`. Freshness is about the material,
 not about what stands on top of it. The refusal is the kernel's job and it happens at `prepare`,
 before anything is committed.
+
+## Cost: the estimator, the floor and the deficit
+
+Three questions the selector answers separately, because conflating them is how a policy starts
+claiming things it cannot know.
+
+**What a span releases is measured by an estimator the caller names.** `budget::Estimator` is one
+method — `fn tokens(&self, text: &str) -> u64` — and the default implementation,
+`budget::CharsPerToken`, is the only place the four-characters-per-token rule is written:
+`estimate_tokens(text)` is that call under the default rule, and `view_tokens(view, estimator)`,
+`headroom(view, limit, estimator)` and `over_budget(view, limit, estimator)` each take the estimator
+they should measure with, so no second copy of the rule can drift and no helper silently applies the
+default to a caller who chose another
+(`the_budget_helpers_measure_with_the_estimator_they_are_given` pins that). A host with a different
+model passes its own estimator to `select_with` and to those helpers.
+`selection::select_with(kernel, history, view, policy, estimator)`
+takes `&dyn Estimator` as a parameter rather than a policy field, because a policy stays plain
+data — cloneable, comparable, storable — while the size model is behaviour the host owns.
+`select` is that same call with `CharsPerToken`; there is one selection algorithm, not two. The
+estimator is advisory throughout: the kernel takes no cost, `ProposalDef` and `Op` carry no cost
+field, and no kernel path reads a token count (`docs/kernel-v2-contract.md:206-215`, D8).
+
+**The figure reported is gross, and the floor is a floor on gross.** `SelectedSpan::estimated_release`
+is the sum of `estimator.tokens` over the covered message contents and nothing else.
+`the_callers_estimator_decides_the_release_and_so_the_floor` pins that an injected estimator
+changes it, and so changes which spans clear the floor. Gross is not net: net savings subtract the
+summary text the host is about to write and any residue the fold retains, and neither exists when
+`select` runs — the summary is the host's to compose, and its length is unknowable at selection
+time. A host that needs a net figure computes it after writing the summary.
+`SelectionPolicy::min_release` (default `0`, which proposes exactly what the layer proposed
+before) refuses a candidate whose *gross* release falls below the floor. Three consequences:
+
+- The comparison is `estimated_release < min_release`, so a span at exactly the floor is
+  proposed. `a_span_at_exactly_the_release_floor_is_proposed` pins that boundary.
+- The refusal is silent and local, like every other refusal above: the next shorter window of the
+  same run is tried, and a run with no window above the floor yields an empty selection — `Ok`,
+  `is_empty`, `span: None`, and a proposal with no ops that the kernel accepts as a no-op — never
+  an error. `a_span_below_the_release_floor_is_simply_not_proposed` pins it. A host reads the same
+  "nothing to do" it reads when a structural rule refuses, and never has to tell "too small to
+  bother" apart from "nothing foldable" to avoid failing a turn.
+- It removes candidates; it never reorders them. The window order is unchanged, so when the first
+  candidate already clears the floor the proposed span is identical field for field
+  (`the_floor_removes_candidates_and_never_reorders_them`), and when two runs offer candidates of
+  equal release the earlier run still wins (`a_tie_between_equal_release_windows_keeps_the_earlier_one`).
+
+And it is a floor, not a guarantee: a span above the floor can still cost more than it saves, and
+no floor can promise that the projection then fits a budget. That depends on a summary that does
+not exist yet. "At least `min_release` estimated tokens come out" is the whole claim.
+
+**Rounded per message, not on the join.** The release is summed per covered message, each rounded
+up independently, while `source_text` is the newline join of the same contents. For four
+nine-character messages the sum is 12 and the join measures 10 — the join is shorter because a
+separator is not content. The per-message sum is the number that means "what leaves the
+projection", so it is the one the floor compares and the one `tests/policy.rs` pins at
+`:138-145`.
+
+**The deficit saturates at zero.** `budget::headroom(view, limit, estimator)` is
+`limit.saturating_sub(view_tokens(view, estimator))`: usage at or above the limit is zero headroom,
+never a negative number and never a wrapped one. `budget::over_budget(view, limit, estimator)` is
+strict — `view_tokens(view, estimator) > limit` — so at `usage == limit` the projection has exactly
+no headroom and is not yet over. A host that wants the size of the overshoot computes
+`view_tokens(&view, &estimator).saturating_sub(limit)` itself; the selector does not compute it,
+because choosing a span is not a budget decision. `the_deficit_saturates_at_zero_and_never_wraps`
+pins zero at every limit below usage (`0`, `used - 1`, `used`), pins the exact difference when the
+limit is above usage, and pins `headroom(&view, u64::MAX - used, &CharsPerToken)` to
+`u64::MAX - used - used`: near
+the top of the range the subtraction is still a subtraction, not a wrap. The strictness of
+`over_budget` is pinned on both sides of `usage == limit`, and the integration test
+`a_budget_deficit_is_never_negative` repeats the same boundary through the selection-facing API,
+including `!over_budget(&view, u64::MAX)`.
+
+The deficit and the floor are still separate. A host that needs a fold big enough to carry the
+projection back inside a budget passes that shortfall as `min_release` and gets a gross floor
+on the release — which is all it asked for, and less than it may believe it got.
 
 ## Binding, and whose job the check is
 
@@ -261,8 +340,11 @@ accounting, not the projection.
 - **No summarisation.** The summary is the host's. `estimated_release` is produced by the
   named estimator in `src/budget.rs` — a threshold signal, never a provider-accurate token
   count, and never a claim about what a summary will cost.
-- **No minimum-benefit ranking and no budget-aware selection.** Both need a summary and an
-  identified estimator, so both belong to a later slice.
+- **A gross floor, not a budget predicate.** `min_release` compares gross release against a
+  number the caller supplies. It subtracts no summary, retains no residue, and promises no
+  budget fits; a host that wants budget-aware selection computes its shortfall and its net
+  savings itself. There is still no candidate enumeration, no ranking of spans against each
+  other, and no tie-break order beyond the first fit described above.
 - **One span per call.** Multiple independent spans, pinning and refold eligibility are
   deferred.
 - **No new kernel behaviour.** Multi-block plans and interior spans were already accepted

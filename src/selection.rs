@@ -43,11 +43,21 @@
 //! the revision that exists now.
 //!
 //! **Selection is not summarisation.** A span carries the text it replaces
-//! ([`SelectedSpan::source_text`]) and an estimate derived from the named
-//! estimator in [`crate::budget`]. The release figure stays an estimate until a
-//! host supplies a summary; [`Selection::proposal`] takes that summary and refuses
-//! the two shapes the kernel would refuse anyway (blank, or identical to the
-//! source text).
+//! ([`SelectedSpan::source_text`]) and an estimate derived from the estimator the
+//! caller supplied ([`crate::budget::Estimator`]). The release figure stays an
+//! estimate until a host supplies a summary; [`Selection::proposal`] takes that
+//! summary and refuses the two shapes the kernel would refuse anyway (blank, or
+//! identical to the source text).
+//!
+//! **The release figure is gross, and the floor is a floor on gross.** A span's
+//! `estimated_release` is the sum of its covered messages' contents as the estimator
+//! measures them: what the projection stops rendering. It is not net savings, which
+//! would subtract the summary text the host has yet to write and any material the
+//! fold retains — neither exists at selection time, so neither can be subtracted.
+//! `min_release` therefore refuses a span whose *gross* release is too small; it
+//! cannot promise that accepting the span brings the projection inside a budget,
+//! because the net figure is unknown until the summary is written. A span at exactly
+//! the floor is proposed; the comparison is `<`, not `<=`.
 //!
 //! **The source is structured, not just joined.** `source_text` is the newline join
 //! the kernel compares a summary against, and it is not a boundary record: a message
@@ -88,6 +98,10 @@
 //!   instead.
 //! - **It replaces at least `min_covered` messages**, because a one-message
 //!   summary saves nothing — the same minimum `next_fold` applies.
+//! - **It releases at least `min_release` estimated tokens**, gross, as the caller's
+//!   estimator measures them. A refusal here is a refusal like any other: the next
+//!   shorter window is tried, and a run with no window above the floor yields an
+//!   empty selection rather than an error.
 //!
 //! No snapping and no widening: a refused candidate is never repaired by pulling
 //! the refused material back in. It is retried shorter, though, so a run that opens
@@ -119,7 +133,7 @@
 //! earlier structure — a message an earlier block still covers outside the span
 //! keeps that coverage instead of being restated by this proposal.
 
-use crate::budget;
+use crate::budget::{self, Estimator};
 use crate::history::{History, Message};
 use crate::kernel::fold::{self, SummaryRefusal};
 use crate::kernel::{
@@ -128,8 +142,8 @@ use crate::kernel::{
 use crate::tiers;
 use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId};
 
-/// What to protect. Both fields are preferences: the kernel has no opinion about
-/// either, and a host that wants a different span does not need this module.
+/// What to protect. Every field is a preference: the kernel has no opinion about any
+/// of them, and a host that wants a different span does not need this module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionPolicy {
     /// Projection slots at the end that are never proposed. They are the context
@@ -140,11 +154,23 @@ pub struct SelectionPolicy {
     /// saves nothing, and a two-message span is the smallest that can. Counted in
     /// messages, which is what the span covers and what the summary replaces.
     pub min_covered: usize,
+    /// Estimated **gross** tokens a span must release to be proposed. Zero — the
+    /// default — proposes every span that passes the structural rules, which is what
+    /// this layer did before the floor existed.
+    ///
+    /// The figure compared against it is [`SelectedSpan::estimated_release`]: every
+    /// covered message's content as the caller's estimator measures it. Nothing is
+    /// subtracted for the summary the host has not written yet or for material the
+    /// fold retains, so the floor is a floor on gross release, not a promise that the
+    /// projection will fit a budget afterwards. A candidate below the floor is refused
+    /// the same way every other refusal here works — silently, by not being a span —
+    /// and a run where nothing reaches it yields an empty selection, never an error.
+    pub min_release: u64,
 }
 
 impl Default for SelectionPolicy {
     fn default() -> SelectionPolicy {
-        SelectionPolicy { keep_recent: 2, min_covered: 2 }
+        SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
     }
 }
 
@@ -200,7 +226,14 @@ pub struct SelectedSpan {
     /// a boundary record — [`Self::sources`] is.
     pub source_text: String,
     /// Estimated tokens the projection stops counting if this span is accepted,
-    /// using the estimator named in [`crate::budget`]. An estimate, never a
+    /// measured **grossly**: the sum of the covered messages' contents as the
+    /// estimator the caller supplied measures them.
+    ///
+    /// Gross is not net. A summary the host writes costs something, and a fold that
+    /// retains material leaves it in the projection, so the true saving is this figure
+    /// minus both — neither of which exists when the span is selected. Treat it as the
+    /// upper bound a [`SelectionPolicy::min_release`] floor is compared against, and
+    /// not as a prediction of the next `budget::view_tokens`. An estimate, never a
     /// provider-accurate token count.
     pub estimated_release: u64,
 }
@@ -426,11 +459,35 @@ impl std::fmt::Display for SelectionError {
 /// The kernel is read — for the accepted accounting and for the views it still
 /// holds — and never mutated. `view` must describe the same epoch *and* revision
 /// as `history`; anything else is refused as stale rather than planned against.
+///
+/// The release of every candidate is measured with the default
+/// [`budget::CharsPerToken`] estimator. A host with a different size model calls
+/// [`select_with`], which is the same selection with the estimator threaded through;
+/// this function is that call with the default, so there is one selection algorithm
+/// and not two.
 pub fn select(
     kernel: &Kernel,
     history: &History,
     view: &RenderView,
     policy: &SelectionPolicy,
+) -> Result<Selection, SelectionError> {
+    select_with(kernel, history, view, policy, &budget::CharsPerToken)
+}
+
+/// [`select`], with the estimator the caller uses to measure a span's release.
+///
+/// The estimator is advisory and reaches no kernel call: it feeds
+/// [`SelectedSpan::estimated_release`], which exists to be compared against
+/// [`SelectionPolicy::min_release`] and to be shown to a host that wants a number.
+/// It is a parameter rather than a policy field so that a policy stays plain data —
+/// cloneable, comparable and storable — while the size model stays a piece of
+/// behaviour the host owns.
+pub fn select_with(
+    kernel: &Kernel,
+    history: &History,
+    view: &RenderView,
+    policy: &SelectionPolicy,
+    estimator: &dyn Estimator,
 ) -> Result<Selection, SelectionError> {
     if view.epoch != history.epoch() {
         return Err(SelectionError::StaleView { view: view.epoch, history: history.epoch() });
@@ -438,7 +495,7 @@ pub fn select(
     if view.history_rev != history.rev() {
         return Err(SelectionError::StaleRevision { view: view.history_rev, history: history.rev() });
     }
-    let ctx = Ctx { kernel, history, state: kernel.state(), policy };
+    let ctx = Ctx { kernel, history, state: kernel.state(), policy, estimator };
     let end = view.slots.len().saturating_sub(policy.keep_recent);
     let mut run: Vec<&RenderSlot> = Vec::new();
     let mut span: Option<SelectedSpan> = None;
@@ -473,6 +530,11 @@ struct Ctx<'a> {
     history: &'a History,
     state: &'a State,
     policy: &'a SelectionPolicy,
+    /// The size model every candidate is measured with. Threaded from the caller
+    /// rather than constructed here: a character-per-token rule restated in this
+    /// module would be a second spelling of `budget`'s, free to drift from the one a
+    /// host believes it is using.
+    estimator: &'a dyn Estimator,
 }
 
 /// Try the run as a span, and if it is refused, try shorter spans inside it.
@@ -657,8 +719,18 @@ fn candidate(ctx: &Ctx<'_>, index: &RunIndex<'_>, run: &[&RenderSlot], start: us
         return None;
     }
 
+    // Gross release, as the caller's estimator measures it. Nothing is subtracted for
+    // the summary the host will write or for material the fold retains — neither
+    // exists yet — so this is an upper bound on the saving, and the floor it is
+    // compared against is a floor on gross release only. The comparison is strict:
+    // a span at exactly `min_release` is proposed. A shortfall refuses this window
+    // the same way a structural rule does, and the search moves on.
+    let estimated_release: u64 = span_of.iter().map(|m| ctx.estimator.tokens(&m.content)).sum();
+    if estimated_release < ctx.policy.min_release {
+        return None;
+    }
+
     let source_text = span_of.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
-    let estimated_release = span_of.iter().map(|m| budget::estimate_tokens(&m.content)).sum();
     Some(SelectedSpan {
         start: RangePoint::Msg(MsgRef::clone(start_ref)),
         end: RangePoint::Msg(MsgRef::clone(end_ref)),

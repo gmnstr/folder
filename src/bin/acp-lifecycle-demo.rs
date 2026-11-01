@@ -8,7 +8,7 @@
 //!
 //! Run with `cargo run --bin acp-lifecycle-demo`.
 
-use acp_txn::budget::{estimate_tokens, headroom, view_tokens};
+use acp_txn::budget::{estimate_tokens, headroom, view_tokens, CharsPerToken};
 use acp_txn::history::History;
 use acp_txn::journal::Host;
 use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Op, ProposalDef, RenderSlot, RenderView};
@@ -24,7 +24,7 @@ fn heading(step: &str) {
 
 /// The projection the model would read, with slot labels.
 fn show(label: &str, view: &RenderView) {
-    println!("{label} ({} slots, ~{} tokens):", view.slots.len(), view_tokens(view));
+    println!("{label} ({} slots, ~{} tokens):", view.slots.len(), view_tokens(view, &CharsPerToken));
     for (i, slot) in view.slots.iter().enumerate() {
         let text = match slot {
             RenderSlot::Message { msg } => msg.content.clone(),
@@ -75,7 +75,7 @@ fn main() {
     show("projection", &view);
 
     heading("budget says the projection no longer fits");
-    println!("  ~{} tokens shown, {} left under the {limit}-token limit", view_tokens(&view), headroom(&view, limit));
+    println!("  ~{} tokens shown, {} left under the {limit}-token limit", view_tokens(&view, &CharsPerToken), headroom(&view, limit, &CharsPerToken));
 
     heading("policy proposes the oldest foldable span");
     let candidate = next_fold(&history, &view, 2).expect("a span to fold");

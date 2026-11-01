@@ -1,0 +1,34 @@
+== BASELINE
+    test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+    test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+== M1 gate bypassed: src/selection.rs 'if estimated_release < ctx.policy.min_release {' -> 'if false && ...'
+729:    if false && estimated_release < ctx.policy.min_release {
+    test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+    test a_span_below_the_release_floor_is_simply_not_proposed ... FAILED
+    test the_callers_estimator_decides_the_release_and_so_the_floor ... FAILED
+    test the_floor_removes_candidates_and_never_reorders_them ... FAILED
+    test result: FAILED. 43 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+    error: test failed, to rerun pass `--test policy`
+== M2 comparison: '<' -> '<='
+729:    if estimated_release <= ctx.policy.min_release {
+    test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+    test a_span_at_exactly_the_release_floor_is_proposed ... FAILED
+    test the_floor_removes_candidates_and_never_reorders_them ... FAILED
+    test result: FAILED. 44 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+    error: test failed, to rerun pass `--test policy`
+== M3 estimator not threaded: ctx.estimator.tokens -> budget::estimate_tokens
+728:    let estimated_release: u64 = span_of.iter().map(|m| budget::estimate_tokens(&m.content)).sum();
+    test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+    test the_callers_estimator_decides_the_release_and_so_the_floor ... FAILED
+    test result: FAILED. 45 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+    error: test failed, to rerun pass `--test policy`
+== M4 default estimator rounds down: div_ceil -> /
+61:        (text.chars().count() as u64) / CHARS_PER_TOKEN
+    test budget::tests::the_default_estimator_is_one_rule ... FAILED
+    test result: FAILED. 93 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+    error: test failed, to rerun pass `--lib`
+== RESTORED
+    test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+    test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+8d370cecf1b21576014c8a3e9b79ef35992f14ce00b6e02d934be136bfed1be7  src/selection.rs
+6ac4f3cdb1360576d630fbea762e827836e467fae3054d79168db248d28f09ec  src/budget.rs
