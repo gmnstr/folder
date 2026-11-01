@@ -1179,6 +1179,7 @@ fn a_rollup_at_the_top_of_the_scale_is_refused() {
     let hand_built = Rollup {
         children: vec![top, next],
         covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+        versions: vec![0, 0],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1203,6 +1204,7 @@ fn a_rollup_over_a_block_that_is_gone_is_refused() {
     let missing = Rollup {
         children: vec![first, BlockId(99)],
         covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+        versions: vec![0, 0],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1227,6 +1229,7 @@ fn a_rollup_over_a_block_that_is_gone_is_refused() {
     let retired = Rollup {
         children: vec![first, second],
         covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+        versions: vec![0, 0],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1252,6 +1255,7 @@ fn a_rollup_over_non_adjacent_blocks_is_refused() {
     let spanned = Rollup {
         children: vec![first, second],
         covered: vec![MsgId(1), MsgId(2), MsgId(5), MsgId(6)],
+        versions: vec![0, 0],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1325,4 +1329,158 @@ fn a_rollup_respects_the_fan_in_cap() {
     let wider = rollup(&host.kernel, &h, &RollupPolicy { max_children: 3 }).expect("a rollup");
     assert_eq!(wider.children, vec![BlockId(1), BlockId(2), BlockId(3)]);
     assert_eq!(wider.covered.len(), 6, "three children cover six messages");
+}
+
+/// A cap below two is the off switch, and it says so at the door: zero used to read
+/// as "no cap at all" and one as "never fills", so a host that switched the policy
+/// off got either everything or nothing depending on which number it picked.
+///
+/// The two numbers are off for different reasons, and only the first is the guard's
+/// doing: zero would otherwise walk the scan as if the cap did not exist, so the
+/// guard is what stops it. One stops on its own — the group loop breaks before a
+/// group can reach two children, so `build_rollup` is never asked. The assertion
+/// below records both outcomes; it does not credit the guard with both.
+#[test]
+fn a_rollup_policy_below_two_children_is_off() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+    commit_block(&mut host, &h, 3, 4, 5, "messages five and six");
+
+    assert_eq!(
+        rollup(&host.kernel, &h, &RollupPolicy { max_children: 0 }),
+        None,
+        "a cap of zero selects nothing; it is not an unbounded fan-in"
+    );
+    assert_eq!(
+        rollup(&host.kernel, &h, &RollupPolicy { max_children: 1 }),
+        None,
+        "one child is not a level, so a cap of one selects nothing either"
+    );
+    assert!(
+        rollup(&host.kernel, &h, &RollupPolicy { max_children: 2 }).is_some(),
+        "and the same state rolls up once the cap can hold a pair"
+    );
+}
+
+/// A block at the top of the scale cannot be nested, so it is a barrier — not the end
+/// of the scan. The material behind it is still foldable, and returning `None` there
+/// would starve every later pair in the state.
+#[test]
+fn a_top_of_scale_block_does_not_starve_later_pairs() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let top = commit_block_at_tier(&mut host, &h, 1, 0, 1, "at the top", u8::MAX);
+    let first = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+    let second = commit_block(&mut host, &h, 3, 4, 5, "messages five and six");
+
+    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("the pair behind it");
+    assert_eq!(
+        picked.children,
+        vec![first, second],
+        "the top-of-scale block is a barrier, and the pair behind it is still a pair"
+    );
+    assert!(!picked.children.contains(&top), "a block nothing can stand above is not a child");
+    assert_eq!(
+        picked.tier,
+        tiers::deeper(tiers::SUMMARY),
+        "the level comes from the children that were actually picked"
+    );
+}
+
+/// A child whose summary was rewritten keeps its block, its epoch and its material, so
+/// every other check passes and the rollup would describe text that is no longer there.
+#[test]
+fn a_refolded_child_refuses_the_stale_rollup() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+
+    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a pair to roll up");
+    assert_eq!(picked.children, vec![first, second]);
+    assert_eq!(picked.versions, vec![0, 0], "neither child has been rewritten yet");
+
+    let restore = Op::Restore { block: host.kernel.block_ref(first).expect("live block") };
+    let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::carry(m.id)).collect();
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = host.kernel.prepare(&h, def(3, base, vec![restore], dispositions)).expect("prepared");
+    assert!(matches!(
+        host.kernel.accept(&h, &p).expect("accepted"),
+        AcceptOutcome::Committed { .. }
+    ));
+
+    let refold = Op::Refold {
+        block: host.kernel.block_ref(first).expect("live block"),
+        summary: "the opening pair, told again".to_string(),
+        tier: None,
+    };
+    let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::carry(m.id)).collect();
+    let base = host.kernel.issue_view(&h).expect("base view");
+    let p = host.kernel.prepare(&h, def(4, base, vec![refold], dispositions)).expect("prepared");
+    assert!(matches!(
+        host.kernel.accept(&h, &p).expect("accepted"),
+        AcceptOutcome::Committed { .. }
+    ));
+
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        picked
+            .proposal(&host.kernel, &h, ProposalId(5), base, "all four")
+            .unwrap_err(),
+        SelectionError::RollupSummaryMoved { block: first },
+        "the child's summary was replaced since the rollup was picked"
+    );
+
+    let fresh = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a pair to roll up");
+    assert_eq!(fresh.versions, vec![1, 0], "the rewritten child is named with its new version");
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert!(
+        fresh.proposal(&host.kernel, &h, ProposalId(6), base, "all four").is_ok(),
+        "reading the child again is the remedy, and it works"
+    );
+}
+
+/// A versions vector that does not describe these children is not the refold case.
+/// The refold story says the block is the same and its text moved, and the remedy is
+/// to read the child again; a vector of the wrong length says the rollup was picked
+/// from other children, and the remedy is to pick again. The two are told apart
+/// before any child is inspected, so the wrong remedy is never handed out.
+#[test]
+fn a_rollup_with_versions_of_the_wrong_length_is_refused_as_moved() {
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+    let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
+    let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
+
+    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a pair to roll up");
+    assert_eq!(picked.versions.len(), picked.children.len());
+
+    let short = Rollup { versions: vec![0], ..picked.clone() };
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        short
+            .proposal(&host.kernel, &h, ProposalId(3), base, "all four")
+            .unwrap_err(),
+        SelectionError::RollupMoved { block: first },
+        "a short vector cannot describe these children, so it is not a moved summary"
+    );
+
+    let long = Rollup { versions: vec![0, 0, 0], ..picked.clone() };
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert_eq!(
+        long
+            .proposal(&host.kernel, &h, ProposalId(4), base, "all four")
+            .unwrap_err(),
+        SelectionError::RollupMoved { block: first },
+        "a long vector names children this rollup does not, so it is not a moved summary"
+    );
+
+    assert_eq!(picked.children, vec![first, second]);
+    let base = host.kernel.issue_view(&h).expect("base view");
+    assert!(
+        picked.proposal(&host.kernel, &h, ProposalId(5), base, "all four").is_ok(),
+        "the pick itself is still usable; only the doctored copies are not"
+    );
 }

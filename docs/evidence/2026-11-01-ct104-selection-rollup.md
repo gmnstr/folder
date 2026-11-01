@@ -105,3 +105,8 @@ its sha256 re-checked (`04dc95c1…`).
   release. Choosing among several candidate groups is left to the host.
 - A rollup whose children become non-adjacent between `rollup` and `proposal` is refused by
   `proposal` (`RollupNotContiguous`), not re-planned.
+
+The three edge cases found after this document — a cap below two meaning two different things, a
+`u8::MAX` block aborting the scan behind it, and a refolded child passing every check — are fixed
+and measured in `2026-11-01-ct104-rollup-edge-cases.md`. Where the two disagree, that one is
+current.

@@ -230,6 +230,24 @@ covering neither (`the_kernel_still_accepts_a_rollup_the_policy_would_refuse`, m
 exists to avoid, so the policy refuses to build one (`a_rollup_over_non_adjacent_blocks_is_refused`)
 and leaves such a plan to a caller who writes it by hand.
 
+Two children are the smallest a rollup can be, so `max_children` below two means no rollup
+selection at all — zero and one are both the off switch, and `rollup` says so before it scans
+(`a_rollup_policy_below_two_children_is_off`). A cap of zero used to read as "no cap" further
+down the scan, which is the kind of switch that is off only half the time.
+
+A block already at `u8::MAX` is a **barrier**, not a candidate and not the end of the scan.
+Nothing can sit above it, so it can never be a child; its material still separates the groups on
+either side of it, and the pair behind it is still a pair
+(`a_top_of_scale_block_does_not_starve_later_pairs`). Treating the first group that cannot be
+raised as the end of the state would hide every rollup behind one exhausted block.
+
+`proposal` re-checks more than identity. A refolded child keeps its block, its epoch and its
+material, and only its summary changes, so nothing else in the candidate moves — `Rollup` carries
+each child's `refolds` count in `versions`, and a child whose count moved is refused with
+`SelectionError::RollupSummaryMoved { block }` rather than planned against. The remedy is its own:
+read the child again and rewrite the parent summary
+(`a_refolded_child_refuses_the_stale_rollup`).
+
 One call, one level. Deeper rollups are the host's: commit this block, call `rollup` again, and
 the new block is a child the next call can see (`a_rollup_asks_for_the_level_its_children_justify`).
 There is no tree planner here, and the window search above is not reused — a rollup reads the
