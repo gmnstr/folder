@@ -316,7 +316,62 @@ prove the summary is faithful to its sources (summaries are untrusted data), and
 confers no authority beyond §3 and §6: asking mints no view, no commit and no
 capability.
 
-## 8. Acceptance mapping
+## 8. Structural status
+
+`status(kernel, history) -> Result<StructuralStatus, Error>` describes the shape of
+the current projection and the block table in one read. It answers "what shape is
+the context in", never "what does it say": it quotes no block's text and discloses
+nothing a hit would not.
+
+### Outcome order
+
+1. the accepted state does not render → `Error::Unrenderable(ProjectionError)` — an
+   unreconciled rewrite fails here with `StaleEpoch`, the state `recheck` calls
+   `Unverifiable`;
+2. the host's history does not bind → `Error::Unbound(BindError)`;
+3. otherwise → `Ok(StructuralStatus)`.
+
+Rendering comes first for the same reason it does in `inspect` and `recheck`: the
+projection is what a status counts, so a projection that cannot be produced has no
+counts to report. `Unbound` is the different case where the projection rendered but
+the pairing is broken.
+
+`search` fences in the opposite order — `check_binding` before `render` (§2) — and
+that is deliberate rather than an inconsistency: a query against a history that no
+longer binds has nothing current to search, and `render` only refuses a stale epoch,
+so a prefix that changed without advancing the epoch would otherwise be searched
+before it was refused. A status has no query to answer, so it counts first and
+fences second.
+
+### What a status carries
+
+| field | meaning |
+| --- | --- |
+| `address` | `store`, `incarnation`, `epoch`, `history_rev`, `kernel_rev` — the same identity context a hit carries (§3), taken from accepted state and carrying no target and no view |
+| `projection_slots` | how many slots `Kernel::render` produces for the current projection: messages printed verbatim plus summaries |
+| `blocks` | accepted blocks by disclosure — `shown` when the projection emits a summary slot for the block, `hidden` when the block is accepted and no slot stands for it (§7), plus `retired_unfolded` and `retired_consumed` for the two terminal retirements |
+| `tiers` | accepted (non-retired) blocks per tier rung, ascending — the compression structure that exists now. A rung with no block is absent rather than reported as zero |
+
+**Retired blocks are counted, never described.** The counts name no summary, no
+cover set and no child list, so D6 holds: historical material stays undisclosed. A
+count is not disclosure in the §3 sense either — it is a property of accepted state
+that any `&Kernel` holder derives from `state().blocks`.
+
+### Freshness
+
+A status is a read taken at one instant and is fresh when returned. It carries no
+hit, so there is nothing to `recheck`: take a new status and compare, or recheck the
+individual blocks through `inspect`/`recheck` (§4, §7).
+
+### Non-claims
+
+No compressible-region policy (`policy::next_fold`) and no budget or token estimate
+(`budget::estimate_tokens`) is reported: the roadmap defers those to Phase 3, and a
+token figure here would be the named-estimator question this slice does not answer.
+No ranking, no index, no per-message enumeration, no view or ref minted, and no
+authority beyond §3 and §6.
+
+## 9. Acceptance mapping
 
 | roadmap requirement | where |
 | --- | --- |
@@ -331,4 +386,7 @@ capability.
 | inspect provenance, tier, coverage, relationships, status, depths | §7 `Inspection` |
 | inspection discloses no material the projection does not show | §7 D9; `a_block_the_projection_does_not_show_is_inspected_without_its_summary` |
 | inspection is a pure read that mints no view or ref | §7; `inspection_is_a_read_that_mints_nothing` |
+| status for compression structure and existing blocks | §8 `StructuralStatus` |
+| structural status is a pure read | §8; `status_is_a_read_that_mints_nothing` |
+| no policy or budget exposure (deferred to Phase 3) | §8 non-claims |
 | tests: empty, stale, invalidated, disclosure boundaries | `src/discovery.rs` test module |

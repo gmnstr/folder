@@ -221,6 +221,50 @@ pub struct Inspection {
     pub hit: Option<Found>,
 }
 
+/// Which generation a structural status describes. No target and no view (§3, §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusAddress {
+    /// The host namespace the kernel is bound to.
+    pub store: StoreId,
+    /// The host lifetime the kernel was recovered into.
+    pub incarnation: Incarnation,
+    /// The history generation the accepted state was reconciled against.
+    pub epoch: Epoch,
+    /// The history revision the accepted state is bound to.
+    pub history_rev: HistoryRev,
+    /// The kernel revision this status describes.
+    pub kernel_rev: KernelRev,
+}
+
+/// How the accepted blocks stand against the current projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockCounts {
+    /// Accepted blocks whose summary the projection prints.
+    pub shown: usize,
+    /// Accepted blocks with no slot in the projection — structure without material.
+    pub hidden: usize,
+    /// Blocks retired by unfolding.
+    pub retired_unfolded: usize,
+    /// Blocks retired by being consumed into a parent.
+    pub retired_consumed: usize,
+}
+
+/// The shape of the current projection and the block table (§8).
+///
+/// Counts, not contents: the status names no block's text, so it reports the same
+/// structure a `&Kernel` holder could derive and nothing more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralStatus {
+    /// Who says it, and which generation it describes.
+    pub address: StatusAddress,
+    /// Slots the projection produces: verbatim messages plus summaries.
+    pub projection_slots: usize,
+    /// Accepted blocks, split by how the projection treats them.
+    pub blocks: BlockCounts,
+    /// Accepted blocks per tier rung, ascending. A rung with no block is absent.
+    pub tiers: Vec<(u8, usize)>,
+}
+
 /// How the projection shows a message now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disclosure {
@@ -421,6 +465,54 @@ pub fn inspect(kernel: &Kernel, history: &History, block: BlockId) -> Result<Ins
     })
 }
 
+/// Describe the shape of the current projection and the block table. Reads only.
+///
+/// See `docs/discovery-contract.md` §8. Rendering comes first, so an unreconciled
+/// rewrite is `Unrenderable(StaleEpoch)` rather than a status of a projection the
+/// kernel has not re-examined; a history that still renders but no longer binds is
+/// `Unbound`. Neither refusal carries a count.
+pub fn status(kernel: &Kernel, history: &History) -> Result<StructuralStatus, Error> {
+    let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
+    kernel.check_binding(history).map_err(Error::Unbound)?;
+    let state = kernel.state();
+    let mut blocks = BlockCounts::default();
+    let mut tiers: Vec<(u8, usize)> = Vec::new();
+    for block in state.blocks.values() {
+        match block.status {
+            BlockStatus::Active => {
+                // Same test `inspect` uses: shown means the projection emitted a
+                // summary slot, not that the block is accepted.
+                if summary_slot(&rendered, block.id).is_some() {
+                    blocks.shown += 1;
+                } else {
+                    blocks.hidden += 1;
+                }
+                match tiers.iter_mut().find(|(tier, _)| *tier == block.tier) {
+                    Some((_, count)) => *count += 1,
+                    None => tiers.push((block.tier, 1)),
+                }
+            }
+            // Retirements are counted, never described: no summary, no cover set,
+            // no child list (contract §8, D6/D9).
+            BlockStatus::Retired(Retirement::Unfolded) => blocks.retired_unfolded += 1,
+            BlockStatus::Retired(Retirement::Consumed(_)) => blocks.retired_consumed += 1,
+        }
+    }
+    tiers.sort_unstable();
+    Ok(StructuralStatus {
+        address: StatusAddress {
+            store: state.store,
+            incarnation: state.incarnation,
+            epoch: state.epoch,
+            history_rev: state.history_rev,
+            kernel_rev: state.kernel_rev,
+        },
+        projection_slots: rendered.len(),
+        blocks,
+        tiers,
+    })
+}
+
 /// Re-establish whether `hit` still describes the current projection.
 ///
 /// The revisions recorded in the hit are *not* the test: an append advances them
@@ -613,6 +705,18 @@ mod tests {
 
     /// Fold `span` (inclusive indices) into one block, covering exactly that span.
     fn fold(kernel: &mut Kernel, h: &History, proposal: u64, span: (usize, usize), summary: &str) -> BlockId {
+        fold_at_tier(kernel, h, proposal, span, summary, 1)
+    }
+
+    /// The same fold, at an explicit tier, so a fixture can build more than one rung.
+    fn fold_at_tier(
+        kernel: &mut Kernel,
+        h: &History,
+        proposal: u64,
+        span: (usize, usize),
+        summary: &str,
+        tier: u8,
+    ) -> BlockId {
         let view = kernel.issue_view(h).expect("view");
         let op = {
             let issued = kernel.view(view).expect("issued view");
@@ -623,7 +727,7 @@ mod tests {
                 },
                 children: vec![],
                 summary: summary.to_string(),
-                tier: 1,
+                tier,
             }
         };
         let dispositions: Vec<Disposition> = h
@@ -1360,5 +1464,155 @@ mod tests {
                 found: rewritten.epoch(),
             }))
         );
+    }
+
+    #[test]
+    fn a_status_describes_the_rendered_projection() {
+        let (h, k, _block) = folded();
+        let reported = status(&k, &h).expect("status");
+        assert_eq!(reported.projection_slots, 2, "one summary and the message after it");
+        assert_eq!(
+            reported.blocks,
+            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 0 }
+        );
+        assert_eq!(reported.tiers, vec![(1, 1)]);
+        let (store, incarnation) = k.identity();
+        assert_eq!(
+            reported.address,
+            StatusAddress {
+                store,
+                incarnation,
+                epoch: Epoch(1),
+                history_rev: h.rev(),
+                kernel_rev: k.state().kernel_rev,
+            },
+            "the status names the generation it counted, not the one it was asked in"
+        );
+    }
+
+    #[test]
+    fn an_empty_projection_has_nothing_to_count() {
+        let h = History::new();
+        let k = Kernel::new(&h);
+        let reported = status(&k, &h).expect("status");
+        assert_eq!(reported.projection_slots, 0);
+        assert_eq!(reported.blocks, BlockCounts::default());
+        assert!(reported.tiers.is_empty(), "no rung is invented for an absent tier");
+    }
+
+    #[test]
+    fn a_hidden_block_is_counted_as_structure_not_material() {
+        let (h, mut k, _block) = folded();
+        let view = k.issue_view(&h).expect("view");
+        let retained: Vec<Disposition> = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+        assert!(commit(&mut k, &h, 2, view, vec![], retained).is_empty());
+        let reported = status(&k, &h).expect("status");
+        assert_eq!(
+            reported.blocks,
+            BlockCounts { shown: 0, hidden: 1, retired_unfolded: 0, retired_consumed: 0 }
+        );
+        assert_eq!(reported.projection_slots, 3, "the withdrawn block prints its messages verbatim");
+        assert_eq!(reported.tiers, vec![(1, 1)], "a hidden block is still accepted structure");
+    }
+
+    #[test]
+    fn a_consumed_child_is_counted_retired_not_listed_as_a_block() {
+        let (h, k, _parent, _child) = nested();
+        let reported = status(&k, &h).expect("status");
+        assert_eq!(reported.projection_slots, 1, "everything sits inside the parent summary");
+        assert_eq!(
+            reported.blocks,
+            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 1 }
+        );
+        assert_eq!(reported.tiers, vec![(2, 1)], "the consumed child's rung is gone with it");
+    }
+
+    #[test]
+    fn an_unfolded_block_retires_its_rung() {
+        let (h, mut k, block) = folded();
+        unfold(&mut k, &h, 2, block);
+        let reported = status(&k, &h).expect("status");
+        assert_eq!(reported.projection_slots, 3, "unfolding brings the messages back");
+        assert_eq!(
+            reported.blocks,
+            BlockCounts { shown: 0, hidden: 0, retired_unfolded: 1, retired_consumed: 0 }
+        );
+        assert!(reported.tiers.is_empty());
+    }
+
+    #[test]
+    fn the_tiers_are_reported_in_ascending_order_not_creation_order() {
+        // The blocks are created deepest-first, so `BTreeMap<BlockId, Block>` visits
+        // tier 2 before tier 1: passing without the sort would report the rungs in
+        // the order they were allocated.
+        let h = history(&["alpha", "beta", "gamma", "delta"]);
+        let mut k = Kernel::new(&h);
+        let deeper = fold_at_tier(&mut k, &h, 1, (2, 3), "second rung", 2);
+        let view = k.issue_view(&h).expect("view");
+        let op = {
+            let issued = k.view(view).expect("issued view");
+            Op::FoldRange {
+                range: FoldRange {
+                    start: issued.msg_ref_at(0).expect("start ref").into(),
+                    end: issued.msg_ref_at(1).expect("end ref").into(),
+                },
+                children: vec![],
+                summary: "first rung".to_string(),
+                tier: 1,
+            }
+        };
+        // The deeper block keeps its coverage: carrying is what stops a second fold
+        // from silently withdrawing the summary the first one already stands for.
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| if i <= 1 { Disposition::cover(m.id, 0) } else { Disposition::carry(m.id) })
+            .collect();
+        let shallower = commit(&mut k, &h, 2, view, vec![op], dispositions);
+        assert_eq!(shallower.len(), 1);
+        assert_ne!(shallower[0], deeper);
+
+        let reported = status(&k, &h).expect("status");
+        assert_eq!(reported.projection_slots, 2, "two summaries, no verbatim message");
+        assert_eq!(
+            reported.blocks,
+            BlockCounts { shown: 2, hidden: 0, retired_unfolded: 0, retired_consumed: 0 }
+        );
+        assert_eq!(reported.tiers, vec![(1, 1), (2, 1)], "rungs ascend, one block each");
+    }
+
+    #[test]
+    fn status_refuses_a_history_that_does_not_bind() {
+        let (h, k, _block) = folded();
+        let mut diverged = h.clone();
+        assert!(diverged.inject_host_content_deviation(MsgId(1), "alpha reply"));
+        assert_eq!(diverged.rev(), h.rev());
+        assert_eq!(status(&k, &diverged), Err(Error::Unbound(BindError::PrefixDiverged { at: 0 })));
+    }
+
+    #[test]
+    fn an_unreconciled_rewrite_has_no_status() {
+        let (h, k, _block) = folded();
+        let carried = h.carry_all();
+        let mut rewritten = h.clone();
+        rewritten.rewrite(&carried).expect("rewritten");
+        assert_eq!(
+            status(&k, &rewritten),
+            Err(Error::Unrenderable(ProjectionError::StaleEpoch {
+                expected: Epoch(1),
+                found: rewritten.epoch(),
+            }))
+        );
+    }
+
+    #[test]
+    fn status_is_a_read_that_mints_nothing() {
+        let (h, k, _block) = folded();
+        let before = k.state().clone();
+        let next_view = k.state().next_view;
+        let _ = status(&k, &h).expect("status");
+        assert_eq!(*k.state(), before, "status reads accepted state and changes none of it");
+        assert_eq!(k.state().next_view, next_view, "asking mints no view id");
     }
 }
