@@ -75,6 +75,8 @@ pub enum CodecError {
     /// Bytes left over after the value. A record whose surplus bytes are ignored
     /// could hide a field this build does not know about.
     TrailingBytes { at: usize },
+    /// Accepted exclusion receipts and the required extension disagree.
+    ExclusionLedgerMismatch,
 }
 
 impl std::fmt::Display for CodecError {
@@ -92,6 +94,7 @@ impl std::fmt::Display for CodecError {
             CodecError::OutOfRange { at, value } => write!(f, "value {} at byte {} does not fit usize", value, at),
             CodecError::InvalidUtf8 { at } => write!(f, "invalid UTF-8 in string at byte {}", at),
             CodecError::TrailingBytes { at } => write!(f, "trailing bytes at byte {}", at),
+            CodecError::ExclusionLedgerMismatch => write!(f, "exclusion ledger does not match accepted receipts"),
         }
     }
 }
@@ -805,6 +808,10 @@ fn write_op(writer: &mut Writer, value: &Op) {
             writer.string(summary);
             write_option(writer, tier, write_tier);
         }
+        Op::Exclude { message } => {
+            writer.tag(5);
+            write_msg_ref(writer, message);
+        }
     }
 }
 
@@ -843,6 +850,7 @@ fn read_op(reader: &mut Reader<'_>) -> Result<Op, CodecError> {
             let tier = read_option(reader, read_tier)?;
             Ok(Op::Refold { block, summary, tier })
         }
+        5 => Ok(Op::Exclude { message: read_msg_ref(reader)? }),
         other => Err(CodecError::InvalidTag { at, tag: other }),
     }
 }
@@ -926,6 +934,15 @@ fn write_state(writer: &mut Writer, state: &State) {
     write_map(writer, &state.rendered, write_view_id, write_render_view);
     write_map(writer, &state.applied, write_proposal_id, write_applied);
     write_map(writer, &state.accounting, write_msg_id, write_accounted);
+    // Preserve the exact legacy encoding when no exclusion has ever been made.
+    // An old decoder refuses the extension rather than ignoring it.
+    if !state.excluded.is_empty() {
+        writer.tag(0xe1);
+        writer.count(state.excluded.len());
+        for id in &state.excluded {
+            write_msg_id(writer, id);
+        }
+    }
 }
 
 fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
@@ -944,6 +961,35 @@ fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
     let rendered = read_map(reader, read_view_id, read_render_view)?;
     let applied = read_map(reader, read_proposal_id, read_applied)?;
     let accounting = read_map(reader, read_msg_id, read_accounted)?;
+    let mut excluded = BTreeSet::new();
+    if reader.remaining() != 0 {
+        let (at, tag) = reader.tag()?;
+        if tag != 0xe1 {
+            return Err(CodecError::TrailingBytes { at });
+        }
+        let count = reader.count()?;
+        if count == 0 {
+            return Err(CodecError::NonCanonicalOrder { at });
+        }
+        let mut previous = None;
+        for index in 0..count {
+            let id = read_msg_id(reader)?;
+            if previous.is_some_and(|last| last >= id) {
+                return Err(CodecError::NonCanonicalOrder { at: index });
+            }
+            excluded.insert(id);
+            previous = Some(id);
+        }
+    }
+    let declared: BTreeSet<_> = applied.values().flat_map(|entry: &Applied| &entry.proposal.ops).filter_map(|op| {
+        match op {
+            Op::Exclude { message } => Some(message.id),
+            _ => None,
+        }
+    }).collect();
+    if declared != excluded {
+        return Err(CodecError::ExclusionLedgerMismatch);
+    }
     Ok(State {
         store,
         incarnation,
@@ -960,6 +1006,7 @@ fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
         rendered,
         applied,
         accounting,
+        excluded,
     })
 }
 
@@ -1039,6 +1086,27 @@ mod tests {
         let mut bytes = encode_state(&bootstrap_state());
         bytes.push(0);
         assert_eq!(decode_state(&bytes), Err(CodecError::TrailingBytes { at: bytes.len() - 1 }));
+    }
+
+    #[test]
+    fn exclusion_extension_rejects_noncanonical_and_unmatched_ledgers() {
+        let base = encode_state(&bootstrap_state());
+        let extension = |ids: &[MsgId]| {
+            let mut writer = Writer::new();
+            writer.tag(0xe1);
+            writer.count(ids.len());
+            for id in ids {
+                write_msg_id(&mut writer, id);
+            }
+            let mut bytes = base.clone();
+            bytes.extend(writer.into_bytes());
+            bytes
+        };
+        assert!(matches!(decode_state(&extension(&[])), Err(CodecError::NonCanonicalOrder { .. })));
+        for ids in [[MsgId(2), MsgId(1)], [MsgId(1), MsgId(1)]] {
+            assert!(matches!(decode_state(&extension(&ids)), Err(CodecError::NonCanonicalOrder { .. })));
+        }
+        assert_eq!(decode_state(&extension(&[MsgId(1)])), Err(CodecError::ExclusionLedgerMismatch));
     }
 
     #[test]

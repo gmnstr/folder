@@ -241,6 +241,9 @@ pub enum Op {
     /// and tier. A block that was not restored cannot be refolded: the host has to
     /// see the text before it can summarise it again.
     Refold { block: BlockRef, summary: String, tier: Option<u8> },
+    /// Permanently prohibit verbatim projection and rendered declared provenance
+    /// containing this identity. The same transaction must establish that condition.
+    Exclude { message: MsgRef },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,6 +376,10 @@ pub enum ProjectionError {
     /// projection, so a rewrite has not been reconciled yet. Rendering it would
     /// print a summary for text the kernel has not re-examined.
     StaleEpoch { expected: Epoch, found: Epoch },
+    /// A permanent exclusion obligation would be violated.
+    ExcludedMessage(MsgId),
+    /// A rendered block declares an excluded identity in its transitive provenance.
+    ExcludedProvenance { block: BlockId, msg: MsgId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,6 +407,9 @@ pub struct State {
     pub rendered: BTreeMap<ViewId, RenderView>,
     pub applied: BTreeMap<ProposalId, Applied>,
     pub accounting: BTreeMap<MsgId, Accounted>,
+    /// Permanent identity-based structural exclusion obligations, independent of
+    /// the current accounting and retained even when a rewrite removes an identity.
+    pub excluded: BTreeSet<MsgId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +466,8 @@ pub enum Defect {
     /// room left. Refusing is the only safe answer: a wrapped generation would
     /// re-validate references naming a summary that has since been replaced.
     RefoldLimit { block: BlockId },
+    /// Exclusion obligations must agree with the durable accepted receipts.
+    ExclusionLedgerMismatch,
     Cycle(BlockId),
     PlanDrift,
 }
@@ -574,6 +586,7 @@ impl Kernel {
                 rendered: BTreeMap::new(),
                 applied: BTreeMap::new(),
                 accounting: BTreeMap::new(),
+                excluded: BTreeSet::new(),
             },
         }
     }
@@ -921,7 +934,8 @@ impl Kernel {
         // new. Restating the current dispositions, or restating different ones (an
         // explicit retain that withdraws a cover), is a real change and must be
         // durable: otherwise a host could not withdraw a summary at all.
-        if plan.blocks.is_empty() && plan.actions.is_empty() && self.accounting_unchanged(&accounting) {
+        let adds_exclusion = p.ops.iter().any(|op| matches!(op, Op::Exclude { message } if !self.state.excluded.contains(&message.id)));
+        if plan.blocks.is_empty() && plan.actions.is_empty() && !adds_exclusion && self.accounting_unchanged(&accounting) {
             return Ok(AcceptOutcome::NoOp);
         }
         // Publish onto a state the validity check has not seen yet, then prove the
@@ -991,6 +1005,11 @@ impl Kernel {
         // projection is explicit state rather than something a reader has to infer
         // from the proposal history.
         self.state.accounting = accounting;
+        for op in &p.ops {
+            if let Op::Exclude { message } = op {
+                self.state.excluded.insert(message.id);
+            }
+        }
         self.state.applied.insert(p.id, Applied { commit_rev: self.state.commit_rev, proposal: p.clone() });
     }
 
@@ -1247,6 +1266,11 @@ impl Kernel {
         dispositions: &[Disposition],
     ) -> Result<Plan, Fault> {
         self.check_base_view(base, history)?;
+        for (oi, op) in ops.iter().enumerate() {
+            if let Op::Exclude { message } = op {
+                self.validate_ref(history, message).map_err(|err| Fault::Ref { op: oi, index: 0, err })?;
+            }
+        }
         // Blocks this proposal retires, mapped to the index of the block that
         // consumes them. Built before accounting so coverage can be redirected.
         let mut consumed: BTreeMap<BlockId, usize> = BTreeMap::new();
@@ -1601,6 +1625,15 @@ impl State {
         if !self.spent.contains(&self.incarnation) {
             return Err(Defect::LifetimeUnrecorded { incarnation: self.incarnation });
         }
+        let declared: BTreeSet<MsgId> = self.applied.values().flat_map(|applied| &applied.proposal.ops).filter_map(|op| {
+            match op {
+                Op::Exclude { message } => Some(message.id),
+                _ => None,
+            }
+        }).collect();
+        if declared != self.excluded {
+            return Err(Defect::ExclusionLedgerMismatch);
+        }
         for (id, b) in &self.blocks {
             check_block_shape(*id, b, &self.blocks)?;
             check_retirement_status(*id, b, &self.blocks)?;
@@ -1637,6 +1670,9 @@ impl State {
                 None => return Err(ProjectionError::UnboundAccounting { msg: *msg }),
             };
             Self::check_disposition(*msg, accounted)?;
+            if accounted.retain && self.excluded.contains(msg) {
+                return Err(ProjectionError::ExcludedMessage(*msg));
+            }
             let block = match accounted.cover {
                 Some(block) => block,
                 None => continue,
@@ -1659,6 +1695,9 @@ impl State {
                     sources.get(&block).expect("just inserted")
                 }
             };
+            if let Some(msg) = set.intersection(&self.excluded).next() {
+                return Err(ProjectionError::ExcludedProvenance { block, msg: *msg });
+            }
             let anchor = set.iter().filter_map(|id| seq_of.get(id)).map(|seq| *seq).min();
             if let Some(anchor) = anchor {
                 Self::claim_position(&mut anchors, anchor, block)?;

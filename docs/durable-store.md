@@ -104,6 +104,14 @@ The decoder treats every length field as untrusted: a length larger than the rem
 `Truncated { at, need, have }` and never a panic. The codec carries no checksum of its own; integrity
 belongs to the frame (§2.2), so a state body is only ever decoded from a frame whose CRC matched.
 
+States without structural-exclusion obligations retain the original encoding. A state with
+obligations appends a tagged, ascending nonempty identity set; accepted `Exclude` operations are
+also recorded in the proposal ledger. Decoding and recovery require the two ledgers to agree.
+An older reader cannot decode the new operation or the appended field: a checksum-valid unknown
+payload is a semantic frame error, not a discardable tail. Thus it refuses the journal rather than
+silently treating an acknowledged exclusion as absent. Older binaries cannot use such a journal;
+retain a rollback floor to detect restoration of an older, otherwise valid journal.
+
 Decoding does not by itself establish that a `State` is coherent. That is `Kernel::from_state`, which
 re-validates provenance, block shape, retirement chains and accounting; recovery always runs it.
 
@@ -397,6 +405,10 @@ These are guarantees that follow from the write and sync order, but this reposit
 take the page cache away: no `dm-flakey`, no device removal, no privileged namespace (`unshare` is
 EPERM on the vault host). They must not be cited as measured.
 
+* **Structural exclusion across process death.** Exclusion is covered by recovery,
+  compaction and truncation tests, but the real-process abort tests do not exercise
+  an exclusion transaction. Crash survival of that transaction is not separately
+  established by those tests.
 * **Power-loss ordering.** Payload write + `sync_data` precede commit write + `sync_data`, so a
   power loss can only ever lose the tail (the newest commit or an uncommitted payload). Losing a
   commit while keeping its payload is the only degradation, and recovery discards it. This is an

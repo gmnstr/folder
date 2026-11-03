@@ -306,9 +306,18 @@ Which party owes which promise:
   cover can appear both verbatim and in a summary, and an omitted message can
   appear nowhere. Ordinary omission suppresses verbatim output only: a rendered
   host-authored summary may still have that message in its declared provenance
-  and may be influenced by it. Strict structural exclusion would require an
-  independent obligation and guards on later transitions; it is not provided by
-  `omit`, nor does provenance prove the semantic content of arbitrary text. See
+  and may be influenced by it. Strict structural exclusion is a separate,
+  permanent identity obligation, requested by `Op::Exclude` with a valid message
+  reference; ordinary `omit` does not create it. The same accepted transaction
+  must suppress verbatim output and stop rendering every block whose declared
+  transitive provenance contains that identity. The caller must supply the necessary
+  omission and block actions in the same proposal; the kernel checks the resulting
+  state rather than constructing those actions. An unsafe candidate is rejected
+  without changing state. Subsequent acceptance, rendering and recovery reject
+  states that violate an obligation. Reconciliation retains the obligation even
+  if the identity leaves the history. This is a structural projection guarantee,
+  not deletion of stored content, a restriction on other APIs, or a proof of the
+  semantic content of arbitrary host-authored summaries. See
   `docs/evidence/acp-formal-2026-11-03/REPORT.md` for the abstract model and its
   limits; its theorems are not proofs of Rust acceptance.
 * **I7** Acceptance is all-or-nothing across blocks, actions and accounting.

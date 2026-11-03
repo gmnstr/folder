@@ -12,7 +12,7 @@ use acp_txn::identity::{recover, RecoveryPoint};
 use acp_txn::journal::{Host, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef, RangeError,
-    RefError, Rendered, Retirement, View,
+    ProjectionError, RefError, Rendered, Retirement, View,
 };
 use acp_txn::retrieval::{self, Depth};
 use acp_txn::{BlockId, Incarnation, MsgId, ProposalId, RollbackSeq, Seq, StoreId, ViewId};
@@ -147,6 +147,129 @@ fn text(host: &Host, h: &History) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn exclusion_is_atomic_and_blocks_verbatim_and_declared_provenance() {
+    let h = hist(3);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let excluded = h.items()[0].id;
+    let block = commit_range(&mut host, &h, 1, 0, 1, "old summary");
+    let view = host.kernel.issue_view(&h).unwrap();
+    let message = host.kernel.view(view).unwrap().msg_ref_at(0).unwrap();
+    let exclude = Op::Exclude { message: message.clone() };
+    let dispositions: Vec<_> = h.items().iter().map(|m| {
+        if m.id == excluded { Disposition::omit(m.id, OmitReason::PolicyBudget) } else { Disposition::carry(m.id) }
+    }).collect();
+    let invalid = host.kernel.prepare(&h, def(2, view, vec![exclude.clone()], dispositions.clone())).unwrap();
+    let before = host.kernel.state().clone();
+    assert!(matches!(host.kernel.accept(&h, &invalid), Err(Fault::Projection(ProjectionError::ExcludedProvenance { block: b, msg })) if b == block && msg == excluded));
+    assert_eq!(*host.kernel.state(), before, "rejection must roll back the entire transaction");
+
+    let unfold = unfold_op(&host, block);
+    let valid = host.kernel.prepare(&h, def(3, view, vec![exclude, unfold], dispositions)).unwrap();
+    assert!(matches!(host.kernel.accept(&h, &valid), Ok(AcceptOutcome::Committed { .. })));
+    assert!(host.kernel.state().excluded.contains(&excluded));
+    assert!(!text(&host, &h).contains("message 1"));
+    assert!(!text(&host, &h).contains("old summary"));
+
+    let view = host.kernel.issue_view(&h).unwrap();
+    let retain = host.kernel.prepare(&h, def(4, view, vec![], retain_all(&h))).unwrap();
+    let before = host.kernel.state().clone();
+    assert_eq!(host.kernel.accept(&h, &retain), Err(Fault::Projection(ProjectionError::ExcludedMessage(excluded))));
+    assert_eq!(*host.kernel.state(), before);
+
+    let refs = vec![host.kernel.view(view).unwrap().msg_ref_at(0).unwrap(), host.kernel.view(view).unwrap().msg_ref_at(1).unwrap()];
+    let fold = Op::Fold { sources: refs, children: vec![], summary: "new summary".into(), tier: 1 };
+    let dispositions = vec![Disposition::omit(excluded, OmitReason::PolicyBudget), Disposition::cover(h.items()[1].id, 0), Disposition::retain(h.items()[2].id)];
+    let candidate = host.kernel.prepare(&h, def(5, view, vec![fold], dispositions)).unwrap();
+    let before = host.kernel.state().clone();
+    assert!(matches!(host.kernel.accept(&h, &candidate), Err(Fault::Projection(ProjectionError::ExcludedProvenance { msg, .. })) if msg == excluded));
+    assert_eq!(*host.kernel.state(), before);
+}
+
+#[test]
+fn exclusion_recovery_refuses_missing_or_unsafe_ledger() {
+    let h = hist(2);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let excluded = h.items()[0].id;
+    let view = host.kernel.issue_view(&h).unwrap();
+    let message = host.kernel.view(view).unwrap().msg_ref_at(0).unwrap();
+    let dispositions = vec![Disposition::omit(excluded, OmitReason::PolicyBudget), Disposition::retain(h.items()[1].id)];
+    let candidate = host.kernel.prepare(&h, def(1, view, vec![Op::Exclude { message }], dispositions)).unwrap();
+    host.kernel.accept(&h, &candidate).unwrap();
+    let bytes = acp_txn::store::encode_state(host.kernel.state());
+    for cut in 0..bytes.len() {
+        assert!(acp_txn::store::decode_state(&bytes[..cut]).is_err(), "truncated exclusion state decoded at {cut}");
+    }
+    let decoded = acp_txn::store::decode_state(&bytes).unwrap();
+    assert_eq!(decoded, *host.kernel.state());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(matches!(acp_txn::store::decode_state(&trailing), Err(acp_txn::store::CodecError::TrailingBytes { .. })));
+    assert!(acp_txn::kernel::Kernel::from_state(decoded.clone()).is_ok());
+    let mut missing = decoded.clone();
+    missing.excluded.clear();
+    assert_eq!(acp_txn::store::decode_state(&acp_txn::store::encode_state(&missing)), Err(acp_txn::store::CodecError::ExclusionLedgerMismatch));
+    assert!(matches!(acp_txn::kernel::Kernel::from_state(missing), Err(Fault::Defect(Defect::ExclusionLedgerMismatch))));
+    let mut unsafe_state = decoded;
+    unsafe_state.accounting.insert(excluded, acp_txn::kernel::Accounted { retain: true, cover: None, omit: None });
+    assert!(matches!(acp_txn::kernel::Kernel::from_state(unsafe_state), Err(Fault::Projection(ProjectionError::ExcludedMessage(id))) if id == excluded));
+}
+
+#[test]
+fn exclusion_survives_rewrite_and_removal_of_the_identity() {
+    let mut h = hist(2);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let excluded = h.items()[0].id;
+    let view = host.kernel.issue_view(&h).unwrap();
+    let message = host.kernel.view(view).unwrap().msg_ref_at(0).unwrap();
+    let dispositions = vec![Disposition::omit(excluded, OmitReason::PolicyBudget), Disposition::retain(h.items()[1].id)];
+    let candidate = host.kernel.prepare(&h, def(1, view, vec![Op::Exclude { message }], dispositions)).unwrap();
+    host.kernel.accept(&h, &candidate).unwrap();
+    h.rewrite(&h.carry_all()).unwrap();
+    assert!(matches!(host.kernel.reconcile(&h), acp_txn::kernel::Reconciliation::Reconciled { .. }));
+    assert!(host.kernel.state().excluded.contains(&excluded));
+    assert!(!text(&host, &h).contains("message 1"));
+    let mut authored = h.carry_all();
+    authored.remove(0);
+    h.rewrite(&authored).unwrap();
+    assert!(matches!(host.kernel.reconcile(&h), acp_txn::kernel::Reconciliation::Reconciled { .. }));
+    assert!(host.kernel.state().excluded.contains(&excluded));
+    assert!(acp_txn::kernel::Kernel::from_state(host.kernel.state().clone()).is_ok());
+}
+
+#[test]
+fn exclusion_checks_transitive_child_provenance() {
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let child = commit_range(&mut host, &h, 1, 1, 2, "child");
+    let parent = fold_around_child(&mut host, &h, 2, child, "parent");
+    let excluded = h.items()[1].id;
+    let view = host.kernel.issue_view(&h).unwrap();
+    let message = host.kernel.view(view).unwrap().msg_ref_at(1).unwrap();
+    let dispositions: Vec<_> = h.items().iter().map(|m| {
+        if m.id == excluded { Disposition::omit(m.id, OmitReason::PolicyBudget) } else { Disposition::carry(m.id) }
+    }).collect();
+    let candidate = host.kernel.prepare(&h, def(3, view, vec![Op::Exclude { message }], dispositions)).unwrap();
+    assert!(matches!(host.kernel.accept(&h, &candidate), Err(Fault::Projection(ProjectionError::ExcludedProvenance { block, msg })) if block == parent && msg == excluded));
+    assert!(!host.kernel.state().excluded.contains(&excluded));
+}
+
+#[test]
+fn exclusion_of_already_omitted_message_is_not_a_noop() {
+    let h = hist(2);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let excluded = h.items()[0].id;
+    let view = host.kernel.issue_view(&h).unwrap();
+    let omitted = vec![Disposition::omit(excluded, OmitReason::PolicyBudget), Disposition::retain(h.items()[1].id)];
+    let candidate = host.kernel.prepare(&h, def(1, view, vec![], omitted)).unwrap();
+    host.kernel.accept(&h, &candidate).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let message = host.kernel.view(view).unwrap().msg_ref_at(0).unwrap();
+    let candidate = host.kernel.prepare(&h, def(2, view, vec![Op::Exclude { message }], carry_all(&h))).unwrap();
+    assert!(matches!(host.kernel.accept(&h, &candidate), Ok(AcceptOutcome::Committed { .. })));
+    assert!(host.kernel.state().excluded.contains(&excluded));
 }
 
 // Concrete correspondence cases for AcpFormal.Calibration. These are tests of

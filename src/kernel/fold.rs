@@ -423,6 +423,10 @@ impl<'k> RenderWalk<'k> {
     }
 
     fn push(&mut self, m: &Message) -> Result<(), ProjectionError> {
+        // Even an unbound input must never bypass a durable identity obligation.
+        if self.kernel.state.excluded.contains(&m.id) && !self.bound.contains(&m.id) {
+            return Err(ProjectionError::ExcludedMessage(m.id));
+        }
         if self.pristine || !self.bound.contains(&m.id) {
             self.verbatim(m);
             return Ok(());

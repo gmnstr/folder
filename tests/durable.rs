@@ -122,6 +122,29 @@ fn open(path: &Path, h: &History, incarnation: u128) -> Result<DurableHost, Open
     DurableHost::recover(path, point, h.clone(), Incarnation::new(incarnation))
 }
 
+#[test]
+fn durable_exclusion_survives_recovery_and_compaction() {
+    let scratch = Scratch::new("durable-exclusion");
+    let path = scratch.path("journal");
+    let h = hist(2);
+    let excluded = h.items()[0].id;
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let message = host.kernel.view(view).unwrap().msg_ref_at(0).unwrap();
+    let dispositions = vec![Disposition::omit(excluded, OmitReason::PolicyBudget), Disposition::retain(h.items()[1].id)];
+    let prepared = host.kernel.prepare(&h, def(1, view, vec![Op::Exclude { message }], dispositions)).unwrap();
+    assert!(matches!(host.accept(&prepared).unwrap().0, AcceptOutcome::Committed { .. }));
+    host.compact().unwrap();
+    drop(host);
+    let mut recovered = open(&path, &h, 2).unwrap();
+    assert!(recovered.kernel.state().excluded.contains(&excluded));
+    assert!(!recovered.kernel.render(&h).unwrap().iter().any(|item| matches!(item, acp_txn::kernel::Rendered::Message { msg, .. } if *msg == excluded)));
+    let view = recovered.kernel.issue_view(&h).unwrap();
+    let dispositions = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
+    let unsafe_candidate = recovered.kernel.prepare(&h, def(2, view, vec![], dispositions)).unwrap();
+    assert!(matches!(recovered.accept(&unsafe_candidate), Err(DurableError::Rejected(Fault::Projection(ProjectionError::ExcludedMessage(id)))) if id == excluded));
+}
+
 fn open_with_floor(path: &Path, h: &History, incarnation: u128, floor: u64) -> Result<DurableHost, OpenError> {
     let point = RecoveryPoint::new(store(), Some(RollbackSeq(floor)));
     DurableHost::recover(path, point, h.clone(), Incarnation::new(incarnation))
@@ -143,6 +166,7 @@ fn same_payload(a: &State, b: &State) -> bool {
         && a.rendered == b.rendered
         && a.applied == b.applied
         && a.accounting == b.accounting
+        && a.excluded == b.excluded
 }
 
 /// One frame, built from the wire layout rather than from this crate's writer, so
