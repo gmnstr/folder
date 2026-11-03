@@ -141,7 +141,7 @@ pub enum RefError {
 /// the id is burned so a stale capability cannot silently address a new block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retirement {
-    /// The block was unfolded: its messages are live text again.
+    /// The block was unfolded; carried covers are withdrawn, not historical dispositions restored.
     Unfolded,
     /// The block was consumed by another block, which now stands for it.
     Consumed(BlockId),

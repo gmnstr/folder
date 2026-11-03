@@ -2,7 +2,7 @@
 //! carry-over, and the identity contract a restart must satisfy.
 //!
 //! These tests are the ones that decide whether the kernel is *reversible*: they
-//! pin that a fold can be undone and redone without moving identity, that a block
+//! pin lifecycle transitions without moving block identity, that a block
 //! which has been replaced by a better summary still answers the same reference,
 //! that sequential independent folds keep earlier coverage, and that a recovered
 //! host cannot hand a dead instruction back to a live model.
@@ -11,7 +11,7 @@ use acp_txn::history::History;
 use acp_txn::identity::{recover, RecoveryPoint};
 use acp_txn::journal::{Host, RecoverError};
 use acp_txn::kernel::{
-    AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RangeError,
+    AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef, RangeError,
     RefError, Rendered, Retirement, View,
 };
 use acp_txn::retrieval::{self, Depth};
@@ -147,6 +147,66 @@ fn text(host: &Host, h: &History) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// Concrete correspondence cases for AcpFormal.Calibration. These are tests of
+// Rust behavior, not a proof that all Rust transitions refine the Lean model.
+#[test]
+fn pinned_cover_and_omission_have_distinct_projection_membership() {
+    let h = hist(3);
+    let ids: Vec<_> = h.items().iter().map(|m| m.id).collect();
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let op = range_op(host.kernel.view(view).unwrap(), 0, 1, "pair", 1);
+    let d = vec![Disposition::pinned_cover(ids[0], 0), Disposition::cover(ids[1], 0), Disposition::omit(ids[2], OmitReason::PolicyBudget)];
+    let p = host.kernel.prepare(&h, def(1, view, vec![op], d)).unwrap();
+    host.kernel.accept(&h, &p).unwrap();
+    assert_eq!(text(&host, &h), "message 1\npair");
+}
+
+#[test]
+fn partial_fold_provenance_and_unfold_are_not_inverses() {
+    let h = hist(2);
+    let ids: Vec<_> = h.items().iter().map(|m| m.id).collect();
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let sources = (0..2).map(|i| host.kernel.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+    let op = Op::Fold { sources, children: vec![], summary: "pair".into(), tier: 1 };
+    let d = vec![Disposition::omit(ids[0], OmitReason::PolicyBudget), Disposition::cover(ids[1], 0)];
+    let p = host.kernel.prepare(&h, def(1, view, vec![op], d)).unwrap();
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).unwrap() else { panic!("commit") };
+    let block = blocks[0];
+    assert_eq!(block_of(&host, block).sources.len(), 2);
+    assert_eq!(covers_of(&host, block), vec![ids[1]]);
+    assert_eq!(text(&host, &h), "pair");
+    unfold(&mut host, &h, 2, block).unwrap();
+    assert_eq!(text(&host, &h), "message 2");
+}
+
+#[test]
+fn carry_unfold_exposes_previously_omitted_source_after_range_fold() {
+    let h = hist(3);
+    let ids: Vec<_> = h.items().iter().map(|m| m.id).collect();
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let view = host.kernel.issue_view(&h).unwrap();
+    let d = vec![Disposition::omit(ids[0], OmitReason::PolicyBudget), Disposition::retain(ids[1]), Disposition::retain(ids[2])];
+    let p = host.kernel.prepare(&h, def(1, view, vec![], d)).unwrap();
+    host.kernel.accept(&h, &p).unwrap();
+    assert_eq!(text(&host, &h), "message 2\nmessage 3");
+    let block = commit_range(&mut host, &h, 2, 0, 1, "pair");
+    unfold(&mut host, &h, 3, block).unwrap();
+    assert_eq!(text(&host, &h), "message 1\nmessage 2\nmessage 3");
+}
+
+#[test]
+fn unfolding_parent_does_not_reinstate_consumed_child_summary() {
+    let h = hist(5);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let child = commit_range(&mut host, &h, 1, 1, 2, "inner");
+    let parent = fold_around_child(&mut host, &h, 2, child, "outer");
+    unfold(&mut host, &h, 3, parent).unwrap();
+    assert_eq!(text(&host, &h), "message 1\nmessage 2\nmessage 3\nmessage 4\nmessage 5");
+    assert_eq!(block_of(&host, child).status, BlockStatus::Retired(Retirement::Consumed(parent)));
 }
 
 fn summaries(host: &Host, h: &History) -> Vec<BlockId> {

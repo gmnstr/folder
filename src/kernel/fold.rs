@@ -351,9 +351,8 @@ impl Kernel {
             taken.insert(m.seq, block);
             plan.entry(block).or_insert(RenderPlan { at: m.seq });
         }
-        // A summary stands at the earliest token of everything it represents, so
-        // two blocks with one anchor would replace the same span twice — the
-        // contradiction `render_plan` refuses rather than printing both.
+        // Distinct emitted summaries may not report the same transitive provenance
+        // anchor, even if their earliest currently covered positions differ.
         let mut anchors: BTreeMap<Seq, BlockId> = BTreeMap::new();
         for block in plan.keys().copied().collect::<Vec<BlockId>>() {
             if let Some(anchor) = self.block_anchor(block) {

@@ -96,11 +96,16 @@ Active ──Restore──▶ Active+restored ──Refold──▶ Active (summ
   `tiers::for_children` documents itself as sitting strictly above every child and
   `tiers::deeper` never lowers a rung — while the kernel checks only non-descent,
   as I5 states.
-* `Unfold` is the inverse of fold and is new (the reference has
+* `Unfold` retires a block and is new (the reference has
   `deactivateBlock`, `kernel/src/decompress.ts:62-100`, but no proposal-level
-  operation): the block retires, its covers are withdrawn and the messages render
-  verbatim again. Provenance is kept, so the ids stay burned and an audit can
-  still see what was folded.
+  operation). With all dispositions carried, its current covers are withdrawn;
+  covered messages not already retained become retained. It is not a general
+  inverse of fold: prior omissions are not restored, consumed child summaries
+  are not reinstated, and later explicit dispositions are not rolled back. Explicit
+  dispositions in the unfold proposal can also change the result. Provenance is
+  kept, so the ids stay burned and an audit can still see what was folded. The
+  unfold theorems in `docs/evidence/acp-formal-2026-11-03/REPORT.md` concern an
+  abstract model, not a proof of Rust acceptance.
 * Retired blocks are never deleted, never covered, never re-consumed, never
   rendered.
 
@@ -275,9 +280,13 @@ Which party owes which promise:
   content. A commit may not *create* a coverless block (`Defect::UncoveredBlock`).
 * **I3** No block is consumed twice; the block graph is acyclic and every
   dependency resolves (`validate_provenance`, unchanged).
-* **I4** A block's `sources` are exactly the messages its summary replaced
-  directly; its transitive coverage is `sources ∪ children*`, which is what
-  `check_cover` verifies.
+* **I4** A block's `sources` are its declared direct message provenance; its
+  transitive provenance includes those sources and the transitive provenance of
+  its children. `check_cover` requires every covered message to belong to that
+  provenance, not conversely: an explicit-source fold can declare a source
+  without covering it. Provenance is not the set of messages currently replaced.
+  The model in `docs/evidence/acp-formal-2026-11-03/REPORT.md` is abstract; its
+  properties do not prove Rust acceptance.
 * **I5** `tier` is monotone along consumption, split by owner: the *policy*
   (`tiers::for_children`, `tiers::deeper`) assigns a parent a tier strictly above
   every child's, and the *kernel* enforces non-descent only — a fold or refold may
@@ -289,8 +298,19 @@ Which party owes which promise:
   a `u8` has a top, so `tiers::for_children_checked` reports `None` there instead
   of naming a parent that only ties its child, and `for_children` — which keeps
   the total signature — saturates at `u8::MAX` and documents that tie.
-* **I6** Rendering is a pure function of accepted state plus history, and every
-  bound message appears at exactly one position (`render` tests).
+* **I6** Rendering is a pure, fallible function of accepted state plus history.
+  On successful projection a retained bound message appears verbatim, including
+  when it is also covered; an omitted message does not appear verbatim. Each
+  covered block emits one summary at its earliest covered message, while the
+  summary's `first_seq` reports its transitive provenance anchor. Thus a pinned
+  cover can appear both verbatim and in a summary, and an omitted message can
+  appear nowhere. Ordinary omission suppresses verbatim output only: a rendered
+  host-authored summary may still have that message in its declared provenance
+  and may be influenced by it. Strict structural exclusion would require an
+  independent obligation and guards on later transitions; it is not provided by
+  `omit`, nor does provenance prove the semantic content of arbitrary text. See
+  `docs/evidence/acp-formal-2026-11-03/REPORT.md` for the abstract model and its
+  limits; its theorems are not proofs of Rust acceptance.
 * **I7** Acceptance is all-or-nothing across blocks, actions and accounting.
 * **I8** Recovery adopts, never derives; identity is written, not remembered.
   "Never reuse" is a ledger, not a comparison: `State.spent` records every
