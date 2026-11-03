@@ -1,0 +1,5 @@
+name = "AcpFormal"
+defaultTargets = ["AcpFormal"]
+
+[[lean_lib]]
+name = "AcpFormal"
