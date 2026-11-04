@@ -872,12 +872,13 @@ drops both copies, both rollups that the parts replaced, and nothing else.
 
 ### 8.4 Tests
 
-`tests/frontier.rs` (28 tests) covers the decisions directly: redistribution with
+`tests/frontier.rs` (29 tests) covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
 intersections, withdrawal, refusal to invent or move coverage, empty-frontier
 equivalence with `Op::Unfold` (status, accounting, projection, revisions),
 shared-anchor rendering with distinct slots, second-generation copies, a chain of
-copies dropping with the material at its root, exclusion
+copies dropping with the material at its root, a copy read back as the material it
+names at both depths and through a behind-summary search, exclusion
 closure over copy edges, allocation-free refusal, encoder and recovery round
 trips, previous-payload decoding, both reconciliation closures, carried
 dispositions, a part covered by a block it consumes rather than by the replaced
