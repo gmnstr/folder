@@ -131,7 +131,7 @@ def dp : State :=
     dispOf [(0, Disp.cover 2), (1, Disp.cover 2), (2, Disp.cover 2), (3, Disp.cover 2)]⟩
 
 /-- Cutting block 2 into one part replaces it: the status records the part ids. -/
-def dpSplit : State := commit dp (decomposeP dp 2 [⟨[], some 0⟩])
+def dpSplit : State := commit dp (decomposeP dp 2 [⟨[], some 0, []⟩])
 
 example : (dpSplit.blocks 2).map Block.status = some (Status.decomposed [3]) := by decide
 

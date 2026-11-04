@@ -70,7 +70,7 @@ fn continues(history: &History, msg: &MsgRef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::Kernel;
+    use crate::kernel::{Disposition, Fault, Kernel, Op, ProposalDef, RangeError};
 
     fn history_of(texts: &[&str]) -> History {
         let mut h = History::new();
@@ -141,5 +141,66 @@ mod tests {
         k.accept(&h, &p).unwrap();
         let rendered = k.issue_render_view(&h).unwrap();
         assert_eq!(next_fold(&h, &rendered, 0), None);
+    }
+
+    /// A message may be retained *and* covered: `Disposition::pinned_cover` keeps it
+    /// verbatim while a block still represents it. That state is legal, and it is the
+    /// one a projection-only advisor cannot see: the message arrives as an ordinary
+    /// `RenderSlot::Message`, so only the slot order stops a proposal over it.
+    ///
+    /// The block emits its one summary at the earliest message it covers, which is
+    /// the first slot here, so the foldable prefix is already empty. This test pins
+    /// that dependency: were the summary ever emitted later, the advisor would offer
+    /// a span the kernel refuses, so the projection shape is asserted directly.
+    #[test]
+    fn a_message_a_block_still_represents_is_not_proposed_again() {
+        let h = history_of(&["a", "b", "c", "d"]);
+        let mut k = Kernel::new(&h);
+        let view = k.issue_view(&h).unwrap();
+        let v = k.view(view).unwrap();
+        let ops = vec![Op::FoldRange {
+            range: crate::kernel::FoldRange { start: v.msg_ref_at(0).unwrap().into(), end: v.msg_ref_at(1).unwrap().into() },
+            children: vec![],
+            summary: "the pinned pair".to_string(),
+            tier: 1,
+        }];
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                if i < 2 {
+                    Disposition::pinned_cover(m.id, 0)
+                } else {
+                    Disposition::carry(m.id)
+                }
+            })
+            .collect();
+        let def = ProposalDef { id: crate::ProposalId(1), base_view: view, ops, dispositions };
+        let p = k.prepare(&h, def).unwrap();
+        k.accept(&h, &p).unwrap();
+
+        let rendered = k.issue_render_view(&h).unwrap();
+        assert_eq!(rendered.slots.len(), 5, "four messages verbatim, one summary: {rendered:?}");
+        assert!(matches!(rendered.slots[0], RenderSlot::Message { .. }), "the pinned message still stands verbatim");
+        assert!(matches!(rendered.slots[1], RenderSlot::Summary { .. }), "the summary stands at the earliest message it covers");
+
+        assert_eq!(next_fold(&h, &rendered, 0), None, "the covered pair is not offered again");
+        assert_eq!(next_fold(&h, &rendered, 2), None, "and not with a tail kept either");
+
+        let again = k.issue_view(&h).unwrap();
+        let view = k.view(again).unwrap();
+        let ops = vec![Op::Fold {
+            sources: vec![view.msg_ref_at(0).unwrap().clone(), view.msg_ref_at(1).unwrap().clone()],
+            children: vec![],
+            summary: "the same pair again".to_string(),
+            tier: 1,
+        }];
+        let def = ProposalDef { id: crate::ProposalId(2), base_view: again, ops, dispositions: Vec::new() };
+        let err = k.prepare(&h, def).expect_err("re-folding represented material is refused");
+        assert!(
+            matches!(err, Fault::Range { err: RangeError::OverlapsCommitted { .. }, .. }),
+            "expected an overlap refusal, got {err:?}"
+        );
     }
 }

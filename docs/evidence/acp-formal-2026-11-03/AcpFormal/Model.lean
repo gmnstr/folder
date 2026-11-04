@@ -95,10 +95,17 @@ structure NewBlock where
 
 /-- One part of a v2 frontier decomposition: a fresh block. `copyOf = some c` copies
 `P(c)` verbatim; a part is never built by re-consuming `c`'s children, so nested
-provenance is inherited through the copy edge and never re-derivable a second time. -/
+provenance is inherited through the copy edge and never re-derivable a second time.
+
+`children` names blocks the part **consumes** (`BlockAction::Retire`). Their provenance
+joins the new block's `P`, and their current coverage is carried to the new block by the
+ordinary carry rule: a message that carried with its cover pointing at a consumed child is
+claimed by the consuming part (`claim`'s `consumed` path in `src/kernel.rs:1855-1910`). A
+part may therefore be claimed with an empty `C(b) ∩ P(part)`. -/
 structure FrontierPart where
   sources : List Msg := []
   copyOf  : Option Nat := none
+  children : List Nat := []
   deriving DecidableEq, Repr
 
 instance : Inhabited FrontierPart := ⟨{}⟩
@@ -154,9 +161,11 @@ def provNew (S : State) (nb : NewBlock) : List Msg :=
   nb.sources ++ (match nb.copyOf with | some c => S.prov c | none => []) ++
     nb.children.flatMap S.prov
 
-/-- Provenance a frontier part would carry: its declared sources plus the member's `P`. -/
+/-- Provenance a frontier part would carry: its declared sources, the member's `P` when it
+copies, and the `P` of the children it consumes — the same three terms as `provNew`. -/
 def partProv (S : State) (pt : FrontierPart) : List Msg :=
-  pt.sources ++ (match pt.copyOf with | some c => S.prov c | none => [])
+  pt.sources ++ (match pt.copyOf with | some c => S.prov c | none => []) ++
+    pt.children.flatMap S.prov
 
 /-- `account_entry`: explicit entries are taken as stated, carried ones keep the accepted
 entry, and both pass through `remap_cover`. -/

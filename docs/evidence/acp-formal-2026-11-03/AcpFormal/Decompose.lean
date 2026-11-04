@@ -35,9 +35,9 @@ def cov (S : State) (b : Nat) : List Msg := S.hist.filter (covers S b)
 def partA (S : State) (b : Nat) (pt : FrontierPart) : List Msg :=
   (cov S b).filter (fun m => decide (m ∈ partProv S pt))
 
-/-- The block record a part inserts: no children, optional copy edge. -/
+/-- The block record a part inserts: the part's declared children and copy edge. -/
 def newBlockOf (pt : FrontierPart) : NewBlock :=
-  { sources := pt.sources, children := [], copyOf := pt.copyOf }
+  { sources := pt.sources, children := pt.children, copyOf := pt.copyOf }
 
 /-- Default redistribution, indexed form: the first part at or after `i` whose `A` holds `m`. -/
 def ownerFrom (S : State) (b : Nat) (m : Msg) (i : Nat) : List FrontierPart → Option Nat
@@ -118,12 +118,12 @@ theorem decompose_next (S : State) (b : Nat) (parts : List FrontierPart) :
 
 /-! ## Accounting: one atomic step -/
 
-/-- A fresh copy consumes no children: even when its member had children, the copy's own
-`children` list is empty, so no child is re-consumed or re-attached a second time. -/
+/-- The inserted block's children are exactly the part's: a copy part declares none, so a copy
+re-consumes nothing, while a consuming part's children are recorded once, on that block. -/
 theorem decompose_copy_children (S : State) (b : Nat) (parts : List FrontierPart)
     (i : Nat) (hi : i < parts.length) :
     ((commit S (decomposeP S b parts)).blocks (S.next + i)).map (fun bl => bl.children) =
-      some [] := by
+      some ((parts.get ⟨i, hi⟩).children) := by
   simp only [commit, decomposeP, blocksAfter, Nat.le_add_right, if_true, map_getElem?,
     Nat.add_sub_cancel_left, Option.map_some]
   rw [List.getElem?_eq_getElem hi]

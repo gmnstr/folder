@@ -331,6 +331,16 @@ pub(crate) fn payload_frame(state: &State) -> Vec<u8> {
     frame(KIND_PAYLOAD_V2, &super::codec::encode_state(state))
 }
 
+/// The payload half of a commit in the previous encoding, for tests only.
+///
+/// It exists so a test can build the kind-1 journal a store written before
+/// decomposition actually holds, and then prove the reader still recovers it. It
+/// is not a writer: nothing in the crate appends a kind-1 frame.
+#[cfg(test)]
+pub(crate) fn payload_frame_v1(state: &State) -> Vec<u8> {
+    frame(KIND_PAYLOAD, &super::codec::encode_state_v1(state))
+}
+
 /// The commit half: the revision the preceding payload becomes durable at.
 ///
 /// It carries the revision rather than a flag because recovery has to bind a

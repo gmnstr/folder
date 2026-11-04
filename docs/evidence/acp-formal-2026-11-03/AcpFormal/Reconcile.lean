@@ -353,7 +353,7 @@ theorem commit_blocks_old (S : State) (p : Proposal) (c : Nat) (hc : c < S.next)
 theorem decompose_copy_blocks (S : State) (b : Nat) (parts : List FrontierPart) (i : Nat)
     (hi : i < parts.length) :
     (commit S (decomposeP S b parts)).blocks (S.next + i) =
-      some ⟨(parts.get ⟨i, hi⟩).sources, [],
+      some ⟨(parts.get ⟨i, hi⟩).sources, (parts.get ⟨i, hi⟩).children,
             provNew S (newBlockOf (parts.get ⟨i, hi⟩)),
             (parts.get ⟨i, hi⟩).copyOf, Status.active⟩ := by
   have hlen : (decomposeP S b parts).newBlocks.length = parts.length := by
@@ -368,20 +368,21 @@ theorem decompose_copy_blocks (S : State) (b : Nat) (parts : List FrontierPart) 
   simp [newBlockOf]
 
 /-- **Copy parts inherit reconciliation status.**  A part that names a frontier
-member without declaring sources of its own drops exactly when that member
-drops; a part that declares sources is additionally exposed to rewrites of those
-sources.  The kernel refuses the second shape (`CopyWithSources`), and that is
-the shape for which the law fails — see `copy_with_sources_can_drop_alone`. -/
+member without declaring sources or children of its own drops exactly when that
+member drops; a part that declares sources is additionally exposed to rewrites of
+those sources.  The kernel refuses the second shape (`CopyWithSources`), and that
+is the shape for which the law fails — see `copy_with_sources_can_drop_alone`. -/
 theorem decompose_copy_invalid_iff (S : State) (b : Nat) (parts : List FrontierPart)
     (i : Nat) (hi : i < parts.length) (chg : Chg) {c : Nat}
     (hsrc : (parts.get ⟨i, hi⟩).sources = [])
+    (hch : (parts.get ⟨i, hi⟩).children = [])
     (hcopy : (parts.get ⟨i, hi⟩).copyOf = some c) :
     Invalid (commit S (decomposeP S b parts)) chg (S.next + i)
       ↔ Invalid (commit S (decomposeP S b parts)) chg c := by
   have hbl := decompose_copy_blocks S b parts i hi
   refine invalid_copy_iff (chg := chg) (b := S.next + i) (c := c) hbl ?_ ?_ ?_ ?_
   · simpa using hsrc
-  · simp
+  · simpa using hch
   · simpa using hcopy
   · rfl
 

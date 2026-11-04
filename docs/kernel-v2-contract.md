@@ -853,14 +853,15 @@ copies, parts and parents of a dropped block — never an unrelated one.
 
 ### 8.4 Tests
 
-`tests/frontier.rs` (24 tests) covers the decisions directly: redistribution with
+`tests/frontier.rs` (25 tests) covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
 intersections, withdrawal, refusal to invent or move coverage, empty-frontier
 equivalence with `Op::Unfold` (status, accounting, projection, revisions),
 shared-anchor rendering with distinct slots, second-generation copies, exclusion
 closure over copy edges, allocation-free refusal, encoder and recovery round
 trips, previous-payload decoding, both reconciliation closures, carried
-dispositions, and multiple exclusions in one proposal. Invariants that changed
+dispositions, a part covered by a block it consumes rather than by the replaced
+block's own material, and multiple exclusions in one proposal. Invariants that changed
 shape keep their guard in the suites that owned them: conformance and slice both
 now assert that shared anchors *render* while a forged duplicate emission slot is
 still refused, and discovery asserts that a hit's anchor moves with the slot.
@@ -883,3 +884,57 @@ defaulting to empty; new appends use kind 3; no store is rewritten in place.
 * Nothing here makes decomposition hierarchical in the *projection* sense —
   rendering still emits one summary per covered block, so a part is summarised at
   its own slot and never nested inside its siblings.
+
+### 8.7 Parts that receive no coverage
+
+D11 redistributes the intersection of the replaced block's current covers with each
+part's provenance. That intersection can be empty for a given part, and D11 says
+nothing about that case. What the kernel actually does:
+
+* `Kernel::redistribute` hands a message to a part only when the message is both
+  currently covered by the replaced block and inside that part's provenance. A part
+  that shares no material with the replaced block's current covers therefore gets no
+  default for any message.
+* An explicit `Disposition::cover` cannot supply the missing coverage either: a
+  cover naming a part for a message the replaced block did not currently cover is
+  `Defect::FrontierCoverInvented` — the rule D11 states as "dispositions may
+  withdraw, but not invent frontier coverage".
+* A part that receives no default can still be covered, by consuming a block.
+  `resolve_part` delegates a non-copy part to `resolve_fold`, so a part is an
+  ordinary fold: it may name its own sources and consume any active block, and
+  `claim`'s carry arm maps a message whose accepted cover names a consumed block to
+  the part that consumed it. The material a part acquires that way comes from the
+  block it consumed; it need not be material the replaced block ever covered, and
+  the intersection with the replaced block's covers may be empty while the part is
+  fully covered.
+* With no default, no consumed block and no admissible disposition, the part's index
+  is never claimed, so `check_accounting` refuses the proposal with
+  `Defect::UncoveredBlock { index }`.
+* With no default and no admissible disposition, the part's index is never claimed,
+  so `check_accounting` refuses the proposal with `Defect::UncoveredBlock { index }`.
+
+That refusal is not a frontier rule. It is the block-creation rule of D3 ("a commit
+may not *create* a coverless block", restated as an invariant in §3) applied to
+parts, and it fires before any ids are allocated. So a part that ends up with
+neither a redistributed default nor coverage from a child it consumes in the same
+proposal is a coverless block, and the decomposition is refused as a whole,
+atomically, exactly as `Op::Fold` would be for a block nothing covers.
+
+The frozen requirement does not settle this case: it constrains *how* the replaced
+block's coverage moves — intersections, disjointness, no invention — and is silent
+on whether a part that receives none of it must be accepted. The bar therefore comes
+from an existing kernel invariant (D3, I2), not from the requirement, and should be
+read that way rather than as a frontier decision the requirement endorsed. A caller
+that wants coverage-free parts is asking to relax D3, which is a separate decision
+and outside this record.
+
+Two neighbouring cases are different and keep their own rules: `parts.is_empty()`
+(the empty frontier) is accounting-equivalent to `Op::Unfold`, and
+`Retirement::Decomposed { into }` is a record of what the parts were, not a live
+claim on coverage.
+
+No test currently pins the empty-intersection part. The discriminating state is a
+two-part decomposition where one part names only material the replaced block does
+not currently cover and consumes no child; the expected outcome is
+`Fault::Defect(Defect::UncoveredBlock { index })` for that part's index with the
+whole proposal refused and no block allocated.

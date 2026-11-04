@@ -339,6 +339,50 @@ fn a_disposition_may_not_invent_frontier_coverage() {
     }
 }
 
+/// A part that shares nothing with the replaced block's current covers is still a
+/// legal part when it consumes a block: `resolve_part` delegates a non-copy part to
+/// `resolve_fold`, so a part is an ordinary fold. Nothing is redistributed to it —
+/// the intersection is empty — and `claim`'s carry arm hands it the messages whose
+/// accepted cover names the block it consumed. The material it acquires was never
+/// represented by the replaced block; it belongs to the block the part took.
+#[test]
+fn a_part_may_take_its_coverage_from_a_block_it_consumes() {
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 1, 2, "first pair", 1);
+    let right = fold_all(&mut fx, 3, 4, "second pair", 1);
+
+    let view = fx.view();
+    let bref = fx.host.kernel.block_ref(left).unwrap();
+    let parts = vec![
+        part(vec![fx.at(view, 1), fx.at(view, 2)], "one", 2),
+        FrontierPart {
+            sources: Vec::new(),
+            children: vec![right],
+            copy_of: None,
+            summary: "the pair it consumes".to_string(),
+            tier: 2,
+        },
+    ];
+    let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
+    assert_eq!(created.len(), 2);
+
+    // Redistributed material stays where the intersection said it would.
+    assert_eq!(fx.accounted(1).unwrap().cover, Some(created[0]));
+    assert_eq!(fx.accounted(2).unwrap().cover, Some(created[0]));
+    // Nothing crossed over from the replaced block: the consumed block supplied it.
+    assert_eq!(fx.accounted(3).unwrap().cover, Some(created[1]));
+    assert_eq!(fx.accounted(4).unwrap().cover, Some(created[1]));
+    assert_eq!(fx.accounted(0).unwrap().cover, None);
+    assert_eq!(fx.accounted(5).unwrap().cover, None);
+
+    assert!(fx.block(created[1]).sources.is_empty());
+    assert_eq!(fx.block(created[1]).children, vec![right]);
+    match fx.status(right) {
+        BlockStatus::Retired(Retirement::Consumed(by)) => assert_eq!(by, created[1]),
+        other => panic!("expected Consumed, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_disposition_may_not_move_redistributed_coverage_to_another_part() {
     let mut fx = Fx::new(4);

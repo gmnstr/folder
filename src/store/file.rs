@@ -699,6 +699,7 @@ mod tests {
     use super::*;
     use crate::history::History;
     use crate::kernel::Kernel;
+    use crate::store::frame::payload_frame_v1;
     use crate::Incarnation;
 
     fn state(rev: u64) -> State {
@@ -769,5 +770,70 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_journal_written_before_decomposition_recovers_and_keeps_appending() {
+        // Discriminates: the payload encoding changed, not the envelope. A store
+        // written before decomposition holds kind-1 pairs, so recovery has to decode
+        // the older body, and an append after it has to be unambiguous about which
+        // encoding *it* used. Before the input fixture was written, the only evidence
+        // was a codec roundtrip, which cannot show that a real file still opens.
+        let dir = std::env::temp_dir().join(format!("acp-kind1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("journal");
+
+        let first = state(1);
+        let mut older = preamble(StoreId::new(3)).to_vec();
+        older.extend_from_slice(&payload_frame_v1(&first));
+        older.extend_from_slice(&commit_frame(first.commit_rev));
+        fs::write(&path, &older).expect("write");
+        assert_eq!(kinds(&older), vec![KIND_PAYLOAD, KIND_COMMIT], "the fixture is the older encoding");
+
+        let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read kind 1");
+        assert_eq!(scan.state.as_ref(), Some(&first), "the older body decodes to the same state");
+        assert_eq!(scan.records, 2);
+
+        // Appending writes the current encoding; the file is now mixed on purpose.
+        let second = state(2);
+        let mut journal = Journal::open_for_append(&path, StoreId::new(3)).expect("open");
+        assert_eq!(journal.append(&second).expect("append"), CommitRev(2));
+        drop(journal);
+
+        let bytes = fs::read(&path).expect("bytes");
+        assert_eq!(
+            kinds(&bytes),
+            vec![KIND_PAYLOAD, KIND_COMMIT, KIND_PAYLOAD_V2, KIND_COMMIT],
+            "the first pair keeps its encoding and the append uses the current one"
+        );
+        let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read mixed");
+        assert_eq!(scan.state.as_ref(), Some(&second), "recovery takes the last committed payload");
+        assert_eq!(scan.records, 4);
+
+        // Compaction collapses everything into one pair of the current encoding.
+        let mut journal = Journal::open_for_append(&path, StoreId::new(3)).expect("open");
+        let compacted = journal.compact(&second).expect("compact");
+        drop(journal);
+        assert_eq!(compacted.commit_rev, CommitRev(2));
+        assert_eq!(kinds(&fs::read(&path).expect("bytes")), vec![KIND_PAYLOAD_V2, KIND_COMMIT]);
+
+        let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read compacted");
+        assert_eq!(scan.state.as_ref(), Some(&second));
+        assert_eq!(scan.tail, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Frame kinds in file order, for asserting that a file really is mixed.
+    fn kinds(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = PREAMBLE_LEN;
+        while at + crate::store::frame::FRAME_HEADER_LEN <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("length")) as usize;
+            out.push(bytes[at + 8]);
+            at += crate::store::frame::FRAME_HEADER_LEN + len;
+        }
+        out
     }
 }

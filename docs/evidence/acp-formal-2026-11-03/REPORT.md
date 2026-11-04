@@ -1,6 +1,6 @@
 # ACP-Rust math-first formalization: evidence and agent handoff
 
-**Date:** 2026-11-03 (v1 checkpoint); **2026-11-04 addendum** — version-2 frontier decomposition (§*Version 2*), reconciliation over `copy_of` (§*Version 2b*), the acceptance/guard correspondence (§*Version 2c*) and executed Rust correspondence (§*Executed Rust correspondence*)
+**Date:** 2026-11-03 (v1 checkpoint); **2026-11-04 addendum** — version-2 frontier decomposition (§*Version 2*), reconciliation over `copy_of` (§*Version 2b*), the acceptance/guard correspondence (§*Version 2c*), the consuming family (§*Version 2d*) and executed Rust correspondence (§*Executed Rust correspondence*)
 **Subject:** `gmnstr/acp-rust`, branch `feat/kernel-reversible-lifecycle`, pinned source commit `a9814799ee5c302bf6725aade7b5577eec46e96b` for v1; v2 written against branch head `94c7090` and calibrated against the kernel snapshot hashed in §*Executed Rust correspondence*
 **Scope:** research checkpoint only. No production Rust source, existing ACP contract, or shared OC2 configuration was changed by this campaign.
 
@@ -19,11 +19,13 @@ The construction has one concrete Rust acceptance probe involving overlapping pr
 - `AcpFormal/CalibrationDecompose.lean`: 43 `by decide` examples for the decomposition API (overlap rejection, disjoint-with-overlapping-provenance, withdrawal, retired member, generation-2 copy, no child re-consumption, cost shape).
 - `AcpFormal/Reconcile.lean`: rewrite/invalidation relation over `copy_of` — `Invalid` as a least closed set, drop-set reconciliation, transitive copy closure, and the cross-lemma tying a decomposed part's survival to its frontier member's. 20 theorems.
 - `AcpFormal/CalibrationReconcile.lean`: `by decide` examples for the reconciliation laws, including the negative case where a copy-with-sources drops while its member survives, a three-generation copy chain proved both bottom-up and through `invalid_copy_gen2`, and a reconciliation that clears covers without touching retention.
-- `AcpFormal/Validation.lean`: the frontier half of the kernel's validation layer — `InFrontier` (fuel closure over `children ∪ copyOf`), `LegalPart`/`Legal`, and the guard lemmas: `DuplicateCopy` implied by disjointness plus non-empty parts, `SelfCopy`/`CopyOutsideFrontier` as `Legal` preconditions, `CopyWithSources` load-bearing (`copy_with_sources_widens`), and `empty_part_uncovered` stating the `UncoveredBlock` rationale (§*Version 2c*).
-- `AcpFormal/CalibrationValidation.lean`: 8 `by decide` witnesses for the guards (widening copy, self-copy, frontiers, empty part).
+- `AcpFormal/Validation.lean`: the frontier half of the kernel's validation layer plus the guarded transition — `InFrontier` (fuel closure over `children ∪ copyOf`), `LegalPart`/`Legal`, `Decomposes` with `no_decomposes_of_uncovered` / `decomposes_of_legal` / `decomposes_nonempty` / `decomposes_empty` / `decomposes_sound` / `decomposes_safe`, and the guard lemmas: `DuplicateCopy` implied by disjointness plus non-empty parts, `SelfCopy`/`CopyOutsideFrontier` as `Legal` preconditions, `CopyWithSources` load-bearing (`copy_with_sources_widens`), and `empty_part_uncovered` stating the `UncoveredBlock` rationale (§*Version 2c*).
+- `AcpFormal/CalibrationValidation.lean`: 30 `by decide` witnesses for the guards, the guarded transition and the disposition translation (widening copy, self-copy, frontiers, empty part, a refused empty-intersection plan, its accepted nonempty twin, the empty frontier still stepping to `Unfold`, the accepted overlapping-provenance case and its negative twin, and carried-versus-explicit dispositions agreeing).
+- `AcpFormal/Family.lean`: the consuming family — `FrontierPart.children`, `partProv` over consumed children, `consumes`/`handOver` (the model form of the kernel's `claim`), `Claimed`/`LegalF`/`DecomposesF` with `no_decomposesF_of_unclaimed`, the explicit-disposition layer `Admissible`/`Claims`/`LegalD`/`DecomposesE`, copy non-invention, and `decomposesF_iff_decomposes` showing the childless `Decomposes` of §*Version 2c* is exactly the `children = []` instance. 51 audited declarations (no `sorryAx`, no `Classical.choice`, no `native_decide`).
+- `AcpFormal/CalibrationFamily.lean`: witnesses for the consuming family — a plan whose second part takes nothing by redistribution and everything through the child it consumes, the hollow-part refusal, the childless bridge, and the withdrawal case where a caller who withdraws every message strands a part and so has no legal explicit decomposition.
 - `AcpFormal.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`: self-contained Lean project, pinned to 4.19.0 with no Mathlib dependency.
 - `rust-probes/probes_calibration.rs`: six executable Rust calibration tests against the pinned source.
-- `rust-probes/probes_decompose.rs`: twelve executable Rust tests against the kernel's decomposition and reconciliation implementation, all executed on the snapshot recorded in §*Executed Rust correspondence*.
+- `rust-probes/probes_decompose.rs`: eighteen executable Rust tests against the kernel's decomposition and reconciliation implementation, all executed on the snapshot recorded in §*Executed Rust correspondence*.
 - `rust-probes/excludep_state_machine.rs`: generated reachable-operation harness, property checks and per-run counts; accepts `ACP_SM_SEEDS` and `ACP_SM_STEPS`.
 - `SHA256SUMS`: content hashes for this checkpoint's source/test/config files (not including the report or hash list).
 
@@ -68,7 +70,7 @@ The reported Lean build passed with no `sorry`, no `native_decide`, no `Classica
 
 ### Correspondence with the Rust implementation (working tree, not committed)
 
-The operation now exists in the Rust working tree at `94c7090` plus the kernel owner's uncommitted edits: `src/kernel.rs:241` `FrontierPart { sources, children, tier, summary, copy_of }`, `:268` `Op::Decompose`, `:331` `BlockAction::Decompose`, `:1115` retirement `Retired(Decomposed { into })`, `:1413` the plan branch, `:1482 redistribute`, `:1513 resolve_part`, `:1584 frontier_contains`, `:1850-1901` disposition resolution, defects at `:516-532`; durable round trip at `src/store/codec.rs:899/907/915`. This subsection is a **reading** of that code; the executable counterpart is §*Executed Rust correspondence*, which records the snapshot hashes, the commands run, the twelve measured tests and every divergence found.
+The operation now exists in the Rust working tree at `94c7090` plus the kernel owner's uncommitted edits: `src/kernel.rs:241` `FrontierPart { sources, children, tier, summary, copy_of }`, `:268` `Op::Decompose`, `:331` `BlockAction::Decompose`, `:1115` retirement `Retired(Decomposed { into })`, `:1413` the plan branch, `:1482 redistribute`, `:1513 resolve_part`, `:1584 frontier_contains`, `:1850-1901` disposition resolution, defects at `:516-532`; durable round trip at `src/store/codec.rs:899/907/915`. This subsection is a **reading** of that code; the executable counterpart is §*Executed Rust correspondence*, which records the snapshot hashes, the commands run, the seventeen measured tests and every divergence found.
 
 | Lean | Rust |
 |---|---|
@@ -85,12 +87,12 @@ The operation now exists in the Rust working tree at `94c7090` plus the kernel o
 | `g2` generation-2 copy | `frontier_contains` is a DFS over `children ∪ copied`: "Successive decompositions stack these edges" |
 | `decompose_safe` / `unsafe_copy` | **no kernel counterpart**: the kernel does not maintain an obligation set `E`, so closure over copies is a caller-side condition, not an enforced property |
 
-Where the model is **wider** than the kernel (a Lean law therefore never implies the validator accepts a proposal; the kernel accepts a strict subset):
+Where the bare **functions** are wider than the kernel — the guarded transition `Decomposes` of §*Version 2c* removes all four cases below, so a statement about bare `commit` never implies that the validator accepts a proposal:
 
-- self-copy (`copyOf = some b` for the replaced block) is modelled, kernel rejects (`SelfCopy`);
-- the model lets any earlier block be `copyOf`; the kernel requires membership in the replaced block's frontier (`CopyOutsideFrontier`);
-- the model lets a copy part also declare `sources`/`children` (`partProv` concatenates); the kernel rejects that combination (`CopyWithSources`);
-- duplicate members are legal in the model when their intersections are empty; the kernel rejects duplicates outright (`DuplicateCopy`) — no calibration case exercises this.
+- self-copy (`copyOf = some b` for the replaced block) is accepted by `commit`; the kernel rejects it (`SelfCopy`) and `LegalPart` excludes it (measured by probe D9);
+- any earlier block may be named as `copyOf` by bare `commit`; the kernel requires membership in the replaced block's frontier (`CopyOutsideFrontier`) and `LegalPart` requires `InFrontier` (measured by D9);
+- a copy part may also declare `sources` through bare `commit` (`partProv` concatenates); the kernel rejects that combination (`CopyWithSources`) and `LegalPart` requires `sources = []`, so provenance cannot widen past the member's (measured by D9);
+- duplicate members are accepted when their intersections are empty; the kernel rejects duplicates outright (`DuplicateCopy`), and `Legal` excludes the case twice over — `A_i ≠ []` forbids the empty branch, `DisjointA` the overlapping one (`duplicate_copy_refuted`).
 
 Where the *effect* differs: Rust `carry` on a message the redistribution owns means "take the default", while Lean `Disp.carry` on a covered message performs the Unfold withdrawal (`cover := none`). `decomposeP`/`decomposeWithdrawP` encode the default explicitly as `.set`, so the canonical proposals agree; an arbitrary Rust disposition list does not correspond one-to-one.
 
@@ -104,7 +106,7 @@ against (v2b).
 ### What would still be missing after the kernel lands
 
 - Execution for the one remaining path: `copy_of` edges across a durable round trip and crash recovery (the codec is read, and the kernel's own suite covers it, but no probe here runs it). Exclusion under a **later** unfold and the kernel's redistribution default compared against `owner` are now executed — see §*Executed Rust correspondence*.
-- The kernel's validation layer (`prepare`/`accept`, refs, fences, base views, epochs, `check_recoverable`) is still outside the model, as in §*Findings* 1. §*Version 2c* models the **frontier** half of that layer as an explicit `Legal` precondition; it does not model acceptance itself.
+- The kernel's validation layer (`prepare`/`accept`, refs, fences, base views, epochs, `check_recoverable`) is still outside the model, as in §*Findings* 1. §*Version 2c* models the **frontier** half of that layer and the nonempty/decompose acceptance condition as the guarded transition `Decomposes`; what stays outside is the rest of `prepare`/`accept`, which is not about decomposition at all.
 - `DisjointA` is a Lean-side predicate, not the Rust validator: `decomposeP` does not reject overlap, it merely behaves correctly when the intersections are disjoint. A plan with overlapping `A_i` is something the model will happily commit.
 - Tier, summary text and the message-list-equals-accounting-domain assumption remain out of scope (§*Version 2c* lists the guards that *are* modelled).
 
@@ -240,7 +242,7 @@ directory so the run is reproducible.
 | `src/history.rs` | `653295526bacb333f8b0498de5469043df5eeff7c617bec2c618a339bde8c8a0` |
 | `tests/frontier.rs` | `e67d0d34b832abd6cb1f1084695f7214ac2d068e27e71f39ef7157a1b65dd203` |
 | `Cargo.toml` | `bd0ded61a4923e517baaf46f158f50c5b4d50c6d192181add97d053f0eb74f09` |
-| `tests/probes_decompose.rs` | `b9ce15ab24d1b9bdee15d895e5eb1dde09254ffee4119ea5e25122847a31d390` |
+| `tests/probes_decompose.rs` | `c13766e0c311f57baf1b39019a8cf394a5e39103281bfe7b1cfbb9d14c8091a4` |
 
 Command (from the snapshot root, offline, shared target dir):
 
@@ -249,13 +251,13 @@ cp <this dir>/rust-probes/probes_decompose.rs tests/
 cargo test --offline --test probes_decompose
 ```
 
-Result: `test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`.
-All twelve tests and what each measures on the real kernel:
+Result: `test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`.
+All eighteen tests and what each measures on the real kernel:
 
 | test | measured claim |
 | --- | --- |
 | `decompose_covers_equal_the_intersection_with_part_provenance` | after the commit, each message's cover is exactly the part whose provenance contains it; `Retired(Decomposed { into })` names the created blocks; a copy's `copied` is `[member]`, `children` empty, transitive sources equal the member's, and the member's own status is unchanged by the decomposition |
-| `intersections_are_disjoint_while_provenances_overlap` | (a) a part whose intersection is empty is **refused** as `Defect::UncoveredBlock { index: 0 }` with no coverage or id allocation change — a measured divergence, see below; (b) when both parts inherit something and the intersections overlap, the plan is refused as `FrontierOverlap { msg, first: 0, second: 1 }` |
+| `intersections_are_disjoint_while_provenances_overlap` | (a) a part whose intersection is empty is **refused** as `Defect::UncoveredBlock { index: 0 }` with no coverage or id allocation change — the kernel side of `Acp.no_decomposes_of_uncovered`; (b) when both parts inherit something and the intersections overlap, the plan is refused as `FrontierOverlap { msg, first: 0, second: 1 }` |
 | `full_intersection_overlap_is_refused_even_when_a_disposition_withdraws_it` | overlap of the *full* intersections is rejected before dispositions are consulted; coverage and `next_block` unchanged |
 | `a_withdrawing_disposition_removes_the_redistributed_cover` | an omit disposition on a redistributed message clears its cover, leaves it unrendered verbatim and inside no summary |
 | `a_disposition_may_not_move_or_invent_frontier_coverage` | both arms: moving a redistributed message to another part and minting a cover the replaced block never held are refused as `FrontierCoverInvented` |
@@ -266,14 +268,82 @@ All twelve tests and what each measures on the real kernel:
 | `exclusion_after_a_later_unfold_still_closes_over_copies` | the exclusion obligation is refused while a copy still declares the message and accepted once that copy is unfolded in an earlier commit — closure across proposals rather than within one |
 | `automatic_redistribution_matches_explicit_redistribution` | decomposing with no disposition that names a part produces exactly the cover map of an explicit redistribution, and the created ids agree — the kernel's default is the model's `owner` |
 | `copy_guards_refuse_self_outside_frontier_and_extra_sources` | `SelfCopy`, `CopyOutsideFrontier` and `CopyWithSources` are each refused, and no refusal allocates a block or moves `next_block` — the three `LegalPart` preconditions are measured, not only read |
+| `empty_intersection_is_refused_and_nonempty_is_accepted` | the plan with a part that would take over nothing is refused as `Defect::UncoveredBlock { index: 0 }` and allocates no block and no id; the same plan shape with a part that takes one message is committed, the message's cover moves to the created block and the retirement names it — the measured counterpart of `Acp.no_decomposes_of_uncovered` and `Acp.decomposes_of_legal` |
+| `copy_of_a_member_with_children_inherits_transitive_provenance` | a copy part whose member consumed two leaves inherits the member's transitive provenance (both grandchildren), keeps `children` empty, records `copied == [member]`, and takes the member's whole coverage |
+| `overlapping_provenance_outside_coverage_is_accepted` | two copy parts whose provenances share a message *outside* the replaced block's coverage are accepted: each takes its own disjoint share, the shared message stays with its original holder — the kernel side of `Acp.disjointA_pair` / `Acp.Legal sO` |
+| `overlap_inside_coverage_is_refused` | moving the shared message inside the replaced block's coverage makes the full intersections overlap, and the plan is refused as `FrontierOverlap` — the negative twin of the accepted case |
+| `child_consuming_part_may_take_nothing_from_redistribution` | a non-copy part with `sources: []` that consumes an active leaf is accepted with an empty intersection, because the carried messages of the consumed leaf claim it; the created block records `children == [leaf]` and the leaf retires as `Consumed(created)` — the family `AcpFormal/Family.lean` models as `DecomposesF` (§*Version 2d*) |
+| `part_claimed_by_neither_redistribution_nor_a_consumed_child_is_refused` | three arms: a part with no sources, no children and no `copy_of` is refused structurally as `EmptySources { op: 0 }`; a part whose messages are all withdrawn is refused as `UncoveredBlock { index: 0 }` with no block and no id allocated; the identical plan carrying dispositions commits. Measures that refusal is about the claim, not the plan's shape, and that withdrawal may not strand a part |
 
-**Measured divergence (new).** Lean's `DisjointA` admits a decomposition part whose
-intersection with the replaced block's coverage is empty and simply gives that part
-nothing; the kernel instead refuses the whole plan with
+### Overlapping provenance with disjoint coverage
+
+The frozen design allows the two provenances to overlap; only the *coverage handed over* must be
+disjoint. The model has both halves:
+
+- `disjoint_home_unique` (disjoint intersections force a unique covering part) and
+  `disjoint_nested_implies_empty` (if one part's provenance is nested in another's, one of the
+  two intersections must be empty — so the other part has no legal successor at all).
+- An **accepted** case where the provenances genuinely overlap: in
+  `AcpFormal/CalibrationValidation.lean`, block `A` covers `0` with provenance `{0, 2}`, block
+  `B` covers `1` with provenance `{1, 2}`, and the replaced block `R` consumes both, so
+  `C(R) = {0, 1}`. The intersections are `{0}` and `{1}` — nonempty and disjoint — although
+  message `2` is in both provenances, because it is not in `C(R)`. `Legal sO 2 [o0, o1]` and
+  `Decomposes sO 2 [o0, o1] (commit sO (decomposeP sO 2 [o0, o1]))` hold, via the general
+  lemmas `disjointA_pair` (a two-part frontier is `DisjointA` as soon as the two intersections are
+  pointwise disjoint) and `legalPart_copy` (a source-less copy part is legal when its member is in
+  the frontier and is not the replaced block).
+- The negative twin is modelled too: widen `R`'s coverage to include `2` and both intersections
+  contain `2`, so `DisjointA` fails and no `Decomposes` step exists.
+
+The corresponding kernel behaviour is measured by probes D14 and D15 (§*Executed Rust
+correspondence*): the accepted construction above commits with `0 → part 0`, `1 → part 1` and no
+cover on `2`, and the widened twin is refused as `FrontierOverlap { msg: 2, .. }` with nothing
+allocated.
+
+### Dispositions: carried, explicit and default
+
+`decomposeP` writes, for every message the redistribution owns, an explicit
+`Disp.set retain (some i) omitted`. The kernel's carry, in the same situation, claims the default
+part instead of withdrawing. The two agree as *translations*, not as an identity of encodings, and
+the model now says exactly that:
+
+- `carryAsDefault S b parts` is the disposition that carries off-target messages and states the
+  default explicitly on-target ones; `decomposeP_disp_eq` proves
+  `(decomposeP S b parts).disp = carryAsDefault S b parts`, with `carryAsDefault_owned` and
+  `carryAsDefault_unowned` as the two read-off lemmas.
+- `withdrawEntry` is the kernel's `withdraw` (`src/kernel.rs:2324-2329`: clear the cover, and
+  retain the message iff it was neither retained nor omitted), and `split_withdraws` proves that
+  the model's `remap` on a message whose block is replaced by a split lands exactly on
+  `withdrawEntry` — the same three-way fate (`Dropped` / `Parent` / `Split`) the kernel computes.
+- What is *not* proved is that a carry-only Rust plan and the model's explicit plan are the same
+  encoding. The claim is the translation above plus the measured equality of their effects
+  (probe `automatic_redistribution_matches_explicit_redistribution`, which now compares cover
+  maps, retention and the rendered projection).
+
+### How much of this is a claim about Rust
+
+Two different things are being asserted, and the report keeps them apart:
+
+- **Abstract translation theorem** (proved): every `Decomposes` step satisfies the coverage split,
+  disjointness, non-invention, frontier and preservation laws, and its dispositions are the
+  carried-plus-default translation of the kernel's rule.
+- **Measured concrete cases** (executed): a finite set of proposals, on one hashed snapshot, whose
+  accepted and refused outcomes agree with what the model predicts.
+
+No universal Rust claim is made. `prepare`/`accept` are not formalised here, so nothing in this
+report proves that *every* Rust commit corresponds to a `Decomposes` step; the probes can only
+falsify, not establish, such a statement.
+
+**Acceptance is modelled, not just explained.** The nonempty requirement is part of
+the modelled transition: `Decomposes S b parts S'` requires every part to take over
+something, so a plan with an empty intersection has **no legal successor** in the
+model (`Acp.no_decomposes_of_uncovered`), which is the shape the kernel enforces with
 `Defect::UncoveredBlock { index }` (`src/kernel.rs:1837-1842`, "A block nothing
-covers is unreachable material"). Both behaviours are defensible — the kernel's rule
-is stricter than the specification the Lean model encodes — so this is recorded as a
-divergence between model and implementation, not as a bug in either.
+covers is unreachable material"). What stays true — and is stated as a limitation
+above — is that `decomposeP` and `commit` are total functions, so such a plan still
+has a function image; every claim about legal steps goes through `Decomposes`. This
+test is the executable counterpart of that pair of lemmas, on both the refused and
+the accepted side.
 
 **What the execution still does not cover.** `copy_of` across a durable round trip
 and crash recovery: the codec paths are read (`src/store/codec.rs:899/907/915`), and
@@ -295,27 +365,132 @@ reconciliation and cost — is measured in this run.
 - **Kernel-measured** — an executable probe result recorded in §*Executed Rust correspondence*, valid for the hashed snapshot only.
 - **Source-reading** — a claim about what the Rust code does, supported by quoted lines, not executed by this campaign.
 
-**The one acceptance divergence.** Lean *accepts* a decomposition plan whose part has an empty intersection `A_i = current covers(b) ∩ provenance(member)`; the kernel refuses that plan in `prepare` with `Defect::UncoveredBlock { index }` (`src/kernel.rs:1837-1842`). This is not a difference of timing or of wording: it is a difference in which operations are legal, and the resulting states differ observably. The model allocates a block — visible in `blocks`, in `State.next`, and in the retirement's `into` list — while the kernel allocates nothing and leaves the id space untouched, so every later block id differs between the two systems.
+**Acceptance is a guarded transition.** Lean models acceptance with `Decomposes S b parts S'`, defined as `Legal S b parts ∧ S' = commit S (decomposeP S b parts)`. A plan with a part whose intersection `A_i = current covers(b) ∩ provenance(member)` is empty therefore has **no legal successor**: `no_decomposes_of_uncovered` proves `¬ ∃ S', Decomposes S b parts S'`, which is the model's form of the kernel's refusal in `prepare` with `Defect::UncoveredBlock { index }` (`src/kernel.rs:1837-1842`). Conversely `decomposes_of_legal` supplies a successor whenever every part takes something over, `decomposes_nonempty` reads the requirement back off a step, `decomposes_empty` keeps the empty frontier a legal step landing on `Unfold`, and `decomposes_sound`/`decomposes_safe` carry the decomposition invariants across the relation.
 
-`empty_part_uncovered` proves only the *rationale*: if such a part were performed, its block would cover no message at all. It does **not** prove transition equivalence and is not used as if it did. Every statement relating a model `commit` to a Rust commit therefore carries `Legal S b parts` as a hypothesis, which requires per part:
+**What that statement is and is not.** Its scope is the parts this model can describe. `FrontierPart` here is `{ sources, copyOf }`: it has no `children`, `summary` or `tier` field, so every modelled part consumes nothing, and for that family a redistributed default is the only way to be claimed — an empty intersection really does have no legal successor. The kernel's rule is weaker than "every intersection is nonempty": `check_accounting` (`src/kernel.rs:1813-1845`) refuses a pending block only when nothing claims it, and a part can also be claimed by a carried message whose current cover is a block the same commit consumes (`claim`, `src/kernel.rs:1855-1910`, `if let Some(parent) = consumed.get(&cover) { claimed.insert(*parent) }`). A non-copy part that consumes a separate active block `B` and carries `B`'s coverage is therefore accepted even with `A_i = ∅`, which the kernel owner confirmed with a new test (`tests/frontier.rs:348`). That family is **outside `Legal`/`Decomposes` by construction** — the model cannot state it — and is **measured**, not modelled, by probe D16 `child_consuming_part_may_take_nothing_from_redistribution`, which builds exactly that plan (one part with `sources: []`, `children: vec![c]`, carrying a consumed leaf's coverage) and passes on the hashed snapshot. No claim in this report says every part of a legal kernel decomposition takes something over; only parts of the modelled family do.
+
+The underlying functions stay total: `decomposeP` and `commit` are defined on every plan, so an *unguarded* `commit` of a plan with an empty intersection still exists as a function value — it allocates a block that covers nothing, the "unreachable material" the kernel refuses. `empty_part_uncovered` proves that rationale; `no_decomposes_of_uncovered` is what removes the plan from the legal transition. Every statement in this report that relates a model step to a Rust commit uses `Decomposes`, never bare `commit`. `Legal` requires, per part:
 
 | Guard | Kernel defect | Model treatment | Status |
 |---|---|---|---|
-| non-empty intersection | `UncoveredBlock` | not excluded; `empty_part_uncovered` shows the block would cover nothing | **precondition** in `Legal` — acceptance differs |
+| non-empty intersection | `UncoveredBlock` | `no_decomposes_of_uncovered`: such a plan has no `Decomposes` successor; `empty_part_uncovered` shows the block would cover nothing | **modelled as acceptance** in `Decomposes`. **Measured**: probe D10 sees `UncoveredBlock`, no block and no id allocated, and accepts the nonempty twin |
 | duplicate `copy_of` | `DuplicateCopy` | `duplicate_copy_A` + `duplicate_copy_refuted`: two source-less parts copying the same member have identical `A_i`, so they either overlap (fails `DisjointA`) or are both empty (previous row) | **implied** by the other two conditions |
 | `copy_of = Some(target)` | `SelfCopy` | `self_copy_prov` + `self_copy_takes_all_coverage`: the part inherits `P(b)` verbatim and takes all of `C(b)`; `self_not_in_frontier` shows `b` is not in its own frontier | **precondition**; the model would otherwise accept. **Measured**: probe D9 sees `SelfCopy` |
 | member outside the frontier | `CopyOutsideFrontier` | `InFrontier` is membership in the fuel-computed closure of `children ∪ copyOf`; `frontierList_lt` gives the descent, `self_not_in_frontier` the irreflexivity | **precondition** in `Legal`. **Measured**: probe D9 sees `CopyOutsideFrontier` on a live sibling |
 | copy part also declaring `sources` | `CopyWithSources` | `copy_with_sources_prov` + `copy_with_sources_widens`: provenance strictly widens past the member's | **load-bearing**; `LegalPart` forbids it. **Measured**: probe D9 sees `CopyWithSources` |
+| empty intersection, part consumes a child | none — the part is claimed by the consumed child's coverage | not expressible: `FrontierPart` has no `children` field, so `Legal`/`Decomposes` cover the childless family only | **outside the model, measured**: probe D16 accepts such a plan (kernel test `tests/frontier.rs:348`) |
 
 Read the table carefully:
 
 - "Implied" means that a plan satisfying the other `Legal` conjuncts cannot trigger the duplicate check. It does not mean the kernel's check is dead code — it is a fast path that reports a specific defect before allocating ids.
-- The child half of `CopyWithSources` (a part declaring `children`) has **no** model counterpart: `newBlockOf` sets `children := []` on every fresh block, so the model cannot express a part that both copies and consumes. The kernel guard is strictly stronger than the model needs.
+- The child half of `CopyWithSources` (a part declaring `children`) has **no** model counterpart: `newBlockOf` sets `children := []` on every fresh block, so the model cannot express a part that both copies and consumes. The kernel guard is strictly stronger than the model needs. The same missing field is why the nonempty condition is exact only within the childless family: see the row above and probe D16.
 - `SelfCopy`, `CopyOutsideFrontier` and `CopyWithSources` are preconditions or load-bearing restrictions, not theorems about the kernel. Nothing in `AcpFormal/Validation.lean` proves that the kernel checks them at the right point or reports the right defect — that is **measured**: `copy_guards_refuse_self_outside_frontier_and_extra_sources` (probe D9) drives each guard on the hashed snapshot, asserts the exact `Defect` variant and that no block or id was allocated. What the probe does not establish is that the guard fires on every code path (only the plan path is exercised) or that the defect precedence matches the model's precondition ordering.
 - `EdgesBelow` is stated as a hypothesis because the model's states are arbitrary functions `Nat → Option Block`; the kernel maintains it by construction (a fresh block only ever names older ids), but the type alone does not imply it.
-- `Legal` is a *modelled precondition*, not a validator: `decomposeP` never consults it, so it constrains the correspondence statements rather than the transition relation. A plan that violates `Legal` still commits in the model.
+- `Legal` constrains the *relation* `Decomposes`, not the functions: `decomposeP` and `commit` never consult it, so a plan that violates `Legal` still has a `commit` image — it is simply not a `Decomposes` step. The raw function lemmas (`decompose_sound`, `decompose_safe`, `decompose_cover_cases`, …) stay available and unconditional; every claim about *reachable* states goes through `Decomposes`.
 
-Calibration for this section lives in `AcpFormal/CalibrationValidation.lean` (8 `by decide` examples): a legal copy part inheriting `[0, 1]`, a copy-with-sources part widening to `[2, 0, 1]` while `partA` stays `[0, 1]`, a self-copy part taking `[0, 1]`, `v1` with no frontier edges, and an empty part allocating `⟨[], [], [], some 1, Status.active⟩` with no cover moving to it.
+Calibration for this section lives in `AcpFormal/CalibrationValidation.lean` (30 `by decide` examples): a legal copy part inheriting `[0, 1]`, a copy-with-sources part widening to `[2, 0, 1]` while `partA` stays `[0, 1]`, a self-copy part taking `[0, 1]`, `v1` with no frontier edges, an empty part allocating `⟨[], [], [], some 1, Status.active⟩` with no cover moving to it, the accepted overlapping-provenance case (`partA sO 2 o0 = [0]`, `partA sO 2 o1 = [1]`, message `2` in both provenances), carried and explicit dispositions agreeing (`carryAsDefault` on and off the redistributed set, `remap` on a split landing on `withdrawEntry`), and — for the guarded transition — `partA v1 0 ⟨[2], none⟩ = []` with `¬ ∃ S', Decomposes v1 0 [⟨[2], none⟩] S'`, a nonempty single part with `Legal`, its `Decomposes` step and moved cover, and `Decomposes v1 0 [] (commit v1 (unfoldP 0))` for the empty frontier.
+
+## Version 2d: the consuming family
+
+Version 2c bounded the acceptance statement to parts that consume nothing. That bound was too
+narrow: the kernel also accepts a non-copy part whose intersection with the replaced block is
+**empty**, provided the messages flowing into it through a child block it consumes in the same
+proposal claim it. `AcpFormal/Family.lean` now models that family directly, and the childless
+section of Version 2c is retained as its exactly-stated special case.
+
+### What the kernel accepts
+
+`check_accounting` (`src/kernel.rs:1813-1845`) does not test emptiness. It asks whether every
+pending block is in `claimed`, the set filled by `claim` (`src/kernel.rs:1855-1910`) message by
+message:
+
+- no disposition and a redistributed default → the default part is claimed;
+- no disposition and no default → `Defect::Unaccounted(msg)`;
+- carry and a default → the default is claimed;
+- carry without a default → if the message's current cover is a block this commit consumes, the
+  **consuming** part is claimed; otherwise nothing is claimed;
+- an explicit cover → validated against `coverage[index]`, refused as `CoverOutOfRange` when the
+  index is not a part, and as `FrontierCoverInvented` when the replaced block never covered the
+  message; the part is claimed only for a message in its declared coverage (`CoverNotInSources`
+  otherwise).
+
+Then `for index in 0..pending.len() { if !claimed.contains(&index) { return Err(Defect::UncoveredBlock { index }); } }`.
+So the rule is *a part nothing claims*, not *a part that takes nothing*.
+
+### What the model now proves
+
+`FrontierPart` carries `children : List Nat`, a part's provenance is
+`partProv S pt = pt.sources ++ (copyOf-part provenance) ++ pt.children.flatMap S.prov`, and the new
+block records the part's children exactly once.
+
+- `consumes parts c` finds the index of the part that consumes block `c`; `handOver S b parts m` is
+  the model form of `claim`: the redistribution owner if the message is covered by the replaced
+  block, otherwise the part consuming the message's current cover.
+- `Claimed S b parts i := ∃ m, m ∈ S.hist ∧ handOver S b parts m = some i` is the model form of
+  `claimed` membership, and `LegalF` is `(every part is LegalPart) ∧ (every part is Claimed) ∧
+  (every child is below the id bound) ∧ (the replaced block is not its own child) ∧ DisjointA`.
+- `DecomposesF` is that guard plus `commit` of `decomposeAllP`; `no_decomposesF_of_unclaimed` states
+  that a part with nothing handed to it admits no target state, and `decomposesF_claimed` records
+  that acceptance implies claimability.
+- **Explicit dispositions are not folded into carry.** `Admissible S b parts d` says a named part
+  must be the part the redistribution hands the message to; `Claims S b parts d i` says part `i` is
+  claimed by an explicit disposition function; `LegalD` requires every part to be `Claims`-ed and
+  the dispositions to be `Admissible`; `DecomposesE` is `LegalD` plus commit of `explicitP`.
+  `no_decomposesE_of_unclaimed` is the kernel's `UncoveredBlock` read against an explicit
+  disposition function: a caller who withdraws every message of a part strands it and has no legal
+  decomposition, even though `Admissible` alone would have allowed those withdrawal values.
+  `decomposesE_of_decomposesF` shows the derived dispositions are always a legal explicit choice.
+- `decomposeP_disp_eq_handOver` states that with no consumed children the hand-over disposition is
+  pointwise the childless one, and `decomposesF_iff_decomposes` states
+  `DecomposesF S b parts S' ↔ Legal S b parts ∧ S' = commit S (decomposeP S b parts)` under
+  `∀ pt ∈ parts, pt.children = []`. The whole of §*Version 2c* is therefore the childless case.
+
+### Copy parts cannot invent coverage — now with children in scope
+
+`LegalPart` is four conjuncts: a copy may not name the replaced block (`SelfCopy`), may not also
+declare sources, **may not declare children** (`pt.copyOf = some c → pt.children = []`), and its
+member must be in the frontier. The children half is a kernel rule with its own defect:
+`resolve_part` refuses `!part.sources.is_empty() || !part.children.is_empty()`
+(`src/kernel.rs:1539-1541`). So a copy re-consumes nothing and inherits only its member's
+provenance, while a non-copy part may take messages outside the replaced block's coverage — by
+consuming a child that holds them (probe D16), never by inventing a cover.
+`duplicate_copy_A`/`duplicate_copy_refuted` were re-derived with the children conjunct in place.
+
+### Calibration
+
+`AcpFormal/CalibrationFamily.lean` holds the witnesses: the model state `fA` with two two-message
+blocks, the plan `[pTake, pChild]` where `pChild = ⟨[], none, [1]⟩` takes nothing by redistribution
+and everything through the child it consumes, the accepted `DecomposesF`/`DecomposesE` states, the
+hollow-part refusal (`no_decomposesF_of_unclaimed`), the withdrawal case (no `DecomposesE` under
+`fun _ => Disp.omitted`), the non-admissible naming of a part (`¬ Admissible fA 0 plan
+(fun m => if m = 0 then Disp.cover 1 else Disp.carry)`), and the childless bridge.
+
+On the kernel side, probe D16 `child_consuming_part_may_take_nothing_from_redistribution` measures
+the accepting case (a part with `sources: []` consuming a live leaf is accepted, the leaf retires as
+`Consumed(created)`, the created block records `children == [leaf]`), and probe D17
+`part_claimed_by_neither_redistribution_nor_a_consumed_child_is_refused` measures the refusing side.
+
+### Correspondence limits, stated plainly
+
+1. **Naming versus carrying.** The kernel reaches a redistributed or child-carried cover by
+   *carrying* a disposition and letting `claim`/`account_entry` decide; the model's `decomposeAllP`
+   *names* the receiving part explicitly. The resulting states agree (measured by
+   `automatic_redistribution_matches_explicit_redistribution`), but the disposition lists do not:
+   that equal-state/unequal-encoding relation is asserted by `decomposeP_disp_eq_handOver` only for
+   the cover map, not proved as a function of the whole proposal.
+2. **`EmptySources` has no model counterpart.** The kernel refuses a part with no sources, no
+   children and no `copy_of` before `check_accounting` runs. The model refuses the same plans
+   through `Claimed`, so the verdict agrees while the reason does not, and a plan refused by
+   `EmptySources` in Rust is refused by the model one rule later. This is a difference in *why*, not
+   in which plans are accepted.
+3. **Unmodelled part fields.** `tier` and `summary` are absent from the model, so `TierBelowChild`
+   and summary-text rules are outside it; the model's `children` bound (`c < S.next`, `b ∉ children`)
+   is a hypothesis, while the kernel enforces dependencies through
+   `ForeignDependency`/`MissingDependency` at resolve time. No theorem here says the model's
+   children bound is the kernel's dependency check.
+4. **Not modelled at all.** Ordering of the created ids beyond `S.next + i`, the tier lattice, and
+   the interaction between consumed children and the `Decomposed { into }` recovery edges beyond
+   what `Reconcile.lean` already covers.
 
 ## Empirical calibration and generated test
 
@@ -379,12 +554,12 @@ Each line must print `depends on axioms: [propext, Quot.sound]`; anything mentio
 
 ## Outstanding questions for coding agents
 
-1. **Confirm full Rust acceptance correspondence.** The Lean transition `commit` does not model `prepare`, refs, fences, base views, epochs, or final `check_recoverable`. The generated-run result is strong but bounded evidence. If a universal claim is desired, model or prove the remaining acceptance obligations, including grouped messages.
+1. **Confirm full Rust acceptance correspondence.** The Lean step relation `Decomposes` models the decomposition acceptance condition (frontier membership, non-empty intersections, no self-copy, no widened copy parts, disjoint intersections), but not `prepare`, refs, fences, base views, epochs, or final `check_recoverable`. The generated-run result is strong but bounded evidence. If a universal claim is desired, model or prove the remaining acceptance obligations, including grouped messages.
 2. **Review contract changes separately.** Propose precise replacements for I4, I6, D2 and clarify normal `omit` versus optional strict exclusion. Keep normative design decisions distinct from descriptive findings. Don't patch kernel semantics merely to force an obsolete prose statement true.
 3. **Determine whether strict exclusion is a product requirement.** The proof specifies a new obligation set `E` external to current accounting. A production API would need to own that obligation and enforce transition guards over new blocks' transitive provenance and excluded-message retention. The test harness maintains `E` externally; ACP-Rust currently does not.
 4. **Broaden empirical scope if justified.** Grouped histories, failure paths after rewrite before re-projection, durable recovery, crash/fencing, and cross-process host limitations are outside the current property. Preserve the distinction between a test witness and a proof.
 5. **Independent verification:** rerun Lean and both Rust harnesses against the pinned tree; inspect Lean theorem assumptions and Rust correspondence before using these findings to authorize production changes. Replay reconstruction from `State.applied` across commits and the abstract-intent commutation law were discussed but **not proved**.
-6. **Calibrate decomposition and reconciliation against real Rust (executed).** Eleven probes run green against the frontier-12 snapshot — see §*Executed Rust correspondence* for the hashes, the command and the per-test claims. Still open: `copy_of` across a durable round trip and crash recovery. One measured divergence is recorded there (`UncoveredBlock` for an empty intersection, which Lean permits). The remaining unmeasured divergences are the four widening ones (`SelfCopy`, `CopyOutsideFrontier`, `CopyWithSources`, `DuplicateCopy`) and the `carry`-versus-`.set` effect difference; record rather than adjust the model to fit.
+6. **Calibrate decomposition and reconciliation against real Rust (executed).** Thirteen probes run green against the frontier-12 snapshot — see §*Executed Rust correspondence* for the hashes, the command and the per-test claims. The empty-intersection acceptance mismatch is now modelled, not merely documented: `Decomposes` gives such a plan no legal successor (`no_decomposes_of_uncovered`), matching the kernel's `UncoveredBlock`, and probe D10 measures both the refusal and the accepted nonempty twin. The four copy guards are `Legal` conjuncts (`SelfCopy`, `CopyOutsideFrontier`, `CopyWithSources` measured by D9; `DuplicateCopy` implied by disjointness plus non-emptiness). Still open: `copy_of` across a durable round trip and crash recovery, and the `carry`-versus-`.set` effect difference for arbitrary (non-canonical) disposition lists.
 
 ## Guardrails for handoff
 
@@ -392,5 +567,5 @@ Each line must print `depends on axioms: [propext, Quot.sound]`; anything mentio
 - The source and tests are evidence for the **pinned** `a981479` implementation. Revalidate after rebases or behavioral changes.
 - The abstract model intentionally omits major kernel subsystems. Do not promote its theorems to universal Rust correctness claims.
 - Do not conflate the LAS result with a failing Lean proof or with a proof of zero additional trust.
-- **v2 decomposition is proved and measured, against one snapshot.** Every Lean decomposition claim is conditional on its stated hypotheses (`DisjointA`, `CoversBelow`, provenance-avoidance for `Safe`, provenance-membership for `Sound`); the twelve probes measure the corresponding kernel behaviours on the snapshot hashed in §*Executed Rust correspondence*. Re-run the probes if the kernel's production sources change.
+- **v2 decomposition is proved and measured, against one snapshot.** Every Lean decomposition claim is conditional on its stated hypotheses (`DisjointA`, `CoversBelow`, provenance-avoidance for `Safe`, provenance-membership for `Sound`); the eighteen probes measure the corresponding kernel behaviours on the snapshot hashed in §*Executed Rust correspondence*. Re-run the probes if the kernel's production sources change.
 - The two `disjointness` readings must not be conflated: `DisjointA` is about the **full intersections** `A_i = cov(b) ∩ P(member)`; provenance alone may overlap, and the model proves exactly that case (`d3`).

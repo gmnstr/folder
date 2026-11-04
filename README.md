@@ -30,15 +30,15 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `96 passed` in the library
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `98 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, `src/discovery.rs`, and the
 `src/store/` and `src/journal.rs` unit tests), `67 passed` in `tests/conformance.rs`, `52 passed` in
 `tests/durable.rs`, `2 passed` in `tests/durable_crash.rs`, `1 passed` in
-`tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `24 passed` in
+`tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `25 passed` in
 `tests/frontier.rs`, `39 passed` in `tests/lifecycle.rs`, `47 passed` in `tests/policy.rs`,
 `4 passed` in `tests/projection_cost.rs`, `1 passed` in `tests/scenario.rs`, `30 passed` in
-`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 376 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 377 runs.
+`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 379 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 380 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -57,9 +57,11 @@ library, durable, durable_crash, tail_memory for the store), prints the catching
 restores `src/` from a pristine copy. Observed: **115/115 mutants killed**, no survivor
 (64 kernel/identity/tier mutants, 48 file-backed-store mutants and the three adapter
 mutants below). That count predates frontier decomposition (kernel contract D11/D12):
-the anchor-uniqueness guard it once exercised no longer exists, and the two rows that
-named it were re-pointed at the emission-slot tests. Re-running `./mutants.sh` against
-this tree is required to re-establish the count. The tables name the check each mutant is aimed at catching;
+the anchor-uniqueness guard it once exercised no longer exists, the two rows that
+named it were re-pointed at the emission-slot tests, and no mutant in the table aims at
+`Op::Decompose`, `Block.copied` or the redistribution loop, so the discrimination of
+`tests/frontier.rs` is not yet measured. Re-running `./mutants.sh` against this tree is
+required to re-establish the count. The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
 | mutant | disabled guard | caught by |
