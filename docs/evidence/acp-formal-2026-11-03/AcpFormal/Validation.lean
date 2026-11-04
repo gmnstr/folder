@@ -207,8 +207,19 @@ the model allocates an extra block, shifts every later block id and records a re
 What this theorem establishes is the *rationale*, not transition equivalence: if such a part
 were performed, its block would cover no message — the unreachable material the kernel's
 comment names. It does **not** show that accepting and refusing reach the same state; they do
-not. Any claim relating a model `commit` to a Rust commit therefore carries `Legal` (which
-requires `A_i ≠ []`) as an explicit precondition. -/
+not.
+
+The divergence is in the **functions**, not in the accepted relations. `decomposeP` and
+`commit` are total, so an uncovered plan still has a value; the relations that speak about
+acceptance refuse it exactly as the kernel does:
+`Acp.Decomposes` carries `Legal`, whose last conjunct is `partA S b (parts.get ⟨i, hi⟩) ≠ []`,
+and `Acp.DecomposesF`/`Acp.DecomposesE` (`AcpFormal/Family.lean`) carry `LegalF`/`LegalD`,
+whose per-part requirement is `Claimed`/`Claims` — the kernel's own rule, "some message claims
+this part". For parts with `children = []` the two forms coincide (`Claimed i` holds exactly
+when `partA … ≠ []`), which `legalF_of_legal`, `legal_of_legalF` and
+`decomposesF_iff_decomposes` prove. So a claim relating a model `commit` to a Rust commit
+carries `Legal` (or `LegalF`) as an explicit precondition, and no claim reads the bare
+function `decomposeP` as an accepted transition. -/
 theorem empty_part_uncovered (S : State) (b : Nat) (parts : List FrontierPart)
     (hb : b < S.next) (hbelow : CoversBelow S) (i : Nat) (hi : i < parts.length)
     (hA : partA S b (parts.get ⟨i, hi⟩) = []) :

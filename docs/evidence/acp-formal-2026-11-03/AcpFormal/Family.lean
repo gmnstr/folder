@@ -204,7 +204,14 @@ def Admissible (S : State) (b : Nat) (parts : List FrontierPart) (d : Msg → Di
 (`src/kernel.rs:1856-1910`): a carried disposition claims whatever `handOver` hands the message
 to, a named part claims that part *and only when the redistribution itself assigns the message to
 it* (`owner`), and a withdrawal claims nothing at all. This is the model form of the kernel's
-`claimed` set, with the naming restriction of `FrontierCoverInvented`. -/
+`claimed` set, with the naming restriction of `FrontierCoverInvented`.
+
+One asymmetry is a scope boundary, not a proved correspondence: the kernel distinguishes an
+**absent** disposition (`d = None`) from an explicit `Disposition::carry`. An absent disposition
+with no redistributed default is refused outright as `Defect::Unaccounted(msg)`, while an explicit
+`carry` simply claims nothing and can leave a part unclaimed (hence `UncoveredBlock`). A model
+proposal is total — every message has a `Disp` — so `Disp.carry` here stands for the kernel's
+explicit `carry`, and the refusal of an unaccounted message has no model counterpart. -/
 def Claims (S : State) (b : Nat) (parts : List FrontierPart) (d : Msg → Disp) (i : Nat) : Prop :=
   ∃ m, m ∈ S.hist ∧
     (match d m with

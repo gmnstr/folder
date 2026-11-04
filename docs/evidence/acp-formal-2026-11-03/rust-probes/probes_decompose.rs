@@ -1609,3 +1609,61 @@ fn a_consumed_child_never_survives_without_its_parent() {
     assert_no_dangling_consumer(&fx);
     assert_eq!(fx.blocks_len(), 0, "nothing survives both rounds");
 }
+
+// D23 — how many covers a decomposition commit actually rewrites, over all three families.
+//
+// `coverMoves` (AcpFormal/Cost.lean) counts a message once when the commit rewrites its cover:
+//   (i)  redistribution — the replaced block covered it and a part takes it over;
+//   (ii) withdrawal     — the replaced block covered it and no part takes it over, so the split
+//                        leaves no target and `remap` clears the cover (`Fate::Split` with no
+//                        `redistribute` entry);
+//   (iii) consumed parent — it is carried and its cover sits on a block this commit consumes, so
+//                        it moves to the consuming part's block (`Fate::Parent`).
+// `coverRewrites` counts only (i), which is why it is a lower bound
+// (`Acp.coverRewrites_le_coverMoves`) and why `Acp.coverMoves_le_hist` is the non-double-counting
+// bound. The plan below is the model's `cmBase`: redistribute nothing, consume one block, and let
+// the replaced block's own coverage fall away — every message moves, and no message moves twice.
+#[test]
+fn every_cover_that_moves_is_counted_once() {
+    let mut fx = Fx::new(4);
+    let c = fold_all(&mut fx, 0, 1, "first pair");
+    let r = fold_all(&mut fx, 2, 3, "second pair");
+    let view = fx.view();
+
+    // Before: `{0, 1}` sit on the consumed block, `{2, 3}` on the replaced block.
+    let before = fx.covers();
+    assert_eq!(before.get(&fx.mid(0)), Some(&c));
+    assert_eq!(before.get(&fx.mid(1)), Some(&c));
+    assert_eq!(before.get(&fx.mid(2)), Some(&r));
+    assert_eq!(before.get(&fx.mid(3)), Some(&r));
+
+    let parts = vec![FrontierPart {
+        sources: Vec::new(),
+        children: vec![c],
+        copy_of: None,
+        summary: "takes the first pair".to_string(),
+        tier: 2,
+    }];
+    let created = fx.committed(
+        view,
+        vec![Op::Decompose { block: fx.block_ref(r), parts }],
+        fx.carry_all(),
+    );
+
+    let after = fx.covers();
+
+    // Family (ii): the withdrawal clears them — the split has no target and no part took them.
+    assert_eq!(after.get(&fx.mid(2)), None, "no part inherited these");
+    assert_eq!(after.get(&fx.mid(3)), None, "no part inherited these");
+    // Family (iii): the consumed block's messages follow it to the part that consumed it.
+    assert_eq!(after.get(&fx.mid(0)), Some(&created[0]));
+    assert_eq!(after.get(&fx.mid(1)), Some(&created[0]));
+
+    // Four messages, four rewrites, each counted once: both other families are real traffic that
+    // `coverRewrites` alone would report as zero.
+    let moved = (0..4)
+        .filter(|i| before.get(&fx.mid(*i)) != after.get(&fx.mid(*i)))
+        .count();
+    assert_eq!(moved, 4, "every cover moved, and none moved twice");
+    assert_eq!(created.len(), 1, "one part, one block");
+}

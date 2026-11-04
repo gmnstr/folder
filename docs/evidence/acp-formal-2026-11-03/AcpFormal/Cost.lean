@@ -17,6 +17,7 @@
 -/
 import AcpFormal.Decompose
 import AcpFormal.Family
+import AcpFormal.Calibration
 
 namespace Acp
 
@@ -27,7 +28,7 @@ structure Work where
   ids : Nat
   /-- Block-status writes: every action addresses exactly one existing block. -/
   statusWrites : Nat
-  /-- Messages whose cover is rewritten by the decomposition's redistribution. -/
+  /-- Messages the decomposition's redistribution hands to a part (see `coverRewrites`). -/
   coverRewrites : Nat
   deriving Repr, DecidableEq
 
@@ -37,8 +38,19 @@ def idsIssued (p : Proposal) : Nat := p.newBlocks.length
 /-- Block-status writes a proposal performs: one per action. -/
 def statusWrites (p : Proposal) : Nat := p.actions.length
 
-/-- Messages the decomposition redistributes: those the replaced block covers and some part claims
-by provenance. Every message counted here gets a new cover; no other message is touched. -/
+/-- Messages the decomposition **redistributes**: the messages the replaced block covers that some
+part claims by provenance, i.e. exactly the messages the `redistribute` map of `prepare`
+(`src/kernel.rs:1482`) assigns. Each of them gets a new cover.
+
+This is *not* the total number of cover rewrites a commit performs, and the count is therefore a
+lower bound rather than an exact figure. A message that is **carried** and whose current cover is
+a block the same plan consumes also gets a new cover — in the kernel through
+`Fate::Parent(by)` (`src/kernel.rs:1213-1247`), in the model through `remap` on
+`target … (.consume c i) = some (some i)` (`AcpFormal/Model.lean:130-134, 143-150`) — yet
+`owner` is `none` for such a message, so it is not counted here. That family only exists when a
+part consumes a child (`AcpFormal/Family.lean`); for a childless plan the two counts agree. The
+total, all three families counted once per message, is `coverMoves` below, and
+`coverRewrites_le_coverMoves` proves this def is a lower bound on it. -/
 def coverRewrites (S : State) (b : Nat) (parts : List FrontierPart) : Nat :=
   (S.hist.filter (fun m => (owner S b parts m).isSome)).length
 
@@ -153,5 +165,128 @@ theorem work_single_part (S : State) (b : Nat) (pt : FrontierPart) :
           coverRewrites := coverRewrites S b [pt] } := by
   rw [work_decomposeAllP]
   simp [consumeActs_length]
+
+/-! ### Covers actually rewritten: all three families
+
+`coverRewrites` counts one family of cover writes — the messages the redistribution assigns to a
+part. A decomposition commit rebinds covers from two further families, so that count is a lower
+bound rather than the total (finding F5):
+
+1. **redistribution** — the message is covered by the replaced block and some part takes it over
+   (`plan.redistribute` built in `prepare`, `src/kernel.rs:1482`);
+2. **withdrawal** — the message is covered by the replaced block and no part takes it over, so the
+   split has no target for it and `remap` withdraws the cover (`Fate::Split` without a
+   `redistribute` entry, `src/kernel.rs:1213-1247`);
+3. **consumed parent** — the message is carried and its current cover is a block this commit
+   consumes, so its cover moves to the consuming part's block (`Fate::Parent(by)`, same range; in
+   the model `remap` on `target … (.consume c i) = some (some i)`, `AcpFormal/Model.lean:130-134,
+   143-150`).
+
+`movedCover` is the union of the three, computed from the same `owner` and `target` functions the
+commit itself uses, and `coverMoves` counts it once per history message: the three families are
+decided by a single `match` per message, so no message can be counted twice, and the count is
+therefore bounded by `S.hist.length`. -/
+
+/-- A filtered list is never longer than the list it came from. -/
+theorem length_filter_le (p : Msg → Bool) : ∀ l : List Msg, (l.filter p).length ≤ l.length
+  | [] => Nat.zero_le 0
+  | x :: xs => by
+      have ih : (xs.filter p).length ≤ xs.length := length_filter_le p xs
+      by_cases hx : p x = true
+      · have hl : (x :: xs).filter p = x :: xs.filter p := by simp [List.filter, hx]
+        rw [hl]
+        exact Nat.succ_le_succ ih
+      · have hl : (x :: xs).filter p = xs.filter p := by simp [List.filter, hx]
+        rw [hl]
+        exact Nat.le_succ_of_le ih
+
+/-- If `f` implies `g` pointwise then filtering by `f` keeps no more entries than filtering by
+`g`. -/
+theorem length_filter_le_of_imp (f g : Msg → Bool) (h : ∀ m, f m = true → g m = true) :
+    ∀ l : List Msg, (l.filter f).length ≤ (l.filter g).length
+  | [] => Nat.zero_le 0
+  | x :: xs => by
+      have ih : (xs.filter f).length ≤ (xs.filter g).length := length_filter_le_of_imp f g h xs
+      by_cases hfx : f x = true
+      · have hgx : g x = true := h x hfx
+        have hl : (x :: xs).filter f = x :: xs.filter f := by simp [List.filter, hfx]
+        have hr : (x :: xs).filter g = x :: xs.filter g := by simp [List.filter, hgx]
+        rw [hl, hr]
+        exact Nat.succ_le_succ ih
+      · have hl : (x :: xs).filter f = xs.filter f := by simp [List.filter, hfx]
+        rw [hl]
+        by_cases hgx : g x = true
+        · have hr : (x :: xs).filter g = x :: xs.filter g := by simp [List.filter, hgx]
+          rw [hr]
+          exact Nat.le_succ_of_le ih
+        · have hr : (x :: xs).filter g = xs.filter g := by simp [List.filter, hgx]
+          rw [hr]
+          exact ih
+
+/-- Does the commit that decomposes `b` into `parts` rewrite the cover of `m`? True for each of
+the three families above. -/
+def movedCover (S : State) (b : Nat) (parts : List FrontierPart) (m : Msg) : Bool :=
+  match owner S b parts m with
+  | some _ => true
+  | none =>
+    match (S.acc m).cover with
+    | none => false
+    | some c =>
+      match target (decomposeActs b parts) c with
+      | none => false
+      | some _ => true
+
+/-- Coverage rewrites performed by a decomposition commit, counted once per message: the
+redistribution assignments, the covers the split withdraws, and the covers that move to a part
+because they sat on a block the commit consumes. -/
+def coverMoves (S : State) (b : Nat) (parts : List FrontierPart) : Nat :=
+  (S.hist.filter (fun m => movedCover S b parts m)).length
+
+/-- A redistributed message is counted. -/
+theorem movedCover_of_owner {S : State} {b : Nat} {parts : List FrontierPart} {m : Msg} {i : Nat}
+    (h : owner S b parts m = some i) : movedCover S b parts m = true := by
+  simp [movedCover, h]
+
+/-- A message whose cover the commit rebinds is counted: `target` answers `none` only when the
+action list does not retire that block, and `remap` leaves the entry alone in exactly that case. -/
+theorem movedCover_of_target {S : State} {b : Nat} {parts : List FrontierPart} {m : Msg} {c : Nat}
+    {v : Option Nat} (ho : owner S b parts m = none) (hc : (S.acc m).cover = some c)
+    (ht : target (decomposeActs b parts) c = some v) : movedCover S b parts m = true := by
+  simp [movedCover, ho, hc, ht]
+
+/-- No double counting: one entry per history message. -/
+theorem coverMoves_le_hist (S : State) (b : Nat) (parts : List FrontierPart) :
+    coverMoves S b parts ≤ S.hist.length :=
+  length_filter_le (fun m => movedCover S b parts m) S.hist
+
+/-- The redistribution-only count is a lower bound on the total. -/
+theorem coverRewrites_le_coverMoves (S : State) (b : Nat) (parts : List FrontierPart) :
+    coverRewrites S b parts ≤ coverMoves S b parts := by
+  unfold coverRewrites coverMoves
+  refine length_filter_le_of_imp (fun m => (owner S b parts m).isSome)
+    (fun m => movedCover S b parts m) ?_ S.hist
+  intro m hm
+  cases ho : owner S b parts m with
+  | none => simp [ho] at hm
+  | some i => exact movedCover_of_owner ho
+
+/-! ### A worked plan where the two counts differ
+
+Block `0` covers `{0, 1}` and block `1` covers `{2, 3}`. Decomposing block `1` into a single part
+that consumes block `0` moves every message: `{0, 1}` follow their consumed block to the part
+(`Fate::Parent`), `{2, 3}` lose their cover (`Fate::Split` with no redistribution entry), and the
+redistribution assigns nothing. -/
+
+/-- Two live blocks, one over `{0, 1}` and one over `{2, 3}`. -/
+def cmBase : State :=
+  commit (init [0, 1, 2, 3])
+    ⟨[⟨[0, 1], [], none⟩, ⟨[2, 3], [], none⟩], [],
+      dispOf [(0, Disp.cover 0), (1, Disp.cover 0), (2, Disp.cover 1), (3, Disp.cover 1)]⟩
+
+/-- Four messages move. -/
+theorem cmBase_moves : coverMoves cmBase 1 [⟨[], none, [0]⟩] = 4 := by decide
+
+/-- The redistribution-only count sees none of them. -/
+theorem cmBase_redistribution : coverRewrites cmBase 1 [⟨[], none, [0]⟩] = 0 := by decide
 
 end Acp

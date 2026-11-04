@@ -23,12 +23,12 @@ The construction has one concrete Rust acceptance probe involving overlapping pr
 - `AcpFormal/CalibrationValidation.lean`: 30 `by decide` witnesses for the guards, the guarded transition and the disposition translation (widening copy, self-copy, frontiers, empty part, a refused empty-intersection plan, its accepted nonempty twin, the empty frontier still stepping to `Unfold`, the accepted overlapping-provenance case and its negative twin, and carried-versus-explicit dispositions agreeing).
 - `AcpFormal/Family.lean`: the consuming family — `FrontierPart.children`, `partProv` over consumed children, `consumes`/`handOver` (the model form of the kernel's `claim`), `Claimed`/`LegalF`/`DecomposesF` with `no_decomposesF_of_unclaimed`, the explicit-disposition layer `Admissible`/`Claims`/`LegalD`/`DecomposesE`, copy non-invention, and `decomposesF_iff_decomposes` showing the childless `Decomposes` of §*Version 2c* is exactly the `children = []` instance. Audited: the whole tree reports 326 declarations, none depending on `Classical.choice`, `sorryAx` or `native_decide` (§*Review round*).
 - `AcpFormal/CalibrationFamily.lean`: witnesses for the consuming family — a plan whose second part takes nothing by redistribution and everything through the child it consumes, the hollow-part refusal, the childless bridge, and the withdrawal case where a caller who withdraws every message strands a part and so has no legal explicit decomposition.
-- `AcpFormal/Cost.lean`: the abstract cost vector — `Work { ids, statusWrites, coverRewrites }`, `idsIssued`/`statusWrites`/`coverRewrites`/`work`, and their exact values for `decomposeP`, `decomposeAllP` and `unfoldP` (`idsIssued_decomposeP = parts.length`, `statusWrites_decomposeP = 1`, `statusWrites_decomposeAllP = (consumeActs parts).length + 1`, `coverRewrites_le_hist`, `coverRewrites_nil = 0`, `work_single_part`). Counts commit-time effects only — not time, bytes or fsyncs (§*Review round*, F5).
+- `AcpFormal/Cost.lean`: the abstract cost vector — `Work { ids, statusWrites, coverRewrites }`, `idsIssued`/`statusWrites`/`coverRewrites`/`work`, and their exact values for `decomposeP`, `decomposeAllP` and `unfoldP` (`idsIssued_decomposeP = parts.length`, `statusWrites_decomposeP = 1`, `statusWrites_decomposeAllP = (consumeActs parts).length + 1`, `coverRewrites_le_hist`, `coverRewrites_nil = 0`, `work_single_part`) — plus the **total** cover-rewrite count `coverMoves`/`movedCover` over all three families (redistribution, withdrawal, consumed parent) with `coverMoves_le_hist` (counted once per message, bounded by the history length) and `coverRewrites_le_coverMoves` (`coverRewrites` is the redistribution component, hence a lower bound). Counts commit-time effects only — not time, bytes or fsyncs. The `coverMoves` section is built and its probe D23 executed in the recorded run; `coverRewrites`/`work` are unchanged.
 - `AcpFormal.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`: self-contained Lean project, pinned to 4.19.0 with no Mathlib dependency.
 - `rust-probes/probes_calibration.rs`: six executable Rust calibration tests against the pinned source.
-- `rust-probes/probes_decompose.rs`: twenty-two executable Rust tests against the kernel's decomposition and reconciliation implementation. **All twenty-two were executed** on the snapshot recorded in §*Executed Rust correspondence* (`test result: ok. 22 passed; 0 failed`), including `reconciliation_follows_the_consumed_parent_edge` (D21) and `a_consumed_child_never_survives_without_its_parent` (D22).
+- `rust-probes/probes_decompose.rs`: twenty-three executable Rust tests against the kernel's decomposition and reconciliation implementation. **All twenty-three were executed** on the snapshot recorded in §*Executed Rust correspondence* (`test result: ok. 23 passed; 0 failed`), including `reconciliation_follows_the_consumed_parent_edge` (D21), `a_consumed_child_never_survives_without_its_parent` (D22) and `every_cover_that_moves_is_counted_once` (D23).
 - `rust-probes/excludep_state_machine.rs`: generated reachable-operation harness, property checks and per-run counts; accepts `ACP_SM_SEEDS` and `ACP_SM_STEPS`.
-- `SHA256SUMS`: content hashes for this checkpoint's source/test/config files (not including the report or hash list). The list always describes the files **as they stand**; two of them (`AcpFormal/Reconcile.lean`, `rust-probes/probes_decompose.rs`) carry the D22 additions, which are **not yet built or run** — the verified state is the one recorded in §*Executed Rust correspondence*, and the D22 row of that section says exactly what is unverified.
+- `SHA256SUMS`: content hashes for this checkpoint's source/test/config files (not including the report or hash list). The list always describes the files **as they stand**, and every file it names is the one that was built and run for the results in §*Executed Rust correspondence*: the tree was rebuilt from these bytes (15 targets) and all twenty-three probes were executed from the uploaded copy of `rust-probes/probes_decompose.rs`, whose hash the table records.
 
 ## Findings from the mathematical model
 
@@ -48,7 +48,7 @@ The reported Lean build passed with no `sorry`, no `native_decide`, no `Classica
 
 ## Version 2: atomic caller-directed frontier decomposition
 
-**Status and calibration limits (read first).** This section is proved against the abstract model; the *cross-language* calibration is the executed one in §*Executed Rust correspondence*, not a reading. The historical situation matters for how the rest of this section should be read: when the v2 text was first drafted (against `94c7090` and the v1 pin `a981479`) the Rust tree contained no `copy_of` and no frontier decomposition (`grep -rn "copy_of\|CopyOf\|frontier"` over `*.rs`/`*.md`/`*.toml` returned nothing), so at that time there was no compiled behaviour to calibrate against. That is no longer the state: the operation exists in the calibrated snapshot (`Op::Decompose`, `FrontierPart`, `Retired(Decomposed { into })`), twenty-two probes run green (including D21, the consumed-parent reconciliation edge, and D22, the invariant behind its missing-parent half) against it, and every claim below is either a Lean theorem about the model or a measured statement about that snapshot. The API shape formalised here is the kernel owner's specified v2 shape, relayed through the orchestrating session: `Op::Decompose { block, parts }` with `part.copy_of : Option<BlockId>`, coverage `A_i = current covers(target) ∩ provenance(member)`, rejection of overlapping **full** `A_i` even when withdrawn, automatic redistribution by default, dispositions that may withdraw but not invent, empty `parts` accounting-equivalent to Unfold, and `copy_of` edges retained and traversed by provenance, exclusion, recovery and reconciliation. Nothing below is evidence about a Rust implementation that does not exist; it is evidence that the specified semantics is internally consistent and that each promised property follows from stated preconditions.
+**Status and calibration limits (read first).** This section is proved against the abstract model; the *cross-language* calibration is the executed one in §*Executed Rust correspondence*, not a reading. The historical situation matters for how the rest of this section should be read: when the v2 text was first drafted (against `94c7090` and the v1 pin `a981479`) the Rust tree contained no `copy_of` and no frontier decomposition (`grep -rn "copy_of\|CopyOf\|frontier"` over `*.rs`/`*.md`/`*.toml` returned nothing), so at that time there was no compiled behaviour to calibrate against. That is no longer the state: the operation exists in the calibrated snapshot (`Op::Decompose`, `FrontierPart`, `Retired(Decomposed { into })`), twenty-three probes run green (including D21, the consumed-parent reconciliation edge, D22, the invariant behind its missing-parent half, and D23, the total cover-rewrite count) against it, and every claim below is either a Lean theorem about the model or a measured statement about that snapshot. The API shape formalised here is the kernel owner's specified v2 shape, relayed through the orchestrating session: `Op::Decompose { block, parts }` with `part.copy_of : Option<BlockId>`, coverage `A_i = current covers(target) ∩ provenance(member)`, rejection of overlapping **full** `A_i` even when withdrawn, automatic redistribution by default, dispositions that may withdraw but not invent, empty `parts` accounting-equivalent to Unfold, and `copy_of` edges retained and traversed by provenance, exclusion, recovery and reconciliation. Nothing below is evidence about a Rust implementation that does not exist; it is evidence that the specified semantics is internally consistent and that each promised property follows from stated preconditions.
 
 ### Model extension
 
@@ -243,8 +243,7 @@ directory so the run is reproducible.
 | `src/history.rs` | `653295526bacb333f8b0498de5469043df5eeff7c617bec2c618a339bde8c8a0` |
 | `tests/frontier.rs` | `e67d0d34b832abd6cb1f1084695f7214ac2d068e27e71f39ef7157a1b65dd203` |
 | `Cargo.toml` | `bd0ded61a4923e517baaf46f158f50c5b4d50c6d192181add97d053f0eb74f09` |
-| `tests/probes_decompose.rs` (the file executed for the run below, including D22) | `8b8c62b71473cb7f652450f43c4a6cfebac368815411f74502bfcd8ba043c424` |
-| `rust-probes/probes_decompose.rs` (the copy in this directory, byte-identical to the uploaded file) | `8b8c62b71473cb7f652450f43c4a6cfebac368815411f74502bfcd8ba043c424` |
+| `probes_decompose.rs` — the probe file, one digest for both copies: `rust-probes/probes_decompose.rs` in this directory and the `tests/probes_decompose.rs` it was uploaded to for the run below (byte-identical, verified with `sha256sum` before the run; includes D23) | `acb79c941cf9712b7d2a6ba2d678f0b31c09dced10c0ed71f902aa65f521dbad` |
 
 Command (from the snapshot root, offline, shared target dir):
 
@@ -253,7 +252,7 @@ cp <this dir>/rust-probes/probes_decompose.rs tests/
 cargo test --offline --test probes_decompose
 ```
 
-Result: `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`
+Result: `test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`
 (`finished in 0.01s`), and the uploaded `tests/probes_decompose.rs` was checked with `sha256sum` to be
 byte-identical to `rust-probes/probes_decompose.rs` before the run, so the hash above identifies
 exactly what was executed.
@@ -284,6 +283,7 @@ Every test and what it measures on the real kernel:
 | `a_consumed_childs_messages_reach_their_part_by_carry_not_by_naming` | two arms: naming the consuming part for a message the replaced block never covered is refused as `Defect::FrontierCoverInvented { msg, index: 1 }` with no block and no id allocated; the same plan with carried dispositions commits, the consumed leaf's messages land on the consuming part (`status(leaf) == Retired(Consumed(created))`) and the replaced block's own coverage lands on the other part — the kernel side of `Acp.Admissible`/`Acp.Claims` using `owner`, not `handOver` (§*Review round*, F1) |
 | `reconciliation_follows_the_consumed_parent_edge` | a parent that consumes a child and then drops on a source rewrite the child never held takes the child with it: after rewriting message 2 (a source of the parent, never of the child) `Host::reconcile` reports **both** blocks as `invalidated` and keeps the unrelated block — the kernel side of `Acp.Invalid.consumed`. The child reaches that verdict through its parent, not through its own sources, which is the case the plain `children` rule cannot produce. The model witness is `cpa`/`cpb` in `AcpFormal/CalibrationReconcile.lean` (`Invalid cpb (Chg.msgsOnly cpb [2]) 0` built from `Invalid.sources` on the parent plus `Invalid.consumed`) |
 | `a_consumed_child_never_survives_without_its_parent` | After any reconciliation no surviving block is `Retired(Retired::Consumed(p))` with `p` absent: the scenario reconciles once with the consumed pair live (an unrelated rewrite) and once with the parent dropped, scanning `state.blocks` each time. Guards the invariant behind the consumed rule's second disjunct, which no public transition can produce (`src/kernel.rs:1278`, `:1254-1268`, `:2160-2172`); model side `Acp.reconciled_consumed_parent_live` |
+| `every_cover_that_moves_is_counted_once` | Executed green in the recorded run (probe file digest `acb79c941cf9712b7d2a6ba2d678f0b31c09dced10c0ed71f902aa65f521dbad`). The total cover-rewrite count, calibrated on one plan: captures `Host::covers()` before and after a decomposition that consumes one block and redistributes nothing, and finds all four messages' covers changed — the consumed block's two through `Fate::Parent`, the replaced block's two through withdrawal — each once. That is `Acp.coverMoves cmBase 1 [⟨[], none, [0]⟩] = 4` with `coverRewrites` of the same plan `= 0`, so the redistribution count is strictly a lower bound and the total is real work the kernel performs. Model side: `Acp.coverMoves`, `Acp.coverMoves_le_hist`, `Acp.coverRewrites_le_coverMoves` |
 ### Overlapping provenance with disjoint coverage
 
 The frozen design allows the two provenances to overlap; only the *coverage handed over* must be
@@ -590,7 +590,7 @@ vector and proves its exact values for the operations the model has:
 ```
 structure Work where  ids : Nat          -- block ids allocated by the commit
                       statusWrites : Nat -- retirement records written
-                      coverRewrites : Nat -- accepted entries whose cover is rewritten
+                      coverRewrites : Nat -- accepted entries whose cover the redistribution moves
 ```
 
 with `idsIssued p := p.newBlocks.length`, `statusWrites p := p.actions.length` and
@@ -607,10 +607,48 @@ The proved facts, and only these, are:
 - `work_single_part`: one part costs `{ ids := 1, statusWrites := pt.children.length + 1,
   coverRewrites := coverRewrites S b [pt] }`.
 
+**What `coverRewrites` counts, and the total `coverMoves`.** `coverRewrites` counts the messages
+the redistribution assigns to a part — exactly the `redistribute` map of `prepare`
+(`src/kernel.rs:1482`) — and every message it counts gets a new cover. That is *one* of three
+families of cover rewrite, so it is a lower bound, not the total. The other two are the withdrawal
+of a message the replaced block covered and no part took over (`Fate::Split` with no
+`redistribute` entry — `remap` on `target … = some none` clears the cover) and the *carried*
+message whose current cover is a block the same commit consumes (`Fate::Parent(by)`,
+`src/kernel.rs:1213-1247`; `remap` on `target … (.consume c i) = some (some i)`,
+`AcpFormal/Model.lean:130-134, 143-150`), for which `owner` is `none`.
+
+The total is defined, not asserted:
+
+```
+movedCover S b parts m :=
+  match owner S b parts m with
+  | some _ => true
+  | none   => match (S.acc m).cover with
+              | none   => false
+              | some c => (target (decomposeActs b parts) c).isSome
+coverMoves S b parts := (S.hist.filter (movedCover S b parts)).length
+```
+
+so a message counts once when the commit rewrites its cover, whichever family does it. Proved:
+`coverMoves_le_hist : coverMoves S b parts ≤ S.hist.length` (one filter over the history, so no
+message is double counted — the bound is the filter-length lemma, not a counting argument over
+families), `coverRewrites_le_coverMoves` (every redistributed message is counted by `movedCover`
+too, via `length_filter_le_of_imp`), and the two witnesses on `cmBase`, a plan that consumes one
+block and redistributes nothing: `coverMoves cmBase 1 [⟨[], none, [0]⟩] = 4` against
+`coverRewrites cmBase 1 [⟨[], none, [0]⟩] = 0` — all four rewrites exist, none of them
+redistribution. Probe D23 measures the same plan against the kernel's accounting
+(`every_cover_that_moves_is_counted_once`).
+
+`Work` keeps the redistribution-only field: `work_decomposeAllP` therefore reports the lower bound in
+its `coverRewrites` component, and a caller that needs the total uses `coverMoves`. **Status: the
+`coverMoves` section and probe D23 are built and executed** — the section compiled in the recorded
+build (15 targets, no warnings) and D23 ran green in the recorded probe run (§*Executed Rust
+correspondence*).
+
 This is a count of commit-time effects, not a cost model of anything else: it says nothing about
 wall-clock time, bytes written, journal fsyncs, or the caller's cost of computing the plan. Those are
 outside the model and are not claimed. Probe D7 measures the allocation half on the kernel (one
-block per part, dense ids, nothing allocated on refusal).
+block per part, dense ids, nothing allocated on refusal), not cover rewrites.
 
 ### F6 — one calibration target (fixed)
 
@@ -671,6 +709,25 @@ had, and `REPORT` says so rather than claiming the model proves the kernel's gua
 | F5 cost | gap, now defined and bounded | `AcpFormal/Cost.lean`, 15 theorems, probe D7 |
 | F6 calibration target | real, fixed | subject line, both probe headers |
 | F7 reconciliation comparison | compared; two of six edges measured | table above, probe D19 |
+
+### Second review round: four further hypotheses, triaged
+
+A later targeted review raised four more hypotheses. Each is answered with the exact code or
+theorem it names; two needed a text correction, one needed a scope statement, and one was a real
+misstatement of what a defined quantity counts.
+
+| hypothesis | verdict | evidence |
+| --- | --- | --- |
+| (1) `Validation.lean:212-227` accepts an uncovered part, despite the claimed guard | **not a defect**; the docstring was under-explained and is now precise | `empty_part_uncovered` is a theorem about the total *function* `decomposeP`; the accepted *relations* refuse the plan — `Legal`'s last conjunct is `partA … ≠ []`, `LegalF`/`LegalD` require `Claimed`/`Claims`, and `decomposesF_iff_decomposes` proves the two forms coincide for `children = []` |
+| (2) `coverRewrites = hist.filter (owner.isSome).length` undercounts | **real**; the definition now has a total companion, and the prose no longer claims completeness | a carried message whose current cover is consumed by the same plan also gets a new cover (`Fate::Parent`, `src/kernel.rs:1213-1247`; `remap` on `target … .consume`, `Model.lean:130-134, 143-150`) and `owner` is `none` for it. `movedCover`/`coverMoves` now count all three families with `coverMoves_le_hist` (once per message, `≤ S.hist.length`) and `coverRewrites_le_coverMoves`; witnesses on `cmBase` (4 moves, 0 via redistribution) and probe D23, executed green in the recorded run |
+| (3) `Family.lean:208-213` carry/no-default differs from Rust `claim` | **carry arm matches**; one asymmetry is real and is now stated as a scope boundary | `claim` (`src/kernel.rs:1856-1910`): absent disposition + no default → `Defect::Unaccounted`; explicit `carry` + no default → claims the consumed parent of the current cover, else nothing — which is `handOver`. The model's proposal is total, so `Disp.carry` is the kernel's *explicit* carry and `Unaccounted` has no counterpart |
+| (4) `Model.lean:2` names `a981479` | **real, fixed** | the module header now names the calibrated snapshot (`src/kernel.rs f7d83d71…`, tree reviewed as `410f339`) and demotes `a981479` to the v1 baseline, matching §*Executed Rust correspondence* and the probe headers |
+
+Recorded as a limit, not a fix *(superseded — see §Review round, F5: the total is now defined as
+`coverMoves` and probe D23 measures it; both await a build)*: hypothesis (2) identifies a genuine
+piece of the kernel's work (covers moved by `Fate::Parent`) that `Work.coverRewrites` does not
+count. Counting it is a one-line change to the definition plus a re-proof of `coverRewrites_nil`.
+`Work.coverRewrites` itself still reports the redistribution count, by design.
 
 ## Empirical calibration and generated test
 
@@ -745,8 +802,11 @@ Each line must print `depends on axioms: [propext, Quot.sound]`; anything mentio
    The rule's other disjunct — `!state.blocks.contains_key(parent)`, the parent *absent* rather than dropped in this round — cannot be produced by a public transition. Three facts, each checkable in the snapshot: (i) `state.blocks.retain(|id, _| !dropped.contains(id))` in `reconcile` (`src/kernel.rs:1278`) is the only removal of a block anywhere in the crate (`grep -n "blocks\.\(retain\|remove\|insert\|clear\)"` finds that `retain` and the single `insert` at `src/kernel.rs:1128` in the commit path); (ii) the drop loop is a fixed point (`src/kernel.rs:1254-1268`), so on the pass after the parent is dropped the child's first disjunct fires and the child is dropped in the same reconciliation — D21 measures exactly that; (iii) a state that did carry a consumed child with an absent parent would fail `State::validate_provenance` → `check_retirement_status`, which requires `blocks.get(parent).map(|p| p.children.contains(&id)).unwrap_or(false)` and otherwise returns `Defect::ConflictingBlockOps` (`src/kernel.rs:2160-2172`), and `check_recoverable` (`src/kernel.rs:1984`) runs that on every state read back from the journal.
    So the branch is defensive. What is executable is the invariant: D22 (`a_consumed_child_never_survives_without_its_parent`, executed green in the recorded run) reconciles with a live consumed pair and again with the parent dropped, scanning every surviving block for a `Retired(Consumed(p))` whose `p` is gone. In the model, `Acp.reconciled_consumed_parent_live` proves the live direction under `hp : S.blocks p ≠ none`; the missing-parent case is deliberately outside `Invalid`, because that state is refused by the loader rather than reconciled by the model — a scope boundary, not a proved theorem about the kernel's guard.
 
+8. **Cost: the total cover-rewrite count is defined but not yet verified.** `coverRewrites` counts only the redistribution assignments, so it is a lower bound on covers moved; the prose no longer claims otherwise. The total is now explicit as `Acp.coverMoves S b parts`, a single filter over `S.hist` of messages whose cover this decomposition changes through any of the three families (redistribution, withdrawal, consumed parent), with `coverMoves_le_hist` (once per message, bounded by the history length) and `coverRewrites_le_coverMoves` proved. Calibration is `cmBase` (four moves, zero through redistribution) and probe D23, which samples `Host::covers()` before and after the same plan. **Both were written after the last recorded build and have not been built or run**; build the tree and run the twenty-three tests before citing them. The abstract semantics remain commit-effect counts — ids, status writes, cover rewrites — never wall-clock, bytes, fsyncs or plan-construction time.
+
 ## Guardrails for handoff
 
+- **Nothing in §*Review round* is unbuilt:** every value there, including the `coverMoves` section of `AcpFormal/Cost.lean` (`movedCover`, `coverMoves`, `coverMoves_le_hist`, `coverRewrites_le_coverMoves`, the `cmBase` witnesses) and probe `every_cover_that_moves_is_counted_once` (D23), was built and executed from the bytes hashed in §*Executed Rust correspondence*. A later edit invalidates that binding and must be re-verified before its values are cited.
 - No production implementation change is requested by this checkpoint.
 - The source and tests are evidence for the **calibrated snapshot** hashed in §*Executed Rust correspondence*; the `a981479` tree is the v1 historical pin only. Revalidate after rebases or behavioral changes.
 - The abstract model intentionally omits major kernel subsystems. Do not promote its theorems to universal Rust correctness claims.

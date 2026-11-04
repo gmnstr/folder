@@ -1,5 +1,12 @@
 /-!
-# Descriptive model of the ACP-Rust kernel (`feat/kernel-reversible-lifecycle` @ `a981479`)
+# Descriptive model of the ACP-Rust kernel
+
+**Calibration target:** the snapshot hashed in `REPORT.md` §*Executed Rust correspondence*
+(`src/kernel.rs` sha256 `f7d83d71e8a413667fb9549f79a9a36b8760fb779576c0341807a5f1f1cf4006`, the
+tree reviewed as commit `410f339`). The earlier pin
+`a9814799ee5c302bf6725aade7b5577eec46e96b` (`feat/kernel-reversible-lifecycle`) is the **v1
+historical baseline** — it has no `copy_of` and no frontier decomposition, so it cannot be the
+target of anything below.
 
 This file models what the kernel *does*, not what the contract says it should do.
 Each definition names the Rust function it abstracts.
