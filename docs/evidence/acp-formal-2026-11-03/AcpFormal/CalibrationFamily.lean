@@ -158,12 +158,18 @@ example (S' : State) : ¬ DecomposesF fA 0 [pEmpty] S' := by
 
 With `children = []` everywhere the extended acceptance condition and the old one agree. -/
 
-example : DecomposesF fA 0 [pTake, pEmpty] (commit fA (decomposeP fA 0 [pTake, pEmpty]))
-    ↔ Legal fA 0 [pTake, pEmpty] ∧
-      commit fA (decomposeP fA 0 [pTake, pEmpty]) =
-        commit fA (decomposeP fA 0 [pTake, pEmpty]) :=
-  decomposesF_iff_decomposes (S := fA) (S' := commit fA (decomposeP fA 0 [pTake, pEmpty]))
-    (b := 0) (parts := [pTake, pEmpty]) (by intro pt hpt; simp [plan] at hpt; obtain rfl | rfl := hpt <;> rfl)
+/-- `pTake` alone is a childless legal plan: its part takes `{0, 1}`, which the replaced block
+covers, and nothing else is declared. -/
+theorem legal_take : Legal fA 0 [pTake] :=
+  legal_single fA 0 pTake legalPart_pTake (by decide)
+
+/-- The bridge is not a tautology in the direction that matters: from the childless `Legal` of
+§*Version 2c* it *derives* the `DecomposesF` relation of the consuming family. (The converse is
+`decomposesF_iff_decomposes`'s `.mp`.) -/
+example : DecomposesF fA 0 [pTake] (commit fA (decomposeP fA 0 [pTake])) :=
+  (decomposesF_iff_decomposes (S := fA) (S' := commit fA (decomposeP fA 0 [pTake]))
+    (b := 0) (parts := [pTake]) (by intro pt hpt; simp at hpt; subst hpt; rfl)).mpr
+    ⟨legal_take, rfl⟩
 
 /-! ### Withdrawal may not strand a part
 

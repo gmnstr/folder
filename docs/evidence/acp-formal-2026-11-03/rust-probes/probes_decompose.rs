@@ -636,12 +636,18 @@ fn copy_edges_stack_and_exclusion_closes_over_them() {
 // `AcpFormal/Reconcile.lean`. The Lean model abstracts a rewrite as a set of
 // changed message ids (`Chg`) and proves the invalidation closure over the
 // `sources`, `children`, `consume` and `copy_of` edges, plus the two-generation
-// closure (`invalid_copy_gen2`, `reconciled_copy_chain`). It does not model
-// epochs, the `Retired(Decomposed { into })` two-ended edge (the model's
-// `Status` does not record part ids) or the group-shape rule. This test
-// therefore measures what the model cannot state: that the same closure holds
-// under a real epoch rewrite, for the kernel's own projection and cover maps.
-// The correspondence is asserted, not derived; REPORT.md records it as such.
+// closure (`invalid_copy_gen2`, `reconciled_copy_chain`).
+//
+// SUPERSEDED, kept as history: when this test was written the model had no
+// `Retired(Decomposed { into })` edge and no group-shape rule, so those were
+// listed as outside it. They are now modelled — `Status.decomposed (into :
+// List Nat)` with `Invalid.decomposed`, and `Invalid.groupShape` — and the
+// decomposed edge has its own probe (`reconciliation_follows_the_decomposed_edge`,
+// D19). What remains outside the model here is the epoch: `Chg` is a message-id
+// set, not a snapshot pair, so this test still measures a fact the model states
+// only abstractly: that the same closure holds under a real epoch rewrite, for
+// the kernel's own projection and cover maps. The correspondence is asserted,
+// not derived; REPORT.md records it as such.
 // ---------------------------------------------------------------------------
 
 #[test]
