@@ -11,7 +11,7 @@ This file relates the two.
 * `Complete` is that invariant as a predicate on a state.
 * `reconciledK_iff` shows `ReconciledK` is exactly `Reconciled` plus `Complete` — the invariant is a
   separate obligation, not something the model derives from its rewrites.
-* `reconcileWith_gap_cover` and `reconcileWith_gap_iff` characterise precisely which messages
+* `reconcileWith_gap_cover` and `reconcileWith_complete_iff` characterise precisely which messages
   `reconcileWith` leaves in the gap.  That is the model's honest abstraction against the kernel: the
   kernel *deletes* such an accounting entry and its `projection` refuses the state with
   `ProjectionError::Unaccounted` (`src/kernel.rs:700-712`), while `reconcileWith` keeps the entry
@@ -45,8 +45,8 @@ theorem reconciledK_iff {S S' : State} {chg : Chg} :
     | false => exact (hc m hcov hr homit).elim
     | true => rfl
 
-/-- Completeness is inherited by nothing but is preserved by `Reconciled` when the pre-state is
-complete and no message is left in the gap: the statement is the contrapositive used below. -/
+/-- A state that `ReconciledK` relates is complete — this is just the second conjunct of
+`reconciledK_iff`, exposed for use where only the invariant is wanted. -/
 theorem complete_of_reconciledK {S S' : State} {chg : Chg} (hk : ReconciledK S S' chg) :
     Complete S' :=
   (reconciledK_iff.mp hk).2
