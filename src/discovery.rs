@@ -1313,6 +1313,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_blocks_that_share_an_anchor_are_disclosed_at_distinct_positions() {
+        // Provenance order is not a position. Two blocks may begin at the same
+        // message, and discovery must still report where each one is printed, so a
+        // caller that saw two hits can tell them apart without reading the renderer.
+        let h = history(&["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]);
+        let mut k = Kernel::new(&h);
+
+        // A stands for the first and third messages and starts at the first.
+        let view = k.issue_view(&h).expect("view");
+        let sources: Vec<MsgRef> =
+            [0usize, 2].iter().map(|&i| k.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| if i == 0 || i == 2 { Disposition::cover(m.id, 0) } else { Disposition::retain(m.id) })
+            .collect();
+        let op = Op::Fold { sources, children: vec![], summary: "shared anchor one".to_string(), tier: 1 };
+        let a = commit(&mut k, &h, 1, view, vec![op], dispositions)[0];
+
+        // Withdrawing the first message leaves A anchored where it was and printing
+        // at the third message instead.
+        let view = k.issue_view(&h).expect("view");
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| if i == 0 { Disposition::retain(m.id) } else { Disposition::carry(m.id) })
+            .collect();
+        commit(&mut k, &h, 2, view, vec![], dispositions);
+
+        // B folds the first two messages, so it begins at the same message A does.
+        let view = k.issue_view(&h).expect("view");
+        let sources: Vec<MsgRef> =
+            [0usize, 1].iter().map(|&i| k.view(view).unwrap().msg_ref_at(i).unwrap()).collect();
+        let dispositions: Vec<Disposition> = h
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| match i {
+                0 | 1 => Disposition::cover(m.id, 0),
+                2 => Disposition::carry(m.id),
+                _ => Disposition::retain(m.id),
+            })
+            .collect();
+        let op = Op::Fold { sources, children: vec![], summary: "shared anchor two".to_string(), tier: 1 };
+        let b = commit(&mut k, &h, 3, view, vec![op], dispositions)[0];
+
+        let rendered = k.render(&h).expect("render");
+        let shown = |block: BlockId| {
+            rendered
+                .iter()
+                .find_map(|item| match item {
+                    Rendered::Summary { block: other, at, .. } if *other == block => Some(*at),
+                    _ => None,
+                })
+                .expect("the summary is shown")
+        };
+        assert_eq!(shown(a), h.items()[2].seq, "A prints where it now covers");
+        assert_eq!(shown(b), h.items()[0].seq, "B prints where it now covers");
+
+        let hits = search(&k, &h, &Query::visible("shared anchor")).expect("search");
+        let mut anchors: Vec<(BlockId, Seq)> = hits
+            .found
+            .iter()
+            .map(|hit| match &hit.address.target {
+                Target::Block { id, anchor, .. } => (*id, *anchor),
+                other => panic!("expected a block hit, got {other:?}"),
+            })
+            .collect();
+        anchors.sort_by_key(|(_, anchor)| anchor.0);
+        assert_eq!(
+            anchors,
+            vec![(b, h.items()[0].seq), (a, h.items()[2].seq)],
+            "one shared provenance anchor, two distinct emitted positions"
+        );
+        let shown_a = shown(a);
+        let shown_b = shown(b);
+        assert_eq!(
+            inspect(&k, &h, a).expect("inspection").address.target,
+            Target::Block { id: a, anchor: shown_a, summary_version: 0 }
+        );
+        assert_eq!(
+            inspect(&k, &h, b).expect("inspection").address.target,
+            Target::Block { id: b, anchor: shown_b, summary_version: 0 }
+        );
+    }
+
     /// A child folded into a parent: the child is retired as `Consumed(parent)`.
     fn nested() -> (History, Kernel, BlockId, BlockId) {
         let h = history(&["alpha open", "beta detail", "gamma detail", "delta close", "epsilon tail"]);

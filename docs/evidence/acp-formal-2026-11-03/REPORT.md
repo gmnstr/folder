@@ -23,12 +23,14 @@ The construction has one concrete Rust acceptance probe involving overlapping pr
 - `AcpFormal/CalibrationValidation.lean`: 30 `by decide` witnesses for the guards, the guarded transition and the disposition translation (widening copy, self-copy, frontiers, empty part, a refused empty-intersection plan, its accepted nonempty twin, the empty frontier still stepping to `Unfold`, the accepted overlapping-provenance case and its negative twin, and carried-versus-explicit dispositions agreeing).
 - `AcpFormal/Family.lean`: the consuming family — `FrontierPart.children`, `partProv` over consumed children, `consumes`/`handOver` (the model form of the kernel's `claim`), `Claimed`/`LegalF`/`DecomposesF` with `no_decomposesF_of_unclaimed`, the explicit-disposition layer `Admissible`/`Claims`/`LegalD`/`DecomposesE`, copy non-invention, and `decomposesF_iff_decomposes` showing the childless `Decomposes` of §*Version 2c* is exactly the `children = []` instance. Audited: the whole tree reports 326 declarations, none depending on `Classical.choice`, `sorryAx` or `native_decide` (§*Review round*).
 - `AcpFormal/CalibrationFamily.lean`: witnesses for the consuming family — a plan whose second part takes nothing by redistribution and everything through the child it consumes, the hollow-part refusal, the childless bridge, and the withdrawal case where a caller who withdraws every message strands a part and so has no legal explicit decomposition.
+- `AcpFormal/FamilyProps.lean`: the transition properties of the consuming family (§*Version 2e*) — preservation (`decomposeAllP_sound`, `decomposesF_sound`), no invention on both routes (`decomposeAllP_cover_named`, `decomposeAllP_cover_carried`), exclusion stability (`decomposeAllP_excluded_stable`, `decomposeAllP_omitted`, `remap_omitted`), the action-set lemmas (`target_append`, `target_consumeMap`, `target_consumeActsFrom`, `target_decomposeActs_some`, `target_decomposeActs_of_ge`, `decomposeAllP_actions`) and the empty-frontier equivalence (`decomposeAllP_nil_eq_decomposeP`, `decomposesF_empty_eq_unfold`). 17 theorems.
+- `AcpFormal/ReconcileProps.lean`: where the reconciliation invariant holds — `Complete`, `reconciledK_iff` (`ReconciledK ↔ Reconciled ∧ Complete`, axiom-free), the exact `reconcileWith` cover law (`reconcileWith_gap_cover`, `reconcileWith_retain`, `reconcileWith_omitted`), the choice-free per-message completeness criterion (`reconcileWith_complete_iff`) and its preservation (`complete_reconcileWith`, with `Complete` as an explicit premise). 7 theorems.
 - `AcpFormal/Cost.lean`: the abstract cost vector — `Work { ids, statusWrites, coverRewrites }`, `idsIssued`/`statusWrites`/`coverRewrites`/`work`, and their exact values for `decomposeP`, `decomposeAllP` and `unfoldP` (`idsIssued_decomposeP = parts.length`, `statusWrites_decomposeP = 1`, `statusWrites_decomposeAllP = (consumeActs parts).length + 1`, `coverRewrites_le_hist`, `coverRewrites_nil = 0`, `work_single_part`) — plus the **total** cover-rewrite count `coverMoves`/`movedCover` over all three families (redistribution, withdrawal, consumed parent) with `coverMoves_le_hist` (counted once per message, bounded by the history length) and `coverRewrites_le_coverMoves` (`coverRewrites` is the redistribution component, hence a lower bound). Counts commit-time effects only — not time, bytes or fsyncs. The `coverMoves` section is built and its probe D23 executed in the recorded run; `coverRewrites`/`work` are unchanged.
 - `AcpFormal.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`: self-contained Lean project, pinned to 4.19.0 with no Mathlib dependency.
 - `rust-probes/probes_calibration.rs`: six executable Rust calibration tests against the pinned source.
 - `rust-probes/probes_decompose.rs`: twenty-six executable Rust tests against the kernel's decomposition and reconciliation implementation. **All twenty-six were executed** on the snapshot recorded in §*Executed Rust correspondence* (`test result: ok. 26 passed; 0 failed`), including `reconciliation_follows_the_consumed_parent_edge` (D21), `a_consumed_child_never_survives_without_its_parent` (D22), `every_cover_that_moves_is_counted_once` (D23), `a_retired_child_is_refused` (D24), `the_same_child_cannot_be_consumed_twice_in_one_proposal` (D25) and `a_cleared_cover_leaves_an_explicit_gap_not_a_retained_message` (D26).
 - `rust-probes/excludep_state_machine.rs`: generated reachable-operation harness, property checks and per-run counts; accepts `ACP_SM_SEEDS` and `ACP_SM_STEPS`. **Domain boundary:** its generator issues only `Fold`, `FoldRange`, `Unfold`, `Restore`, `Refold` and `Exclude` — never `Decompose` — so no generated state contains a copy edge, and the exclusion property it explores is the copy-free one. Its provenance oracle now traverses `copied` as well as `children` (an independent reading of the kernel's block records, not the kernel's own `transitive_sources`), so the model is right for any state a copy could reach; the discriminating copy-edge case is exercised instead by `copy_edges_stack_and_exclusion_closes_over_them` in `rust-probes/probes_decompose.rs`. Extending the generator to `Decompose` remains unmeasured. **Re-executed** after the oracle fix in the recorded run: `ACP_SM_SEEDS=400 ACP_SM_STEPS=60` → `test excludep_is_accepted_and_matches_the_model ... ok`, `test result: ok. 1 passed; 0 failed`, 24,000 renderable steps, no counterexample.
-- `SHA256SUMS`: content hashes for this checkpoint's source/test/config files (not including the report or hash list). The list always describes the files **as they stand**, and every file it names is the one that was built and run for the results in §*Executed Rust correspondence*: the tree was rebuilt from these bytes (15 targets) and all twenty-six probes were executed from the uploaded copy of `rust-probes/probes_decompose.rs`, whose hash the table records.
+- `SHA256SUMS`: content hashes for this checkpoint's source/test/config files (not including the report or hash list). The list always describes the files **as they stand**, and every file it names is the one that was built and run for the results in §*Executed Rust correspondence*: the tree was rebuilt from these bytes (17 targets, including `AcpFormal/FamilyProps.lean` and `AcpFormal/ReconcileProps.lean`) and all twenty-six probes were executed from the uploaded copy of `rust-probes/probes_decompose.rs`, whose hash the table records.
 
 ## Findings from the mathematical model
 
@@ -772,8 +774,8 @@ is the family whose legitimacy is now stated. `ReconciledK` is not derived from 
 `reconcileWith` still does not delete entries, which is exactly why the default rule is carried separately.
 
 **Built in the recorded run.** These additions are not source-only: the tree was rebuilt from the bytes in
-`SHA256SUMS` (`Build completed successfully.`, 15 targets, no warnings, 0 errors), and the axiom sweep was
-regenerated over 353 declarations, reporting no `Classical.choice`, `sorryAx` or `native_decide`. The
+`SHA256SUMS` (`Build completed successfully.`, 17 targets, no warnings, 0 errors), and the axiom sweep was
+regenerated over 378 declarations, reporting no `Classical.choice`, `sorryAx` or `native_decide`. The
 decomposition probes were executed in three stages as the file grew: the twenty-three that existed first (`test result: ok. 23
 passed; 0 failed`), all twenty-six after D24–D26 were appended (`test result: ok. 26 passed; 0 failed`), and
 then a final re-run of all twenty-six from the reviewer-round bytes
@@ -799,6 +801,76 @@ transition satisfies `LegalK`, and none says `reconcileWith` agrees with the ker
 negative witness precisely because it does not, and the executed probe showed the difference is narrower
 than the draft claim: the kernel deletes the entry and *refuses projection* (`ProjectionError::Unaccounted`)
 rather than rendering the message as retained again.
+
+## Version 2e: the consuming family's transition properties
+
+§*Version 2d* modelled the consuming family and proved its acceptance predicate equivalent to the
+childless one on childless parts. It did not prove the properties the childless family had carried
+since §*Version 2*: preservation, no invention, exclusion stability and the empty-frontier
+equivalence. Those proofs are in `AcpFormal/FamilyProps.lean` (namespace `Acp`), whose head is
+`import AcpFormal.Family`.
+
+**Preservation.** `decomposeAllP_sound` discharges `sound_preserved`'s three obligations for the
+consuming proposal: every named cover lands on a fresh block whose provenance contains the message
+(`owner` → `owner_index` → `partA_prov` → `provNew_newBlockOf`), every consumed child that is
+redirected names a part that declares it (`target_decomposeActs_some`), and no retirement action
+targets an identifier at or above `S.next` (`target_decomposeActs_of_ge`). The last is where the
+precondition is real: it needs `hb : b < S.next` and the children bound `∀ c ∈ children, c < S.next`,
+so the theorem is stated as
+
+`decomposesF_sound (hd : DecomposesF S b parts S') (hb : b < S.next) (hsound : Sound S) (hbd : Bounded S) : Sound S' ∧ Bounded S'`.
+
+`LegalF` does not carry `hb` — the childless `Legal` does not either, and `b < S.next` was always an
+explicit hypothesis of the childless soundness theorem, not a conjunct of acceptance.
+
+**No invention.** Two theorems, one per route a cover can take into a fresh block.
+`decomposeAllP_cover_named` says a message the redistribution assigns to part `i` is covered by that
+part's block: `owner S b parts m = some i → cover = some (S.next + i)`. `decomposeAllP_cover_carried`
+covers the consumed-parent route: if the replaced block did not cover the message (`owner = none`,
+given `CoversBelow S`) and the new cover is at or above `S.next`, then there is a part `i` and an old
+block `c₀` with `(S.acc m).cover = some c₀`, `c₀` among part `i`'s children, and `cover = S.next + i`.
+Together: a fresh cover always names a part, and a redirected cover always names a part that consumed
+the block that held the message — the model form of the kernel's rule that a consumed child's message
+reaches its consumer by carry, never by naming it (`Defect::FrontierCoverInvented`).
+
+**Exclusion.** `decomposeAllP_excluded_stable` states that a message the plan neither redistributes
+(`owner = none`) nor redirects (`∀ c, cover = some c → target (decomposeActs b parts) c = none`) keeps
+exactly the entry it had: the whole `Acc` record, not just the cover. `decomposeAllP_omitted` states
+that an omitting disposition survives either route: on the carried route through `remap_omitted`, on
+the named route through the freshness bound.
+
+**The empty frontier.** `decomposeAllP_nil_eq_decomposeP` proves the two proposals coincide at
+`parts = []` by `rfl`, and `decomposesF_empty_eq_unfold` composes it with the childless
+`decompose_empty_eq_unfold`: committing a consuming decomposition with no parts *is* committing an
+unfold.
+
+**Reconciliation: the gap is in the model, and it is now stated as a predicate.** `reconcileWith`
+rewrites only the cover — it clears a cover whose block is dropped and leaves `retain` and `omitted`
+untouched (`reconcileWith_retain`, `reconcileWith_omitted` are `rfl`). The kernel does something
+different: it *deletes* an entry that is unretained, coverless and unomitted (`src/kernel.rs:1297-1299`)
+and its projection then refuses the message with `ProjectionError::Unaccounted` (`src/kernel.rs:700-712`),
+while `accepted` only falls back to retention when deriving a *new* disposition (`src/kernel.rs:1239-1241`).
+So the invariant is not free, and `AcpFormal/ReconcileProps.lean` states it as a predicate and proves
+where it holds:
+
+- `Complete S` — no message is unretained, coverless and unomitted;
+- `reconciledK_iff : ReconciledK S S' chg ↔ Reconciled S S' chg ∧ Complete S'` — `ReconciledK` is
+  exactly `Reconciled` plus completeness, axiom-free;
+- `reconcileWith_gap_cover` — the exact cover law of `reconcileWith`, and `reconcileWith_complete_iff`,
+  the per-message form of completeness after a reconcile: an unretained, unomitted message must keep a
+  cover, and no surviving cover may name a dropped block. (The statement is per message on purpose:
+  the witness-style `¬ Complete ↔ ∃ m, …` needs classical choice to extract a witness from a negated
+  universal, and this tree carries none.)
+- `complete_reconcileWith (hS : Complete S) (h : …)` — completeness is preserved when nothing
+  unretained-and-unomitted loses its cover, which is the honest form: the `cover = none` case is a
+  pre-existing gap that `reconcileWith` carries forward rather than repairs.
+
+**What this does not claim.** `ReconciledK` is not derived from `reconcileWith`; it is derived from
+`Reconciled` plus an explicit completeness hypothesis, and `rk0` is a counterexample to deriving it
+without one. That counterexample is the model's *description* of the kernel's behaviour (the kernel
+deletes and refuses to project), not a divergence to be repaired. No theorem here says every accepted
+Rust transition satisfies `LegalK` or `LegalF`, and none says `reconcileWith` agrees with the kernel's
+`reconcile` — the executed probes D19–D26 are what relate the two.
 
 ## Empirical calibration and generated test
 
@@ -878,7 +950,7 @@ Each line must print `depends on axioms: [propext, Quot.sound]`; anything mentio
 ## Guardrails for handoff
 
 - **Nothing in §*Review round* is unbuilt:** every value there, including the `coverMoves` section of `AcpFormal/Cost.lean` (`movedCover`, `coverMoves`, `coverMoves_le_hist`, `coverRewrites_le_coverMoves`, the `cmBase` witnesses) and probe `every_cover_that_moves_is_counted_once` (D23), was built and executed from the bytes hashed in §*Executed Rust correspondence*. A later edit invalidates that binding and must be re-verified before its values are cited.
-- **Current bytes are the built bytes.** The reviewer round that corrected §*Version 2c* also edited `AcpFormal/CalibrationFamily.lean` (the vacuous `DecomposesF ↔ Legal` example was replaced by `legal_take` plus a one-part bridge example) and the D6b comment in `rust-probes/probes_decompose.rs`. Those bytes were then built and executed in their own slot: 15 Lean targets with no warnings, an axiom sweep over 353 declarations with no `Classical.choice`/`sorryAx`/`native_decide` (`legal_take` depends on `[propext, Quot.sound]`), and 26 probes green from the digest in the table above. `SHA256SUMS` and that digest name exactly the bytes that ran.
+- **Current bytes are the built bytes.** The reviewer round that corrected §*Version 2c* also edited `AcpFormal/CalibrationFamily.lean` (the vacuous `DecomposesF ↔ Legal` example was replaced by `legal_take` plus a one-part bridge example) and the D6b comment in `rust-probes/probes_decompose.rs`. Those bytes were then built and executed in their own slot, and the consuming-family property modules of §*Version 2e* (`AcpFormal/FamilyProps.lean`, `AcpFormal/ReconcileProps.lean`) were added and verified in the same way: 17 Lean targets with no warnings, an axiom sweep over 378 declarations with no `Classical.choice`/`sorryAx`/`native_decide` (`legal_take` depends on `[propext, Quot.sound]`, `reconciledK_iff` on none), and 26 probes green from the digest in the table above. `SHA256SUMS` and that digest name exactly the bytes that ran.
 - No production implementation change is requested by this checkpoint.
 - The source and tests are evidence for the **calibrated snapshot** hashed in §*Executed Rust correspondence*; the `a981479` tree is the v1 historical pin only. Revalidate after rebases or behavioral changes.
 - The abstract model intentionally omits major kernel subsystems. Do not promote its theorems to universal Rust correctness claims.
