@@ -12,9 +12,11 @@
 //! depth. It never mutates, never issues capabilities, and never writes a commit.
 //!
 //! One tier up is the useful default: the material the summary replaced, with any
-//! nested summaries left folded — a nested block is always a block this one consumed,
-//! because the kernel retires a child into its parent rather than keeping two live
-//! summaries over one span.
+//! nested summaries left folded. A nested block is normally one this consumed, because
+//! the kernel retires a child into its parent rather than keeping two live summaries
+//! over one span; a block reached through `copy_of` is the exception — it is retired
+//! into the rollup the decomposition replaced and never into the copy — so copy edges
+//! are followed without that test.
 
 use crate::history::History;
 use crate::kernel::{Kernel, RenderView};
@@ -25,7 +27,8 @@ use crate::{BlockId, MsgId, Seq};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
     /// The block's own material: direct messages verbatim, nested blocks — live or
-    /// consumed by this parent — as one summary line each.
+    /// consumed by this parent, or named by a `copy_of` edge — as one summary line
+    /// each.
     OneTierUp,
     /// Every message the block stands for, recursively.
     Full,
@@ -64,6 +67,9 @@ pub fn block(kernel: &Kernel, history: &History, block: BlockId, depth: Depth) -
     collect(kernel, b, depth, &mut lines, &mut covers);
     lines.sort_by_key(|(seq, _)| *seq);
     covers.sort_by_key(|id| history.get(*id).map(|m| m.seq.0).unwrap_or(u64::MAX));
+    // `covers` is a set of messages in sequence order: the block may reach one message
+    // by more than one declared edge, and naming it twice would misreport its material.
+    covers.dedup();
     Some(Retrieved { block, tier: b.tier, lines: lines.into_iter().map(|(_, l)| l).collect(), covers })
 }
 
@@ -75,7 +81,9 @@ pub fn at_slot(kernel: &Kernel, history: &History, view: &RenderView, index: usi
 
 /// A child of `parent` that still belongs to its material: either a live block, or
 /// one this parent consumed (the kernel retires a nested block into its parent, so
-/// "nested" and "consumed" are the same relation here).
+/// "nested" and "consumed" are the same relation here). Copy edges are not children:
+/// `collect` follows them separately, because a copy never consumes and its target is
+/// retired into whatever folded it, not into the copy.
 fn nested(child: &Block, parent: BlockId) -> bool {
     match &child.status {
         BlockStatus::Active => true,
@@ -113,6 +121,28 @@ fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, Strin
             }
             Depth::Full => {
                 collect(kernel, child_block, depth, lines, covers);
+            }
+        }
+    }
+    // A copy edge is provenance, not consumption: the copied block was already
+    // retired into the rollup this decomposition replaced (or into something else
+    // entirely), so `nested` cannot gate it — checked there, a copy would disclose
+    // nothing at all. Its material belongs to this block's one tier just as a consumed
+    // child's does, so it is read the same way, one summary line up and recursively at
+    // full depth.
+    for copied in &b.copied {
+        let Some(copied_block) = kernel.state().blocks.get(copied) else { continue };
+        match depth {
+            Depth::OneTierUp => {
+                let anchor = kernel.block_anchor(*copied).unwrap_or(Seq(u64::MAX));
+                let line = format!("{}: {}", copied_block.id.0, copied_block.summary);
+                lines.push((anchor, line));
+                for msg in kernel.transitive_sources(*copied) {
+                    covers.push(msg);
+                }
+            }
+            Depth::Full => {
+                collect(kernel, copied_block, depth, lines, covers);
             }
         }
     }

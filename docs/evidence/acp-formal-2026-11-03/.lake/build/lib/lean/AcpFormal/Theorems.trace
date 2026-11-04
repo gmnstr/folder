@@ -1,0 +1,5 @@
+{"log":
+ [{"message":
+   ".> LEAN_PATH=././.lake/build/lib/lean /mnt/vault/workspaces/las/.elan/toolchains/leanprover--lean4---v4.19.0/bin/lean ././././AcpFormal/Theorems.lean -R ./././. -o ././.lake/build/lib/lean/AcpFormal/Theorems.olean -i ././.lake/build/lib/lean/AcpFormal/Theorems.ilean -c ././.lake/build/ir/AcpFormal/Theorems.c --json",
+   "level": "trace"}],
+ "depHash": "4340699953121334898"}

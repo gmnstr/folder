@@ -46,7 +46,9 @@ refuses loudly and the operator decides later whether the scope should exist.
   by `Visible`, even when the query matches it.
 - **D3 — one tier, on request.** Behind-summary disclosure requires the caller to
   name the block. Nested blocks stay folded: the material shows the direct
-  sources verbatim and each nested block as one summary line, which is
+  sources verbatim and each nested block as one summary line — a block consumed by
+  this one, or the block a `copy_of` frontier part stands on, which is retired into
+  the rollup the decomposition replaced and so is never a *child* of the copy — which is
   `retrieval::Depth::OneTierUp`. `Depth::Full` remains a separate, explicit read
   and is not performed by `search`. Naming a block is necessary but not
   sufficient: the block must also *be* the summary the projection currently shows.
@@ -278,7 +280,7 @@ before any field is read out.
 | `disclosure` | `Shown` when the render plan emits a summary slot for this block, `Hidden` when it does not. A block is never `Omitted`: omission is about messages (§2 D4). |
 | `tier` | the block's tier rung (`Block::tier`). |
 | `covers` | every message the block transitively stands for — the same set `Provenance::covers` reports, from `Kernel::transitive_sources`. |
-| `children` | the blocks it consumed, as recorded in `Block::children`. |
+| `children` | the blocks it consumed, as recorded in `Block::children`. A `copy_of` frontier part consumes nothing: its provenance sits in `Block::copied`, it is absent here, and its material still appears in `covers` and in the one-tier read. |
 | `depths` | the retrieval depths the *current projection* makes available for this block: `[OneTierUp, Full]` when `Shown`, empty when `Hidden`. A hidden block is refused by `Scope::BehindSummary` with `Error::NotDisclosed` (§2 D3), so naming a depth would advertise a read the disclosure rules refuse. Capability reported, never performed. |
 | `hit` | `Some(Found)` exactly when `disclosure` is `Shown` — a summary hit (`Scope::Visible`, `Status::Summarised`) quoting the block's recorded summary. `None` when `Hidden`. |
 

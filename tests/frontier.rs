@@ -26,6 +26,8 @@ use acp_txn::kernel::{
     AcceptOutcome, Accounted, BlockStatus, Defect, Disposition, Fault, FrontierPart, Kernel, MsgRef, OmitReason, Op,
     ProjectionError, ProposalDef, RenderSlot, Rendered, Retirement, State,
 };
+use acp_txn::discovery::{self, Query};
+use acp_txn::retrieval::{self, Depth};
 use acp_txn::store::{decode_state, encode_state};
 use acp_txn::store::codec::{decode_state_v1, encode_state_v1};
 use acp_txn::{BlockId, MsgId, ProposalId, Seq, ViewId};
@@ -1018,6 +1020,58 @@ fn a_chain_of_copies_drops_with_the_material_at_its_root() {
     assert_eq!(recovered.state().blocks.len(), 1);
     assert!(recovered.state().blocks.contains_key(&other));
     assert!(!recovered.state().blocks.contains_key(&second));
+}
+
+/// A copy declares provenance instead of consuming it, so the block it names is
+/// normally retired into the rollup the decomposition replaced — which is exactly why
+/// a read of the copy cannot go looking for a child it consumed. `covers` already
+/// follows copy edges (`transitive_sources`), so a read that answers with nothing is a
+/// depth `inspect` advertised and the read did not honour, and a `BehindSummary` search
+/// over the same block would match no text at all.
+#[test]
+fn a_copy_is_readable_as_the_material_it_names() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let ops = vec![Op::Fold {
+        sources: Vec::new(),
+        children: vec![left],
+        summary: "left, rolled up".to_string(),
+        tier: 2,
+    }];
+    let wrapped = fx.committed(view, ops, d)[0];
+    assert_eq!(fx.status(left), BlockStatus::Retired(Retirement::Consumed(wrapped)));
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let bref = fx.host.kernel.block_ref(wrapped).unwrap();
+    let parts = vec![copy_part(left, "left, copied", 2)];
+    let copy = fx.committed(view, vec![Op::Decompose { block: bref, parts }], d)[0];
+    assert_eq!(fx.block(copy).copied, vec![left]);
+    assert_eq!(fx.accounted(0).unwrap().cover, Some(copy));
+
+    // One tier up: the block the copy stands on, as one summary line, with its
+    // material reported as coverage.
+    let one = retrieval::block(&fx.host.kernel, &fx.h, copy, Depth::OneTierUp).expect("the copy is active");
+    assert_eq!(one.text(), format!("{}: left half", left.0));
+    assert_eq!(one.covers, vec![fx.mid(0), fx.mid(1)]);
+
+    // Full depth reaches the same material the copy's provenance names.
+    let full = retrieval::block(&fx.host.kernel, &fx.h, copy, Depth::Full).expect("the copy is active");
+    assert_eq!(full.text(), "message 1\nmessage 2");
+    assert_eq!(full.covers, vec![fx.mid(0), fx.mid(1)]);
+
+    // What `inspect` advertises for a shown block, `search` must be able to honour:
+    // the same material is found behind the copy's summary.
+    let inspection = discovery::inspect(&fx.host.kernel, &fx.h, copy).expect("the copy is inspectable");
+    assert_eq!(inspection.disclosure, discovery::Disclosure::Shown);
+    assert_eq!(inspection.depths, vec![Depth::OneTierUp, Depth::Full]);
+    let hits = discovery::search(&fx.host.kernel, &fx.h, &Query::behind_summary(copy, "left half"))
+        .expect("search runs");
+    assert_eq!(hits.found.len(), 1, "the copy's material is behind its summary");
+    assert_eq!(hits.found[0].text, format!("{}: left half", left.0));
 }
 
 #[test]
