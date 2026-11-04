@@ -1,8 +1,8 @@
 # Advisory selection beyond the oldest prefix
 
 **Status:** Phase 3 slice, additive, still advisory. It changes no kernel rule and no
-contract file. `src/policy.rs` is untouched, and `next_fold` still means exactly what
-`docs/compression-slice.md` says it means. Inside the advisory layer this slice adds a
+contract file. `src/policy.rs` was untouched by this slice, and `next_fold` still means
+exactly what `docs/compression-slice.md` says it means. Inside the advisory layer this slice adds a
 policy field and a function — `SelectionPolicy::min_release` and `selection::select_with`
 — which adds to a type the layer owns and changes no kernel contract.
 
@@ -72,6 +72,12 @@ refusal — every retry drops messages, none adds them.
 | no live block lies wholly inside the span | a restored block still stands even though no accounting entry points at it | `RangeError::UnnamedBlockInSpan` |
 | at least `min_covered` messages | a one-message summary saves nothing | — |
 | it releases at least `min_release` estimated **gross** tokens | a fold that frees almost nothing is not worth the summary it costs | — |
+
+The first and fourth rules are the ones the older prefix advisor had to be taught:
+`policy::next_fold` now refuses a prefix that is not a stretch of the history — two
+visible messages with an omitted message between them — and a prefix whose group keeps
+a member outside it, so a host that never leaves the prefix strategy still cannot be
+handed a span the kernel would refuse.
 
 The pinned case is the one worth naming. A covered-but-retained message still reaches the
 model, so restating it as a plain cover would drop material the host asked to keep.

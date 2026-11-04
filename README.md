@@ -30,15 +30,15 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `100 passed` in the library
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `102 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, `src/discovery.rs`, and the
 `src/store/` and `src/journal.rs` unit tests), `67 passed` in `tests/conformance.rs`, `52 passed` in
 `tests/durable.rs`, `2 passed` in `tests/durable_crash.rs`, `1 passed` in
 `tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `28 passed` in
 `tests/frontier.rs`, `39 passed` in `tests/lifecycle.rs`, `47 passed` in `tests/policy.rs`,
 `4 passed` in `tests/projection_cost.rs`, `1 passed` in `tests/scenario.rs`, `30 passed` in
-`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 384 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 385 runs.
+`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 386 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 387 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -617,8 +617,8 @@ implements them:
 The kernel is authoritative over accepted state and calls none of these:
 
 - `src/policy.rs` — `next_fold(history, view, keep_recent) -> Option<FoldCandidate>`:
-  the oldest foldable run, never cutting into the recent tail and never splitting a
-  group.
+  the oldest foldable run, never cutting into the recent tail, never spanning a
+  message the projection hides, and never splitting a group.
 - `src/budget.rs` — `estimate_tokens` (chars/4), `view_tokens`, `over_budget`,
   `nudge_due` with a flat `NUDGE_GROWTH_TOKENS = 50_000`.
 - `src/tiers.rs` — `SUMMARY`/`ROLLUP`/`ARCHIVE`, `deeper`, `for_children`.
