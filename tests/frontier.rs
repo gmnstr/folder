@@ -270,6 +270,45 @@ fn copy_must_name_a_member_of_the_frontier() {
     }
 }
 
+/// A part whose intersection with the replaced block's current covers is empty,
+/// and which consumes no block, is a coverless block: the whole decomposition is
+/// refused before any id is allocated (contract §8.7). The same plan shape with a
+/// non-empty intersection commits, so the refusal is about the claim and not about
+/// the plan's shape.
+#[test]
+fn a_part_that_takes_nothing_over_is_refused() {
+    let mut fx = Fx::new(6);
+    let rollup = fold_all(&mut fx, 1, 4, "first four", 1);
+
+    // Message 5 is covered by no block, so this part's intersection with the
+    // rollup's covers is empty and it consumes no block.
+    let view = fx.view();
+    let bref = fx.host.kernel.block_ref(rollup).unwrap();
+    let parts = vec![part(vec![fx.at(view, 5)], "takes nothing", 2)];
+    let before_blocks = fx.host.kernel.state().blocks.len();
+    let before_next = fx.host.kernel.state().next_block;
+
+    let err = fx.submit(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all()).unwrap_err();
+    match fx.defect(err) {
+        Defect::UncoveredBlock { index } => assert_eq!(index, 0),
+        other => panic!("expected UncoveredBlock, got {other:?}"),
+    }
+    assert_eq!(fx.host.kernel.state().blocks.len(), before_blocks, "a refusal allocates no block");
+    assert_eq!(fx.host.kernel.state().next_block, before_next, "a refusal allocates no id");
+    assert_eq!(fx.status(rollup), BlockStatus::Active);
+
+    // The same shape with a non-empty intersection commits.
+    let view = fx.view();
+    let bref = fx.host.kernel.block_ref(rollup).unwrap();
+    let parts = vec![part(vec![fx.at(view, 1)], "takes message two", 2)];
+    let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
+    assert_eq!(created.len(), 1);
+    assert_eq!(fx.accounted(1).unwrap().cover, Some(created[0]));
+    // Messages the part did not take over get their own text back.
+    assert_eq!(fx.accounted(2).unwrap().cover, None);
+    assert!(fx.accounted(2).unwrap().retain);
+}
+
 #[test]
 fn overlaps_in_the_intersections_are_refused_even_when_provenances_overlap() {
     let mut fx = Fx::new(6);
@@ -457,6 +496,15 @@ fn emission_positions_must_be_unique_but_anchors_need_not_be() {
     let created = fx.committed(view, ops, d);
     assert_eq!(fx.anchor(created[0]), fx.seq(1));
     assert_eq!(fx.anchor(created[0]), fx.anchor(created[1]));
+
+    // Reference identity is provenance, not a claim on a position: two capabilities
+    // carry the same anchor and both still resolve, because `validate_block_ref`
+    // compares each block with its own provenance and consults no other block.
+    for block in &created {
+        let reference = fx.host.kernel.block_ref(*block).expect("an active block has a capability");
+        assert_eq!(reference.anchor, fx.seq(1));
+        assert_eq!(fx.host.kernel.validate_block_ref(&reference), Ok(*block));
+    }
 
     let (verbatim, summaries) = fx.rendered();
     assert_eq!(verbatim, vec![(fx.mid(0), fx.seq(0)), (fx.mid(1), fx.seq(1))]);

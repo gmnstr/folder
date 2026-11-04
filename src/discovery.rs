@@ -1377,7 +1377,40 @@ mod tests {
     }
 
     #[test]
+    fn an_inspection_quotes_the_slot_while_one_is_emitted() {
+        let h = history(&["alpha request", "beta answer", "gamma aside", "delta close"]);
+        let mut k = Kernel::new(&h);
+        let block = fold(&mut k, &h, 1, (0, 2), "three notes");
+
+        let shown = inspect(&k, &h, block).expect("inspection");
+        assert_eq!(
+            shown.address.target,
+            Target::Block { id: block, anchor: Seq(1), summary_version: 0 },
+            "the summary stands at its first covered message"
+        );
+
+        // Withdraw only the first cover: the block is still shown, one slot later.
+        let view = k.issue_view(&h).expect("view");
+        let partial: Vec<Disposition> = h
+            .items()
+            .iter()
+            .map(|m| if m.id == MsgId(1) { Disposition::retain(m.id) } else { Disposition::carry(m.id) })
+            .collect();
+        commit(&mut k, &h, 2, view, vec![], partial);
+
+        let moved = inspect(&k, &h, block).expect("inspection");
+        assert_eq!(moved.disclosure, Disclosure::Shown);
+        assert_eq!(
+            moved.address.target,
+            Target::Block { id: block, anchor: Seq(2), summary_version: 0 },
+            "a shown block is reported where the projection emits it, not where its provenance starts"
+        );
+    }
+
+    #[test]
     fn an_inspection_keeps_the_anchor_when_the_projection_stops_showing_the_block() {
+        // The fallback this pins is only reachable while nothing is emitted; the
+        // companion test above pins the slot a shown block quotes.
         let (h, mut k, block) = folded();
         let shown = inspect(&k, &h, block).expect("inspection");
         let view = k.issue_view(&h).expect("view");

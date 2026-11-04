@@ -272,6 +272,38 @@ theorem reconciled_copy_chain {S S' : State} {chg : Chg} {b1 b2 b3 : Nat} {bl1 b
   rw [reconciled_none_iff h h1, reconciled_none_iff h h3]
   exact invalid_copy_gen2 h1 h1s h1c h1co h1st h2 h2s h2c h2co h2st
 
+/-- **A consumed child never outlives its parent.**  In a reconciled state a
+live block whose retirement names a consumed parent has that parent live too.
+
+The kernel's own loop gives the reason: `block_invalidated` drops a block when
+`dropped.contains(parent) || !state.blocks.contains_key(parent)`
+(`src/kernel.rs:1318-1339`), and `reconcile` iterates until nothing changes
+(`src/kernel.rs:1254-1268`), so on the pass after the parent is dropped the child
+becomes invalid and is dropped in the same reconciliation.  The second disjunct
+is therefore a guard, not a state that reconciliation can produce: only
+`state.blocks.retain` inside `reconcile` removes blocks (`src/kernel.rs:1278`),
+and a durable state that carried a consumed child with an absent parent would
+have been refused at load by `State::validate_provenance` →
+`check_retirement_status`, which returns `Defect::ConflictingBlockOps` when the
+named parent is missing (`src/kernel.rs:2160-2172`).
+
+The hypothesis `hp` is where that load-time rule lives: this model's `Invalid`
+relation can only speak about blocks the pre-state holds, so a parent that was
+never there is outside the model rather than dropped by it. -/
+theorem reconciled_consumed_parent_live {S S' : State} {chg : Chg} {b : Nat} {bl : Block}
+    (h : Reconciled S S' chg) (hb : S'.blocks b = some bl) {p : Nat}
+    (hp : S.blocks p ≠ none) (hst : bl.status = .consumed p) :
+    ∃ pl : Block, S'.blocks p = some pl := by
+  have hni : ¬ Invalid S chg b := by
+    intro hi
+    exact absurd (h.drops b hi) (by rw [hb]; simp)
+  have hsb : S.blocks b = some bl := by
+    rw [← h.keeps b hni]
+    exact hb
+  rcases hpb : S'.blocks p with _ | pl
+  · exact absurd (Invalid.consumed hsb hst (h.drop_only p hpb hp)) hni
+  · exact ⟨pl, rfl⟩
+
 /-- Reconciliation never invents coverage: a surviving coverage was already in
 the pre-rewrite state and names a block that survived. -/
 theorem reconciled_cover_valid {S S' : State} {chg : Chg} {m : Msg} {c : Nat}

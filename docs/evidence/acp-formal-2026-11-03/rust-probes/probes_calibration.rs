@@ -1,4 +1,6 @@
-//! Rust-side calibration for AcpFormal (acp-rust `feat/kernel-reversible-lifecycle` @ a981479).
+//! Rust-side calibration for the v1 checkpoint of AcpFormal (acp-rust `feat/kernel-reversible-lifecycle` @ a981479).
+//! This is a historical baseline: the calibration target for v2 and later is the snapshot hashed in
+//! REPORT.md §*Executed Rust correspondence*, not this commit.
 //! Copy into acp-rust/tests/ and run `cargo test --test probes_calibration`.
 //! Message n in AcpFormal is `message n+1` here.
 

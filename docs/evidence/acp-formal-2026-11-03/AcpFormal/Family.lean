@@ -79,6 +79,14 @@ def handOver (S : State) (b : Nat) (parts : List FrontierPart) (m : Msg) : Optio
     | some c => consumes parts c
     | none => none
 
+/-- The redistribution branch of `handOver`: a message the replaced block hands to a part is
+handed over to that same part. The converse fails by design — `handOver` also reports the
+consumed-child fallback, which is the difference F1 in the static review caught. -/
+theorem handOver_of_owner {S : State} {b : Nat} {parts : List FrontierPart} {m : Msg} {i : Nat}
+    (h : owner S b parts m = some i) : handOver S b parts m = some i := by
+  unfold handOver
+  rw [h]
+
 /-- A part is claimed when some message of the history is handed to it.  The kernel refuses an
 inserted block that no message claims (`Defect::UncoveredBlock`, `src/kernel.rs:1813-1845`), so
 this is the acceptance condition that replaces "the intersection is nonempty". -/
@@ -115,14 +123,18 @@ def LegalF (S : State) (b : Nat) (parts : List FrontierPart) : Prop :=
   (∀ (i : Nat) (hi : i < parts.length), b ∉ (parts.get ⟨i, hi⟩).children) ∧
   DisjointA S b parts
 
-/-- The extended transition names the part that receives each message and retires the consumed
-children, so `next` and the block record are the same as for the childless family. It differs
-from `decomposeP` only in the disposition of child-carried messages and in the extra actions. -/
+/-- The extended transition: the closed set of actions, the parts as new blocks, and the kernel's
+own default dispositions. A message the replaced block covers is named to the part the
+redistribution assigns (`owner`) — exactly the kernel's authored `plan.redistribute`, which
+`account_commit` writes before any caller disposition. Everything else is carried, and the carried
+cover is redirected by `remap`: a message of a consumed child follows `Action.consume` to the
+consuming part, which is the kernel's `Fate::Parent` route. Naming those messages instead would be
+`FrontierCoverInvented` in the kernel, so the derived proposal must carry them. -/
 def decomposeAllP (S : State) (b : Nat) (parts : List FrontierPart) : Proposal :=
   { newBlocks := parts.map newBlockOf
     actions := decomposeActs b parts
     disp := fun m =>
-      match handOver S b parts m with
+      match owner S b parts m with
       | some i => Disp.set (S.acc m).retain (some i) (S.acc m).omitted
       | none => Disp.carry }
 
@@ -164,30 +176,39 @@ theorem decomposesF_claimed {S S' : State} {b : Nat} {parts : List FrontierPart}
 
 /-! ### Explicit dispositions: priority and admissibility
 
-`decomposeAllP` is the *derived* proposal: it writes the hand-over part into every disposition.
-A caller may instead write its own `disp`. The kernel then checks it against the redistributed
-default and the consumed children (`claim`, `src/kernel.rs:1855-1910`): an explicit part must be
-the one the message is handed to, otherwise the plan is refused (`FrontierCoverInvented`).
+`decomposeAllP` is the *derived* proposal: it writes the redistributed part into every disposition
+the replaced block covers, and carries the rest. A caller may instead write its own `disp`. The
+kernel then checks it against the redistributed default and the consumed children (`claim`,
+`src/kernel.rs:1855-1910`): naming a part is only allowed for a message the replaced block itself
+covered — i.e. one the redistribution hands to `owner` — and `FrontierCoverInvented` is raised
+otherwise (`src/kernel.rs:1895-1904`: `if let Some(expected) = default { … } else if
+parts.contains(&index) { return Err(Defect::FrontierCoverInvented { msg, index }) }`).
 
-`Admissible` states exactly that invariant, so a theorem about an arbitrary proposal can be
-conditioned on it instead of assuming the derived dispositions. Priority is then a theorem, not a
-convention: the hand-over part is the only part an explicit disposition may name. -/
+That distinction is sharp and easy to get wrong: a message carried in from a *consumed child* is
+claimed by the consuming part through the carry path, **not** through a named cover. `Admissible`
+therefore constrains the named arm by `owner` alone — `handOver` would be too permissive, because
+it also reports the consumed-child fallback, which the kernel refuses to see named.
+
+Priority is then a theorem, not a convention: the redistribution's part is the only part an
+explicit disposition may name. -/
 
 /-- A caller's disposition function is admissible when every part it names is the part the
-message is handed to. Agreement, withdrawal and retention changes are unrestricted; naming a
-different part, or naming a part for a message nothing hands over, is not. -/
+redistribution hands the message to. Agreement, withdrawal and retention changes are unrestricted;
+naming a different part, or naming a part for a message the replaced block did not cover (including
+one whose current cover is a consumed child), is not. -/
 def Admissible (S : State) (b : Nat) (parts : List FrontierPart) (d : Msg → Disp) : Prop :=
   ∀ (m : Msg) (r : Bool) (c : Option Nat) (o : Bool) (j : Nat),
-    d m = Disp.set r c o → c = some j → handOver S b parts m = some j
+    d m = Disp.set r c o → c = some j → owner S b parts m = some j
 
 /-- The part a caller's disposition claims for a message, mirroring `claim`
 (`src/kernel.rs:1856-1910`): a carried disposition claims whatever `handOver` hands the message
-to, a named part claims that part, and a withdrawal claims nothing at all. This is the model form
-of the kernel's `claimed` set. -/
+to, a named part claims that part *and only when the redistribution itself assigns the message to
+it* (`owner`), and a withdrawal claims nothing at all. This is the model form of the kernel's
+`claimed` set, with the naming restriction of `FrontierCoverInvented`. -/
 def Claims (S : State) (b : Nat) (parts : List FrontierPart) (d : Msg → Disp) (i : Nat) : Prop :=
   ∃ m, m ∈ S.hist ∧
     (match d m with
-      | Disp.set _ (some j) _ => j = i
+      | Disp.set _ (some j) _ => owner S b parts m = some j ∧ j = i
       | Disp.set _ none _ => False
       | Disp.carry => handOver S b parts m = some i)
 
@@ -219,17 +240,31 @@ theorem no_decomposesE_of_unclaimed {S : State} {b : Nat} {parts : List Frontier
   exact hc (h.1.1 i hi)
 
 
-/-- Priority: an explicit disposition may only name the part the message is handed to. -/
+/-- Priority: an explicit disposition may only name the part the redistribution itself assigns. -/
 theorem admissible_agrees {S : State} {b : Nat} {parts : List FrontierPart} {d : Msg → Disp}
     (hadm : Admissible S b parts d) {m : Msg} {r : Bool} {c : Option Nat} {o : Bool} {j : Nat}
-    (hd : d m = Disp.set r c o) (hc : c = some j) : handOver S b parts m = some j :=
+    (hd : d m = Disp.set r c o) (hc : c = some j) : owner S b parts m = some j :=
   hadm m r c o j hd hc
+
+/-- The kernel's `FrontierCoverInvented` arm for the consumed-child case: a message whose current
+cover is a child this proposal consumes is *carried* into the consuming part, and naming that part
+explicitly is refused (`src/kernel.rs:1895-1904`, `parts.contains(&index)` with no redistributed
+default). -/
+theorem not_admissible_child_naming {S : State} {b : Nat} {parts : List FrontierPart} {m : Msg}
+    {c : Nat} {i : Nat} (ho : owner S b parts m = none) (_hc : consumes parts c = some i) :
+    ¬ Admissible S b parts
+      (fun m' => if m' = m then Disp.set false (some i) false else Disp.carry) := by
+  intro hadm
+  have h := hadm m false (some i) false i (by simp) rfl
+  rw [ho] at h
+  exact Option.noConfusion h
 
 /-- Priority, in the form used by the proofs: two names for the same message must coincide. -/
 theorem admissible_unique {S : State} {b : Nat} {parts : List FrontierPart} {d : Msg → Disp}
     (hadm : Admissible S b parts d) {m : Msg} {r : Bool} {j : Nat} {o : Bool}
     (hd : d m = Disp.set r (some j) o) {i : Nat} (hh : handOver S b parts m = some i) : i = j := by
-  have h := hadm m r (some j) o j hd rfl
+  have ho := hadm m r (some j) o j hd rfl
+  have h := handOver_of_owner ho
   rw [hh] at h
   exact Option.some.inj h
 
@@ -238,7 +273,8 @@ theorem admissible_no_invent {S : State} {b : Nat} {parts : List FrontierPart} {
     (hadm : Admissible S b parts d) {m : Msg} {r : Bool} {j : Nat} {o : Bool}
     (hnone : handOver S b parts m = none) : d m ≠ Disp.set r (some j) o := by
   intro hd
-  have h := hadm m r (some j) o j hd rfl
+  have ho := hadm m r (some j) o j hd rfl
+  have h := handOver_of_owner ho
   rw [hnone] at h
   exact Option.noConfusion h
 
@@ -270,8 +306,13 @@ theorem claims_derived (S : State) (b : Nat) (parts : List FrontierPart) (hL : L
   intro i hi
   obtain ⟨m, hm, hh⟩ := hL.2.1 i hi
   refine ⟨m, hm, ?_⟩
-  simp only [decomposeAllP]
-  rw [hh]
+  cases ho : owner S b parts m with
+  | none => simpa [decomposeAllP, ho] using hh
+  | some j =>
+    simp only [decomposeAllP, ho]
+    have h' := handOver_of_owner ho
+    rw [hh] at h'
+    exact ⟨trivial, (Option.some.inj h').symm⟩
 
 /-- The childless-and-consuming family with derived dispositions is a legal explicit
 decomposition. -/
@@ -282,15 +323,11 @@ theorem decomposesE_of_decomposesF {S S' : State} {b : Nat} {parts : List Fronti
   rw [h.2]
   rfl
 
-/-- The `owner`-only disposition of the childless family is the hand-over disposition when no
-part consumes a child. -/
-theorem decomposeP_disp_eq_handOver (S : State) (b : Nat) (parts : List FrontierPart)
-    (hch : ∀ pt ∈ parts, pt.children = []) :
-    (decomposeAllP S b parts).disp = (decomposeP S b parts).disp := by
-  funext m
-  simp only [decomposeAllP, decomposeP, handOver_childless (S := S) (b := b) (parts := parts)
-    (m := m) hch]
-  cases owner S b parts m <;> rfl
+/-- The two proposals always agree on dispositions: both name the `owner` part of a message and carry
+everything else. The consuming family differs only in its action list, and in what `handOver`
+accepts — not in how a message is named. -/
+theorem decomposeP_disp_eq_handOver (S : State) (b : Nat) (parts : List FrontierPart) :
+    (decomposeAllP S b parts).disp = (decomposeP S b parts).disp := rfl
 
 /-! ### A copy part cannot invent coverage -/
 
@@ -349,14 +386,7 @@ theorem decomposeAllP_eq_decomposeP (S : State) (b : Nat) (parts : List Frontier
     (hch : ∀ pt ∈ parts, pt.children = []) :
     decomposeAllP S b parts = decomposeP S b parts := by
   have ha := decomposeActs_childless b parts hch
-  have hd :
-      (fun m => match handOver S b parts m with
-        | some i => Disp.set (S.acc m).retain (some i) (S.acc m).omitted
-        | none => Disp.carry) =
-      (fun m => match owner S b parts m with
-        | some i => Disp.set (S.acc m).retain (some i) (S.acc m).omitted
-        | none => Disp.carry) :=
-    decomposeP_disp_eq_handOver S b parts hch
+  have hd := decomposeP_disp_eq_handOver S b parts
   simp only [decomposeAllP, decomposeP, ha, hd]
   rfl
 

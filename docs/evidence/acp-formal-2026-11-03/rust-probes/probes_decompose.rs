@@ -1,6 +1,9 @@
 //! Rust-side correspondence probes for the v2 frontier-decomposition laws that
-//! `AcpFormal/Decompose.lean` proves (acp-rust `feat/kernel-reversible-lifecycle`,
-//! working tree: HEAD 94c7090 plus the uncommitted v2 kernel).
+//! `AcpFormal/Decompose.lean` proves (acp-rust `feat/kernel-reversible-lifecycle`).
+//!
+//! Calibration target: the kernel snapshot hashed in REPORT.md §*Executed Rust correspondence*
+//! (the tree reviewed as commit `410f339`). `94c7090`, named in earlier drafts of this header,
+//! is a historical baseline only: at that commit the v2 kernel was still uncommitted.
 //!
 //! Copy into `acp-rust/tests/` and run `cargo test --test probes_decompose`.
 //!
@@ -289,12 +292,14 @@ fn intersections_are_disjoint_while_provenances_overlap() {
     // 2 only, so the two copies have overlapping provenance while only one of
     // them inherits any of `r2`'s coverage (Lean `d3`).
     //
-    // Divergence measured here: Lean's `DisjointA` admits a part whose
-    // intersection is empty and merely gives it nothing, while the kernel
-    // refuses to allocate a block no disposition covers
-    // (`Defect::UncoveredBlock`). So the disjoint case is executed as that
-    // refusal; the second half shows the overlap itself is refused once both
-    // parts do inherit something.
+    // `DisjointA` on its own admits a part whose intersection is empty and merely
+    // gives it nothing; the accepted decomposition relation does not. `Legal` and
+    // `LegalF` both require every part to be claimed, so
+    // `Acp.no_decomposes_of_uncovered` / `Acp.no_decomposesF_of_unclaimed` refuse
+    // that plan in the model, matching the kernel's refusal to allocate a block no
+    // disposition covers (`Defect::UncoveredBlock`). So the disjoint case is
+    // executed as that refusal; the second half shows the overlap itself is
+    // refused once both parts do inherit something.
     let mut fx = Fx::new(4);
     let a = fold_all(&mut fx, 0, 1, "first pair");
     let view = fx.view();
@@ -1377,4 +1382,230 @@ fn part_claimed_by_neither_redistribution_nor_a_consumed_child_is_refused() {
     assert_eq!(created.len(), 1, "one part, one block");
     assert_eq!(fx.covers().get(&fx.mid(2)), Some(&created[0]));
     assert_eq!(fx.covers().get(&fx.mid(3)), Some(&created[0]));
+}
+
+// D19 — the decomposed edge is durable for reconciliation too.
+//
+// `AcpFormal/Reconcile.lean`'s `Invalid.decomposed` arm says a block retired as
+// `Decomposed { into }` is invalid as soon as one of the parts that stand for it is. The copy edge
+// is measured by `reconciliation_closes_over_copy_edges`; this test measures the other edge, which
+// the model calls `Reason.decomposed` (`Acp.Invalid` rule 2 of 6).
+#[test]
+fn reconciliation_follows_the_decomposed_edge() {
+    let (mut fx, r, _a, _b) = rollup();
+    let view = fx.view();
+    // Two fold parts over the rollup's own coverage: messages 0,1 and 2,3.
+    let parts = vec![
+        FrontierPart {
+            sources: vec![fx.at(view, 0), fx.at(view, 1)],
+            children: Vec::new(),
+            copy_of: None,
+            summary: "first pair".to_string(),
+            tier: 2,
+        },
+        FrontierPart {
+            sources: vec![fx.at(view, 2), fx.at(view, 3)],
+            children: Vec::new(),
+            copy_of: None,
+            summary: "second pair".to_string(),
+            tier: 2,
+        },
+    ];
+    let created = fx.committed(
+        view,
+        vec![Op::Decompose { block: fx.block_ref(r), parts }],
+        fx.carry_all(),
+    );
+    match fx.status(r) {
+        BlockStatus::Retired(Retirement::Decomposed { into }) => assert_eq!(into, created),
+        other => panic!("expected Retired(Decomposed), got {other:?}"),
+    }
+
+    // Rewrite message 0, which lies inside the first part's provenance only.
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let (kept, invalidated) = match outcome {
+        Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(
+        invalidated.contains(&created[0]),
+        "a part whose declared sources no longer match the history goes"
+    );
+    assert!(
+        invalidated.contains(&r),
+        "the block retired as `Decomposed {{ into }}` goes with the part that stood for it"
+    );
+    assert!(!invalidated.contains(&created[1]), "the part the rewrite did not touch is kept");
+    assert!(kept.contains(&created[1]));
+}
+
+// D20 — a caller may not *name* a part for a message the replaced block did not cover.
+//
+// `Acp.Admissible` (`AcpFormal/Family.lean`) says an explicit cover may name a part only when
+// `owner` sends the message there, and `Acp.not_admissible_child_naming` is the model witness that
+// the consumed-child route is unreachable by naming. The kernel is stricter than the state
+// relation: `claim` refuses a named part outright when the message has no redistributed default
+// (`else if parts.contains(&index) { FrontierCoverInvented }`, src/kernel.rs:1895-1904). This test
+// measures both halves on the same plan: the child's messages must be *carried*, and naming them is
+// refused before anything is allocated.
+#[test]
+fn a_consumed_childs_messages_reach_their_part_by_carry_not_by_naming() {
+    let mut fx = Fx::new(5);
+    let b = fold_all(&mut fx, 3, 4, "untouched pair");
+    let a = fold_all(&mut fx, 1, 2, "first pair");
+
+    // Part 0 takes over `a`'s own coverage; part 1 consumes the independent live block `b`, whose
+    // messages `{3, 4}` are outside `a`'s coverage — so part 1 inherits nothing by redistribution.
+    let plan = |fx: &Fx, view: ViewId| {
+        vec![
+            FrontierPart {
+                sources: vec![fx.at(view, 1), fx.at(view, 2)],
+                children: Vec::new(),
+                copy_of: None,
+                summary: "first pair".to_string(),
+                tier: 2,
+            },
+            FrontierPart {
+                sources: Vec::new(),
+                children: vec![b],
+                copy_of: None,
+                summary: "takes the untouched pair".to_string(),
+                tier: 2,
+            },
+        ]
+    };
+
+    // (a) Naming part 1 for a message the replaced block never covered is refused outright.
+    let view = fx.view();
+    let before_blocks = fx.blocks_len();
+    let before_next = fx.next_block();
+    let naming: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| match i {
+            1 | 2 => Disposition::cover(fx.mid(i), 0),
+            3 => Disposition::cover(fx.mid(i), 1),
+            _ => Disposition::carry(fx.mid(i)),
+        })
+        .collect();
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(a), parts: plan(&fx, view) }], naming)
+        .expect_err("naming a part outside the replaced coverage is refused");
+    match fx.defect(err) {
+        Defect::FrontierCoverInvented { msg, index } => {
+            assert_eq!(msg, fx.mid(3));
+            assert_eq!(index, 1);
+        }
+        other => panic!("expected FrontierCoverInvented, got {other:?}"),
+    }
+    assert_eq!(fx.blocks_len(), before_blocks, "a refusal allocates no block");
+    assert_eq!(fx.next_block(), before_next, "a refusal allocates no id");
+
+    // (b) The same plan, carried, commits: `claim` reaches part 1 through the consumed child.
+    let created = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(a), parts: plan(&fx, view) }], fx.carry_all());
+    assert_eq!(created.len(), 2, "one block per part");
+    assert_eq!(fx.covers().get(&fx.mid(1)), Some(&created[0]));
+    assert_eq!(fx.covers().get(&fx.mid(2)), Some(&created[0]));
+    assert_eq!(fx.covers().get(&fx.mid(3)), Some(&created[1]), "the child's coverage follows it");
+    assert_eq!(fx.covers().get(&fx.mid(4)), Some(&created[1]));
+    assert!(matches!(
+        fx.status(b),
+        BlockStatus::Retired(Retirement::Consumed(by)) if by == created[1]
+    ));
+}
+
+// D21 — reconciliation follows the *consumed-parent* edge.
+//
+// `Acp.Invalid.consumed` (`AcpFormal/Reconcile.lean`) invalidates a block whose own retirement names a
+// parent that is dropped or missing; the kernel rule is the first arm of `block_invalidated`
+// (`src/kernel.rs:1318-1339`). The case is easy to miss because a consumed child is normally also a
+// `children` entry of its parent, and then the *child* rule fires first. Here the child is invalidated
+// for a reason of its own: its parent drops on a source rewrite the child never held.
+#[test]
+fn reconciliation_follows_the_consumed_parent_edge() {
+    let mut fx = Fx::new(6);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    // `b` consumes the live block `a` and folds its own tail on top of it.
+    let b = fold_rollup(&mut fx, vec![a], &[2, 3], &[0, 1, 2, 3], "first pair plus the tail");
+    let tail = fold_all(&mut fx, 4, 5, "unrelated tail");
+    match fx.status(a) {
+        BlockStatus::Retired(Retirement::Consumed(by)) => assert_eq!(by, b),
+        other => panic!("expected Retired(Consumed), got {other:?}"),
+    }
+
+    // Message 2 is covered by `b` and by nothing else: `a`'s own sources never change.
+    fx.rewrite(2, "third message, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let (kept, invalidated) = match outcome {
+        Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.contains(&b), "the block holding the rewritten source goes");
+    assert!(
+        invalidated.contains(&a),
+        "the block consumed by `b` goes with its parent, although its own sources are untouched"
+    );
+    assert!(!kept.contains(&a));
+    assert!(!kept.contains(&b));
+    assert!(kept.contains(&tail), "a block outside both edges is kept");
+}
+
+// D22 — a consumed child never survives without its parent.
+//
+// The consumed arm of `block_invalidated` (`src/kernel.rs:1318-1339`) tests
+// `dropped.contains(parent) || !state.blocks.contains_key(parent)`. The first half is measured by D21.
+// The second half is a **guard**, not a reachable state: `state.blocks.retain` inside `reconcile`
+// (`src/kernel.rs:1278`) is the only place a block is ever removed, the drop loop iterates to a fixed
+// point (`src/kernel.rs:1254-1268`), and a durable state carrying a consumed child with an absent parent
+// is refused at load by `State::validate_provenance` -> `check_retirement_status`, which returns
+// `Defect::ConflictingBlockOps` when the named parent is missing (`src/kernel.rs:2160-2172`).
+//
+// So the honest executable claim is the invariant itself: after every reconciliation, every surviving
+// `Retired(Consumed(parent))` names a block that survives. The model counterpart is
+// `Acp.reconciled_consumed_parent_live` (`AcpFormal/Reconcile.lean`), whose `hp` hypothesis is where that
+// load-time rule lives.
+fn assert_no_dangling_consumer(fx: &Fx) {
+    let state = fx.host.kernel.state();
+    for (id, block) in state.blocks.iter() {
+        if let BlockStatus::Retired(Retirement::Consumed(parent)) = block.status {
+            assert!(
+                state.blocks.contains_key(&parent),
+                "{id:?} is retired into {parent:?}, which is not in the state"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_consumed_child_never_survives_without_its_parent() {
+    let mut fx = Fx::new(6);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let b = fold_rollup(&mut fx, vec![a], &[2, 3], &[0, 1, 2, 3], "first pair plus the tail");
+    let _tail = fold_all(&mut fx, 4, 5, "unrelated tail");
+
+    // (a) A rewrite outside the consumed edge leaves the pair live: `a` still names `b`.
+    fx.rewrite(4, "fifth message, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let kept = match outcome {
+        Reconciliation::Reconciled { kept, .. } => kept,
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(kept.contains(&a) && kept.contains(&b), "an unrelated rewrite keeps the pair");
+    assert!(matches!(
+        fx.status(a),
+        BlockStatus::Retired(Retirement::Consumed(by)) if by == b
+    ));
+    assert_no_dangling_consumer(&fx);
+
+    // (b) A rewrite inside `b` drops the parent; the child must not be left behind.
+    fx.rewrite(2, "third message, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let (kept, invalidated) = match outcome {
+        Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.contains(&b), "the block holding the rewritten source goes");
+    assert!(invalidated.contains(&a), "its consumed child goes with it");
+    assert!(!kept.contains(&a) && !kept.contains(&b));
+    assert_no_dangling_consumer(&fx);
+    assert_eq!(fx.blocks_len(), 0, "nothing survives both rounds");
 }

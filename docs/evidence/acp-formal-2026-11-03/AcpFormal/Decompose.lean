@@ -486,4 +486,66 @@ theorem decompose_empty_eq_unfold (S : State) (b : Nat) :
     simp [decomposeP, unfoldP]
   simp [commit, hacc, hblocks, hnext]
 
+/-! ## Withdrawal
+
+`decomposeWithdrawP` is the same decomposition as `decomposeP` with a set of messages withdrawn.
+The three lemmas below say exactly what withdrawal can do: for a withdrawn message the cover is
+cleared and the omission flag is set; for every other message the accounting entry is the same as
+`decomposeP`'s; and a message that was already excluded (omitted, uncoved) stays excluded. Nothing
+else changes — no block, no id, no provenance. -/
+
+/-- A withdrawn message loses its cover. -/
+theorem decomposeWithdrawP_cover_drop (S : State) (b : Nat) (parts : List FrontierPart)
+    (drop : List Msg) (m : Msg) (hd : m ∈ drop) :
+    ((commit S (decomposeWithdrawP S b parts drop)).acc m).cover = none := by
+  have hdisp : (decomposeWithdrawP S b parts drop).disp m = Disp.omitted := by
+    simp [decomposeWithdrawP, hd]
+  simp [commit, entry, hdisp, remap, Disp.omitted]
+
+/-- A withdrawn message is marked omitted, which is what stops it rendering as a summary. -/
+theorem decomposeWithdrawP_omitted_drop (S : State) (b : Nat) (parts : List FrontierPart)
+    (drop : List Msg) (m : Msg) (hd : m ∈ drop) :
+    ((commit S (decomposeWithdrawP S b parts drop)).acc m).omitted = true := by
+  have hdisp : (decomposeWithdrawP S b parts drop).disp m = Disp.omitted := by
+    simp [decomposeWithdrawP, hd]
+  simp [commit, entry, hdisp, remap, Disp.omitted]
+
+/-- Every message the withdrawal does not name is accounted exactly as `decomposeP` accounts it:
+withdrawal adds nothing and moves nothing. -/
+theorem decomposeWithdrawP_keep (S : State) (b : Nat) (parts : List FrontierPart)
+    (drop : List Msg) (m : Msg) (hd : m ∉ drop) :
+    (commit S (decomposeWithdrawP S b parts drop)).acc m
+      = (commit S (decomposeP S b parts)).acc m := by
+  have hdisp : (decomposeWithdrawP S b parts drop).disp m = (decomposeP S b parts).disp m := by
+    simp [decomposeWithdrawP, decomposeP, hd]
+  have hact : (decomposeWithdrawP S b parts drop).actions = (decomposeP S b parts).actions := rfl
+  simp only [commit, entry]
+  rw [hdisp, hact]
+
+/-- Exclusions survive a withdrawal: a message that was already omitted and uncovered is still
+omitted afterwards, whether the withdrawal names it, whether it is handed over, or whether it is
+merely carried. -/
+theorem decomposeWithdrawP_preserves_excluded (S : State) (b : Nat) (parts : List FrontierPart)
+    (drop : List Msg) (m : Msg)
+    (homit : (S.acc m).omitted = true) (hcov : (S.acc m).cover = none) :
+    ((commit S (decomposeWithdrawP S b parts drop)).acc m).omitted = true := by
+  by_cases hd : m ∈ drop
+  · exact decomposeWithdrawP_omitted_drop S b parts drop m hd
+  · rw [decomposeWithdrawP_keep S b parts drop m hd]
+    cases ho : owner S b parts m with
+    | none =>
+      have hdisp : (decomposeP S b parts).disp m = Disp.carry := by simp [decomposeP, ho]
+      simp [commit, entry, hdisp, remap, hcov, homit]
+    | some i =>
+      have hdisp : (decomposeP S b parts).disp m
+          = Disp.set (S.acc m).retain (some i) (S.acc m).omitted := by
+        simp [decomposeP, ho]
+      simp only [commit, entry, hdisp, homit]
+      cases ht : target (decomposeP S b parts).actions (S.next + i) with
+      | none => simp [remap, ht]
+      | some v =>
+        cases v with
+        | none => simp [remap, ht]
+        | some j => simp [remap, ht]
+
 end Acp

@@ -198,5 +198,39 @@ example : ¬ Invalid dpSplit (Chg.msgsOnly dpSplit [3]) 3 := by
   · cases hst
   · cases hst
 
+/-! ### A consumed block drops with the parent it names
+
+The other two-ended edge: `Retired(Consumed(parent))` names the block that
+absorbed this one, and `<Kernel>::reconcile` drops the child when the parent goes
+(`block_invalidated`'s first arm). The case is easy to miss because a consumed
+child is usually also a `children` entry of its parent, and then the child rule
+fires first; here the child survives structurally and drops only through the
+parent edge. -/
+
+/-- Two blocks fold the two halves of a four-message history. -/
+def cpa : State :=
+  commit (init [0, 1, 2, 3]) ⟨[⟨[0, 1], [], none⟩], [], dispOf [(0, Disp.cover 0), (1, Disp.cover 0)]⟩
+
+/-- The parent consumes block 0 and folds the tail on top of it, so it stands for
+all four messages and block 0 is retired as consumed by block 1. -/
+def cpb : State :=
+  commit cpa ⟨[⟨[2, 3], [0], none⟩], [.consume 0 0],
+    dispOf [(0, Disp.cover 0), (1, Disp.cover 0), (2, Disp.cover 0), (3, Disp.cover 0)]⟩
+
+example : (cpb.blocks 0).map Block.status = some (.consumed 1) := by decide
+
+example : cpb.blocks 1 = some ⟨[2, 3], [0], [2, 3, 0, 1], none, Status.active⟩ := by decide
+
+/-- Rewriting message 2 changes a source of the parent only; the child's own
+sources `[0, 1]` are untouched, and it still goes — through the parent edge. -/
+example : Invalid cpb (Chg.msgsOnly cpb [2]) 0 := by
+  have hparent : Invalid cpb (Chg.msgsOnly cpb [2]) 1 :=
+    Invalid.sources (b := 1)
+      (bl := ⟨[2, 3], [0], [2, 3, 0, 1], none, Status.active⟩)
+      (hb := by decide) (m := 2) (hm := by decide) (hc := Or.inl (by decide))
+  exact Invalid.consumed (b := 0)
+    (bl := ⟨[0, 1], [], [0, 1], none, Status.consumed 1⟩)
+    (hb := by decide) (p := 1) (hst := by decide) hparent
+
 end ReconcileExamples
 end Acp

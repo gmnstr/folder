@@ -192,8 +192,15 @@ belongs to part 0, so a caller cannot give it to part 1. The kernel side of this
 example : ¬ Admissible fA 0 plan (fun m => if m = 0 then Disp.cover 1 else Disp.carry) := by
   intro hadm
   have h := hadm 0 false (some 1) false 1 (by decide) rfl
-  rw [show handOver fA 0 plan 0 = some 0 from by decide] at h
+  rw [show owner fA 0 plan 0 = some 0 from by decide] at h
   exact Nat.zero_ne_one (Option.some.inj h)
+
+/-- The same guard on the *consumed-child* route: message 2 is covered by block 1, which part 1
+consumes, so `handOver` sends it to part 1 — and naming part 1 explicitly is still inadmissible,
+because the replaced block never covered message 2 (`src/kernel.rs:1895-1904`). This is the model
+side of probe D20(a); the kernel refuses it with `Defect::FrontierCoverInvented`. -/
+example : ¬ Admissible fA 0 plan (fun m => if m = 2 then Disp.cover 1 else Disp.carry) :=
+  not_admissible_child_naming (m := 2) (c := 1) (i := 1) (by decide) (by decide)
 
 end FamilyExamples
 

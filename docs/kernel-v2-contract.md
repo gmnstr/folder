@@ -853,7 +853,7 @@ copies, parts and parents of a dropped block — never an unrelated one.
 
 ### 8.4 Tests
 
-`tests/frontier.rs` (25 tests) covers the decisions directly: redistribution with
+`tests/frontier.rs` (26 tests) covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
 intersections, withdrawal, refusal to invent or move coverage, empty-frontier
 equivalence with `Op::Unfold` (status, accounting, projection, revisions),
@@ -910,8 +910,6 @@ nothing about that case. What the kernel actually does:
 * With no default, no consumed block and no admissible disposition, the part's index
   is never claimed, so `check_accounting` refuses the proposal with
   `Defect::UncoveredBlock { index }`.
-* With no default and no admissible disposition, the part's index is never claimed,
-  so `check_accounting` refuses the proposal with `Defect::UncoveredBlock { index }`.
 
 That refusal is not a frontier rule. It is the block-creation rule of D3 ("a commit
 may not *create* a coverless block", restated as an invariant in §3) applied to
@@ -933,8 +931,15 @@ Two neighbouring cases are different and keep their own rules: `parts.is_empty()
 `Retirement::Decomposed { into }` is a record of what the parts were, not a live
 claim on coverage.
 
-No test currently pins the empty-intersection part. The discriminating state is a
-two-part decomposition where one part names only material the replaced block does
-not currently cover and consumes no child; the expected outcome is
-`Fault::Defect(Defect::UncoveredBlock { index })` for that part's index with the
-whole proposal refused and no block allocated.
+The refusal is pinned from both sides. In this crate,
+`tests/frontier.rs` `a_part_that_takes_nothing_over_is_refused` submits a single
+part whose only source is a message the replaced block never covered: the plan is
+refused with `Fault::Defect(Defect::UncoveredBlock { index })` for that part's
+index, no block or id is allocated and the replaced block stays active, while the
+same plan shape with a non-empty intersection commits. On the formal side,
+`docs/evidence/acp-formal-2026-11-03/rust-probes/probes_decompose.rs`
+`empty_intersection_is_refused_and_nonempty_is_accepted` measures the same pair
+against the Lean statement `Acp.no_decomposes_of_uncovered`, and
+`part_claimed_by_neither_redistribution_nor_a_consumed_child_is_refused` isolates
+the unclaimed part behind withdrawn dispositions (its D17), the legal twin being
+D16 `child_consuming_part_may_take_nothing_from_redistribution`.
