@@ -860,15 +860,20 @@ chain, and `check_acyclic` walks `children ∪ copied`. Recovery's invalidation 
 monotone least fixpoint over those edges, so it terminates and can only drop the
 copies, parts and parents of a dropped block — never an unrelated one.
 `reconciliation_drops_copies_with_what_they_copied` loads such a state through
-`Kernel::from_state` and reconciles it.
+`Kernel::from_state` and reconciles it, and
+`a_chain_of_copies_drops_with_the_material_at_its_root` builds a two-edge copy
+chain — each hop copies the block the previous hop produced, so the tail reaches
+the root's material only through the middle — and shows that rewriting the root
+drops both copies, both rollups that the parts replaced, and nothing else.
 
 ### 8.4 Tests
 
-`tests/frontier.rs` (27 tests) covers the decisions directly: redistribution with
+`tests/frontier.rs` (28 tests) covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
 intersections, withdrawal, refusal to invent or move coverage, empty-frontier
 equivalence with `Op::Unfold` (status, accounting, projection, revisions),
-shared-anchor rendering with distinct slots, second-generation copies, exclusion
+shared-anchor rendering with distinct slots, second-generation copies, a chain of
+copies dropping with the material at its root, exclusion
 closure over copy edges, allocation-free refusal, encoder and recovery round
 trips, previous-payload decoding, both reconciliation closures, carried
 dispositions, a part covered by a block it consumes rather than by the replaced

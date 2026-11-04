@@ -635,8 +635,13 @@ fn copy_edges_stack_and_exclusion_closes_over_them() {
 // NOTE ON STATUS: this probe is the execution-linked counterpart of
 // `AcpFormal/Reconcile.lean`. The Lean model abstracts a rewrite as a set of
 // changed message ids (`Chg`) and proves the invalidation closure over the
-// `sources`, `children`, `consume` and `copy_of` edges, plus the two-generation
-// closure (`invalid_copy_gen2`, `reconciled_copy_chain`).
+// `sources`, `children`, `consume` and `copy_of` edges. That closure is stated
+// for chains of any length (`invalid_copy_chain`, `reconciled_copy_drop_chain`,
+// with the equivalence under pure active copies). **This probe measures a single
+// copy edge** — one member copied once, then invalidated — so it is the length-1
+// instance, not a two-edge chain and not the arbitrary-length statement. The
+// length-3 case has a Lean witness (`AcpFormal/CalibrationReconcile.lean`,
+// `cc3`) and no executable counterpart here yet.
 //
 // SUPERSEDED, kept as history: when this test was written the model had no
 // `Retired(Decomposed { into })` edge and no group-shape rule, so those were

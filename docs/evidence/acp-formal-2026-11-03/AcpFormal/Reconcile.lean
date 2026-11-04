@@ -187,8 +187,9 @@ theorem invalid_copy_iff {S : State} {chg : Chg} {b c : Nat} {bl : Block}
     exact Invalid.copied hb hcopy h
 
 /-- Second-generation closure: a copy of a copy is invalidated exactly when the
-original block is, so the property iterates along the whole `copy_of` chain
-rather than holding for one generation. -/
+original block is.  This is the two-edge instance of `invalid_copy_chain_iff`;
+the general theorems below cover chains of any length rather than relying on
+this lemma being iterated by hand. -/
 theorem invalid_copy_gen2 {S : State} {chg : Chg} {b1 b2 b3 : Nat} {bl1 bl2 : Block}
     (h1 : S.blocks b1 = some bl1) (h1s : bl1.sources = []) (h1c : bl1.children = [])
     (h1co : bl1.copyOf = some b2) (h1st : bl1.status = .active)
@@ -197,6 +198,56 @@ theorem invalid_copy_gen2 {S : State} {chg : Chg} {b1 b2 b3 : Nat} {bl1 bl2 : Bl
     Invalid S chg b1 ↔ Invalid S chg b3 :=
   (invalid_copy_iff h1 h1s h1c h1co h1st).trans
     (invalid_copy_iff h2 h2s h2c h2co h2st)
+
+/-! ## Arbitrary-length `copy_of` chains
+
+The lemmas above fix the number of generations at the point of statement.  What
+the property actually needs is a chain of *any* length, so it is stated here as
+an inductive reachability predicate and proved once, by induction on the chain
+rather than by iterating a two-edge lemma. -/
+
+/-- The `copy_of` chain from `b` to `d`: zero or more copy edges, each read from
+the block that owns it (`c` copies `b`, and `b` reaches `d`). -/
+inductive CopyChain (S : State) : Nat → Nat → Prop where
+  | refl (b : Nat) : CopyChain S b b
+  | step {c b d : Nat} {bl : Block} (hb : S.blocks c = some bl)
+      (hcopy : bl.copyOf = some b) (h : CopyChain S b d) : CopyChain S c d
+
+/-- A copy chain every link of which is a pure active copy — the shape condition
+`invalid_copy_iff` needs, and therefore the condition under which the closure
+below is an equivalence instead of one direction. -/
+inductive CopyChainP (S : State) : Nat → Nat → Prop where
+  | refl (b : Nat) : CopyChainP S b b
+  | step {c b d : Nat} {bl : Block} (hb : S.blocks c = some bl) (hsrc : bl.sources = [])
+      (hch : bl.children = []) (hcopy : bl.copyOf = some b) (hst : bl.status = .active)
+      (h : CopyChainP S b d) : CopyChainP S c d
+
+/-- A pure chain is a chain. -/
+theorem copyChainP_chain {S : State} {b d : Nat} (h : CopyChainP S b d) :
+    CopyChain S b d := by
+  induction h with
+  | refl b => exact CopyChain.refl b
+  | step hb _ _ hcopy _ _ ih => exact CopyChain.step hb hcopy ih
+
+/-- **Arbitrary-length copy closure, one direction.**  When the block at the foot
+of a `copy_of` chain is invalidated, every block above it is invalidated too,
+for a chain of any length and for blocks of any shape: `Invalid.copied` fires on
+the edge alone, so no purity hypothesis is needed here. -/
+theorem invalid_copy_chain {S : State} {chg : Chg} {b d : Nat} (hc : CopyChain S b d) :
+    Invalid S chg d → Invalid S chg b := by
+  induction hc with
+  | refl _ => intro h; exact h
+  | step hb hcopy _ ih => intro h; exact Invalid.copied hb hcopy (ih h)
+
+/-- **Arbitrary-length copy closure, both directions.**  Along a chain of pure
+active copies, invalidation is inherited in both directions: the whole chain is
+invalid exactly when its foot is. -/
+theorem invalid_copy_chain_iff {S : State} {chg : Chg} {b d : Nat}
+    (hc : CopyChainP S b d) : (Invalid S chg b ↔ Invalid S chg d) := by
+  induction hc with
+  | refl _ => exact Iff.rfl
+  | step hb hsrc hch hcopy hst _ ih =>
+    exact (invalid_copy_iff hb hsrc hch hcopy hst).trans ih
 
 /-! ## What reconciliation does to the state -/
 
@@ -306,6 +357,28 @@ theorem reconciled_copy_chain {S S' : State} {chg : Chg} {b1 b2 b3 : Nat} {bl1 b
     (S'.blocks b1 = none ↔ S'.blocks b3 = none) := by
   rw [reconciled_none_iff h h1, reconciled_none_iff h h3]
   exact invalid_copy_gen2 h1 h1s h1c h1co h1st h2 h2s h2c h2co h2st
+
+/-- **Arbitrary-length reconciliation closure over `copy_of`, one direction.**
+If the block at the foot of a copy chain drops, every block above it drops —
+for a chain of any length, with no shape hypothesis at all.  This is the
+statement `reconciled_copy_chain` gives for two generations, generalised. -/
+theorem reconciled_copy_drop_chain {S S' : State} {chg : Chg} {b d : Nat} {bl bld : Block}
+    (h : Reconciled S S' chg) (hc : CopyChain S b d)
+    (hb : S.blocks b = some bl) (hd : S.blocks d = some bld) :
+    S'.blocks d = none → S'.blocks b = none := by
+  intro hdrop
+  have hinv : Invalid S chg d := (reconciled_none_iff h hd).mp hdrop
+  exact (reconciled_none_iff h hb).mpr (invalid_copy_chain hc hinv)
+
+/-- **Arbitrary-length reconciliation closure over `copy_of`, both directions.**
+Along a chain of pure active copies, reconciliation keeps a block exactly when it
+keeps the block at the foot of the chain. -/
+theorem reconciled_copy_chain_iff {S S' : State} {chg : Chg} {b d : Nat} {bl bld : Block}
+    (h : Reconciled S S' chg) (hc : CopyChainP S b d)
+    (hb : S.blocks b = some bl) (hd : S.blocks d = some bld) :
+    (S'.blocks b = none ↔ S'.blocks d = none) := by
+  rw [reconciled_none_iff h hb, reconciled_none_iff h hd]
+  exact invalid_copy_chain_iff hc
 
 /-- **A consumed child never outlives its parent.**  In a reconciled state a
 live block whose retirement names a consumed parent has that parent live too.

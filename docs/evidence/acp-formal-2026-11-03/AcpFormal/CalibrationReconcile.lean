@@ -260,5 +260,73 @@ two reconciles agree. -/
 example : ¬ ReconciledK rk0 (reconcileWith rk0 (fun b => b = 0)) (Chg.msgsOnly rk0 [0]) :=
   not_reconciledK_of_unretained_coverless (m := 0) (by decide) (by decide) (by decide)
 
+/-! ### A three-edge `copy_of` chain
+
+The chain lemmas in `AcpFormal/Reconcile.lean` are stated for chains of any
+length; this fixture witnesses one of length three, so the general statements are
+not vacuous.  Block 0 folds the history, and blocks 1, 2 and 3 are successive
+copies: `1 → 0`, `2 → 1`, `3 → 2`. -/
+
+/-- Block 0 covers both messages. -/
+def cc0 : State :=
+  commit (init [0, 1]) ⟨[⟨[0, 1], [], none⟩], [], dispOf [(0, Disp.cover 0), (1, Disp.cover 0)]⟩
+
+/-- Block 1 copies block 0. -/
+def cc1 : State := commit cc0 ⟨[⟨[], [], some 0⟩], [], fun _ => Disp.carry⟩
+
+/-- Block 2 copies block 1. -/
+def cc2 : State := commit cc1 ⟨[⟨[], [], some 1⟩], [], fun _ => Disp.carry⟩
+
+/-- Block 3 copies block 2 — three copy edges above block 0. -/
+def cc3 : State := commit cc2 ⟨[⟨[], [], some 2⟩], [], fun _ => Disp.carry⟩
+
+/-- The rewritten message, as a change set over the chain fixture. -/
+def ccChg : Chg := Chg.msgsOnly cc3 [0]
+
+example : cc3.blocks 3 = some ⟨[], [], [0, 1], some 2, Status.active⟩ := by decide
+
+/-- The chain itself: three `copy_of` steps and the reflexivity case at the
+foot. Non-vacuous in the sense that matters — each step is a real block of the
+fixture, not a hypothesis. -/
+theorem cc_chain : CopyChain cc3 3 0 :=
+  CopyChain.step (bl := ⟨[], [], [0, 1], some 2, Status.active⟩) (by decide) rfl
+    (CopyChain.step (bl := ⟨[], [], [0, 1], some 1, Status.active⟩) (by decide) rfl
+      (CopyChain.step (bl := ⟨[], [], [0, 1], some 0, Status.active⟩) (by decide) rfl
+        (CopyChain.refl 0)))
+
+/-- The same chain with the purity hypotheses discharged: every copy in the
+fixture is active and declares no sources and no children. -/
+theorem cc_chainP : CopyChainP cc3 3 0 :=
+  CopyChainP.step (bl := ⟨[], [], [0, 1], some 2, Status.active⟩) (by decide) rfl rfl rfl
+    (by decide)
+    (CopyChainP.step (bl := ⟨[], [], [0, 1], some 1, Status.active⟩) (by decide) rfl rfl rfl
+      (by decide)
+      (CopyChainP.step (bl := ⟨[], [], [0, 1], some 0, Status.active⟩) (by decide) rfl rfl rfl
+        (by decide)
+        (CopyChainP.refl 0)))
+
+/-- Rewriting message 0 invalidates the block that holds it. -/
+theorem cc_base_invalid : Invalid cc3 ccChg 0 :=
+  Invalid.sources (b := 0) (bl := ⟨[0, 1], [], [0, 1], none, Status.active⟩)
+    (hb := by decide) (m := 0) (hm := by decide) (hc := Or.inl (by decide))
+
+/-- **Three-edge propagation.** The invalidation reaches block 3 through three
+`copied` edges — the statement `invalid_copy_gen2` could only make for two. -/
+example : Invalid cc3 ccChg 3 := invalid_copy_chain cc_chain cc_base_invalid
+
+/-- **Three-edge equivalence.** Under the purity hypotheses the closure is an
+equivalence, so the whole chain is invalid exactly when its foot is. -/
+example : (Invalid cc3 ccChg 3 ↔ Invalid cc3 ccChg 0) := invalid_copy_chain_iff cc_chainP
+
+/-- **Three-edge reconciliation closure.** Any reconciled state of this fixture
+that dropped the foot of the chain dropped the top as well.  (The converse needs
+`Reconciled` to be supplied, which `reconciled_copy_chain_iff` covers for pure
+chains; constructing a concrete `Reconciled` here would require replaying
+`reconcileWith`'s fixed point by hand.) -/
+example (S' : State) (h : Reconciled cc3 S' ccChg) (hdrop : S'.blocks 0 = none) :
+    S'.blocks 3 = none :=
+  reconciled_copy_drop_chain (bl := ⟨[], [], [0, 1], some 2, Status.active⟩)
+    (bld := ⟨[0, 1], [], [0, 1], none, Status.active⟩) h cc_chain (by decide) (by decide) hdrop
+
 end ReconcileExamples
 end Acp

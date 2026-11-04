@@ -17,8 +17,8 @@ The construction has one concrete Rust acceptance probe involving overlapping pr
 - `AcpFormal/Theorems.lean`: theorem groups, `excludeP`, `establish_invariant`, and three further `decide` examples of overlapping provenance.
 - `AcpFormal/Decompose.lean`: atomic caller-directed frontier decomposition — `partA` (the kernel's `A_i`), ownership, disjointness, non-invention, `Sound`/`Safe` preservation and empty-frontier = Unfold. 29 theorems.
 - `AcpFormal/CalibrationDecompose.lean`: 43 `by decide` examples for the decomposition API (overlap rejection, disjoint-with-overlapping-provenance, withdrawal, retired member, generation-2 copy, no child re-consumption, cost shape).
-- `AcpFormal/Reconcile.lean`: rewrite/invalidation relation over `copy_of` — `Invalid` as a least closed set, drop-set reconciliation, transitive copy closure, and the cross-lemma tying a decomposed part's survival to its frontier member's. 20 theorems.
-- `AcpFormal/CalibrationReconcile.lean`: `by decide` examples for the reconciliation laws, including the negative case where a copy-with-sources drops while its member survives, a three-generation copy chain proved both bottom-up and through `invalid_copy_gen2`, and a reconciliation that clears covers without touching retention.
+- `AcpFormal/Reconcile.lean`: rewrite/invalidation relation over `copy_of` — `Invalid` as a least closed set, drop-set reconciliation, the copy-closure predicates `CopyChain`/`CopyChainP` with `invalid_copy_chain` (invalidating a chain's foot invalidates every block above it, no shape hypothesis) and `invalid_copy_chain_iff` (equivalence under pure active copies), `reconciled_copy_drop_chain` / `reconciled_copy_chain_iff` for reconciled states, the two-generation instances `invalid_copy_gen2` / `reconciled_copy_chain`, and the cross-lemma tying a decomposed part's survival to its frontier member's. 29 theorems.
+- `AcpFormal/CalibrationReconcile.lean`: `by decide` examples for the reconciliation laws, including the negative case where a copy-with-sources drops while its member survives, a three-generation copy chain proved both bottom-up and through `invalid_copy_gen2`, a reconciliation that clears covers without touching retention, the consumed-parent witness (`cpa`/`cpb`), and a **three-edge** `copy_of` fixture (`cc0`–`cc3`, `cc_chain`, `cc_chainP`, `cc_base_invalid`) exercising `invalid_copy_chain`, `invalid_copy_chain_iff` and `reconciled_copy_drop_chain` at length three.
 - `AcpFormal/Validation.lean`: the frontier half of the kernel's validation layer plus the guarded transition — `InFrontier` (fuel closure over `children ∪ copyOf`), `LegalPart`/`Legal`, `Decomposes` with `no_decomposes_of_uncovered` / `decomposes_of_legal` / `decomposes_nonempty` / `decomposes_empty` / `decomposes_sound` / `decomposes_safe`, and the guard lemmas: `DuplicateCopy` implied by disjointness plus non-empty parts, `SelfCopy`/`CopyOutsideFrontier` as `Legal` preconditions, `CopyWithSources` load-bearing (`copy_with_sources_widens`), and `empty_part_uncovered` stating the `UncoveredBlock` rationale (§*Version 2c*).
 - `AcpFormal/CalibrationValidation.lean`: 30 `by decide` witnesses for the guards, the guarded transition and the disposition translation (widening copy, self-copy, frontiers, empty part, a refused empty-intersection plan, its accepted nonempty twin, the empty frontier still stepping to `Unfold`, the accepted overlapping-provenance case and its negative twin, and carried-versus-explicit dispositions agreeing).
 - `AcpFormal/Family.lean`: the consuming family — `FrontierPart.children`, `partProv` over consumed children, `consumes`/`handOver` (the model form of the kernel's `claim`), `Claimed`/`LegalF`/`DecomposesF` with `no_decomposesF_of_unclaimed`, the explicit-disposition layer `Admissible`/`Claims`/`LegalD`/`DecomposesE`, copy non-invention, and `decomposesF_iff_decomposes` showing the childless `Decomposes` of §*Version 2c* is exactly the `children = []` instance. Audited at the §*Version 2d* revision: the tree then reported 326 declarations, none depending on `Classical.choice`, `sorryAx` or `native_decide` (§*Review round*). Later modules raised the total — see §*Version 2e* for the current count.
@@ -147,11 +147,19 @@ set closed under the six rules.
    `copyOf` edge and `status = .active` is invalid exactly when its member is
    (`invalid_copy_iff`). Under `Reconciled`, the two blocks survive or drop
    together (`reconciled_copy_closure`).
-2. *Closure, transitive.* Two chained copy edges compose
-   (`invalid_copy_gen2`), and hence the whole chain is all-or-nothing
-   (`reconciled_copy_chain`). The statement is proved by induction on the given
-   chain, not by a generic transitive-closure operator; successive decompositions
-   stack edges, so each further generation is another application.
+2. *Closure, transitive at any length.* Copy edges compose to a chain of any
+   length: `CopyChain` is the inductive reachability predicate, and
+   `invalid_copy_chain` proves that invalidating the foot of a chain invalidates
+   every block above it — with no shape hypothesis, because `Invalid.copied`
+   fires on the edge alone. Under the shape condition that makes the converse
+   true (every link a pure active copy, `CopyChainP`), `invalid_copy_chain_iff`
+   upgrades that to an equivalence, and `reconciled_copy_chain_iff` turns it into
+   the all-or-nothing drop statement for reconciled states.
+   `reconciled_copy_drop_chain` is the unconditional one-directional form. The
+   two-generation lemmas `invalid_copy_gen2` and `reconciled_copy_chain` are now
+   instances rather than the whole story, and
+   `AcpFormal/CalibrationReconcile.lean` carries a three-edge witness (`cc3`,
+   `cc_chain`, `cc_chainP`).
 3. *No invented coverage.* A surviving coverage never names an invalid block
    (`reconciled_cover_valid`); nothing invalid keeps a summary in the projection
    (`reconciled_summary_of_survivor`).
@@ -222,7 +230,8 @@ kernel line is the table below.
 `block_invalidated` (table above); the rules are ordered the same way and the
 closure is a fixpoint in both cases. The execution-linked counterpart is
 `rust-probes/probes_decompose.rs` (`reconciliation_closes_over_copy_edges`), which
-performs a real epoch rewrite and one `Host::reconcile`, and the sibling's
+performs a real epoch rewrite and one `Host::reconcile` over a **single** copy
+edge per copy — the length-1 instance of `invalid_copy_chain` — and the sibling's
 `tests/frontier.rs` (`reconciliation_drops_copies_with_what_they_copied`,
 `reconciliation_keeps_a_decomposition_whose_parts_survive`). Those are
 *kernel-measured*; the correspondence between them and the Lean theorems is
@@ -245,7 +254,7 @@ directory so the run is reproducible.
 | `src/history.rs` | `653295526bacb333f8b0498de5469043df5eeff7c617bec2c618a339bde8c8a0` |
 | `tests/frontier.rs` | `e67d0d34b832abd6cb1f1084695f7214ac2d068e27e71f39ef7157a1b65dd203` |
 | `Cargo.toml` | `bd0ded61a4923e517baaf46f158f50c5b4d50c6d192181add97d053f0eb74f09` |
-| `probes_decompose.rs` — the probe file as it stands here: `rust-probes/probes_decompose.rs` in this directory. Includes D1–D26. The run below was made from the byte-identical copy uploaded to `tests/probes_decompose.rs`; both files were hashed on this digest immediately before the run | `2f55ba2e36cfad4998ebda46fb7e45b6a6743ca21ea55f8e29020db682ce5454` |
+| `probes_decompose.rs` — the probe file as it stands here: `rust-probes/probes_decompose.rs` in this directory. Includes D1–D26. The run below was made from the byte-identical copy uploaded to `tests/probes_decompose.rs`; both files were hashed on this digest immediately before the run | `b8fe35ffa4e6e5552ccc0b534e797f471baa6f75625be5bb6ead051eeb25f6fd` |
 
 Command (from the snapshot root, offline, shared target dir):
 
@@ -269,7 +278,7 @@ Every test and what it measures on the real kernel:
 | `a_disposition_may_not_move_or_invent_frontier_coverage` | both arms: moving a redistributed message to another part and minting a cover the replaced block never held are refused as `FrontierCoverInvented` |
 | `empty_frontier_matches_unfold` | empty parts allocate nothing, produce identical covers, verbatim slots and summary slots, and record `Retirement::Unfolded` exactly like `Op::Unfold` |
 | `copy_edges_stack_and_exclusion_closes_over_them` | a generation-2 copy inherits through the part; a bare `Op::Exclude` of a message still in a copy's provenance is refused as `ProjectionError::ExcludedProvenance`, and the same proposal that retires the holder is accepted and removes the message from the projection |
-| `reconciliation_closes_over_copy_edges` | after a real epoch rewrite of one message, `Host::reconcile` invalidates the copy whose chain it touched, keeps the independent copy, and drops coverage without touching retention |
+| `reconciliation_closes_over_copy_edges` | after a real epoch rewrite of one message, `Host::reconcile` invalidates the copy of that message, keeps the independent copy, and drops coverage without touching retention — **one copy edge per copy**, so this is the length-1 case of `invalid_copy_chain`, not a chain |
 | `cost_is_one_commit_and_one_block_per_part` | one commit and one block per part; a refused plan allocates nothing; the cover map changes exactly on `covers(target) ∩ ⋃ provenance(parts)` |
 | `exclusion_after_a_later_unfold_still_closes_over_copies` | the exclusion obligation is refused while a copy still declares the message and accepted once that copy is unfolded in an earlier commit — closure across proposals rather than within one |
 | `automatic_redistribution_matches_explicit_redistribution` | decomposing with no disposition that names a part produces exactly the cover map of an explicit redistribution, and the created ids agree — the kernel's default is the model's `owner` |
@@ -690,8 +699,12 @@ or **missing** on the same footing, while the model has no separate "missing" pr
 that is absent from `S'.blocks` is related to `S` by `Reconciled.drops`, and `drop_only` makes
 absence imply `Invalid`. Second, the kernel applies its six rules in a loop to a least fixed point,
 whereas the model's edge arms recurse through `Invalid`; the two agree exactly because both compute
-the same least fixed point, which is what `reconciled_copy_closure` and `reconciled_copy_chain`
-prove (induction over the copy chain, generation by generation). Measured coverage: copy edges
+the same least fixed point, which is what `invalid_copy_chain` and
+`reconciled_copy_drop_chain` prove by induction on the `CopyChain` predicate, for a chain of any
+length — the equivalence (`invalid_copy_chain_iff`, `reconciled_copy_chain_iff`) holding only under
+the pure-active-copy shape condition. The two-generation lemmas (`invalid_copy_gen2`,
+`reconciled_copy_chain`) are instances of those, not the general statement they were once
+described as. Measured coverage: copy edges
 (D8), the **decomposed** edge (D19) and the **consumed-parent** edge (D21: a parent that drops on a
 source the child never held takes the child with it, while an unrelated block is kept). The model side is `Invalid.consumed` plus `reconciled_none_iff`, and
 `AcpFormal/CalibrationReconcile.lean` carries the matching witness (`cpa`/`cpb`, message 2 rewritten
@@ -777,11 +790,13 @@ is the family whose legitimacy is now stated. `ReconciledK` is not derived from 
 `SHA256SUMS` (`Build completed successfully.`, 17 lake steps for 15 built modules — the umbrella
 `AcpFormal` plus the fourteen modules, including `AcpFormal/FamilyProps.lean` and
 `AcpFormal/ReconcileProps.lean`; no warnings, 0 errors), and the axiom sweep was
-regenerated over 378 declarations, reporting no `Classical.choice`, `sorryAx` or `native_decide`. The
-decomposition probes were executed in three stages as the file grew: the twenty-three that existed first (`test result: ok. 23
-passed; 0 failed`), all twenty-six after D24–D26 were appended (`test result: ok. 26 passed; 0 failed`), and
-then a final re-run of all twenty-six from the reviewer-round bytes
-(`2f55ba2e36cfad4998ebda46fb7e45b6a6743ca21ea55f8e29020db682ce5454`, `test result: ok. 26 passed; 0 failed`).
+regenerated over 393 declarations, reporting no `Classical.choice`, `sorryAx` or `native_decide`. The
+decomposition probes were executed in four stages as the file grew: the twenty-three that existed first (`test result: ok. 23
+passed; 0 failed`), all twenty-six after D24–D26 were appended (`test result: ok. 26 passed; 0 failed`),
+a re-run of all twenty-six from the reviewer-round bytes
+(`2f55ba2e36cfad4998ebda46fb7e45b6a6743ca21ea55f8e29020db682ce5454`, `test result: ok. 26 passed; 0 failed`),
+and a final re-run of all twenty-six from the copy-closure bytes
+(`b8fe35ffa4e6e5552ccc0b534e797f471baa6f75625be5bb6ead051eeb25f6fd`, `test result: ok. 26 passed; 0 failed`).
 The axiom profile of the new declarations: `LiveChild`, `NoDupChild`, `ReconciledK`,
 `reconciledK_of_reconciled`, `reconciledK_reconciled`, `reconciledK_visible_of_cover_none` and
 `not_reconciledK_of_unretained_coverless` depend on no axioms; `LegalK`, `DecomposesK`,
@@ -957,7 +972,7 @@ Each line must print `depends on axioms: [propext, Quot.sound]`; anything mentio
 ## Guardrails for handoff
 
 - **Nothing in §*Review round* is unbuilt:** every value there, including the `coverMoves` section of `AcpFormal/Cost.lean` (`movedCover`, `coverMoves`, `coverMoves_le_hist`, `coverRewrites_le_coverMoves`, the `cmBase` witnesses) and probe `every_cover_that_moves_is_counted_once` (D23), was built and executed from the bytes hashed in §*Executed Rust correspondence*. A later edit invalidates that binding and must be re-verified before its values are cited.
-- **Current bytes are the built bytes.** The reviewer round that corrected §*Version 2c* also edited `AcpFormal/CalibrationFamily.lean` (the vacuous `DecomposesF ↔ Legal` example was replaced by `legal_take` plus a one-part bridge example) and the D6b comment in `rust-probes/probes_decompose.rs`. Those bytes were then built and executed in their own slot, and the consuming-family property modules of §*Version 2e* (`AcpFormal/FamilyProps.lean`, `AcpFormal/ReconcileProps.lean`) were added and verified in the same way: 17 lake steps for 15 built modules with no warnings, an axiom sweep over 378 declarations with no `Classical.choice`/`sorryAx`/`native_decide` (`legal_take` depends on `[propext, Quot.sound]`, `reconciledK_iff` on none), and 26 probes green from the digest in the table above. `SHA256SUMS` and that digest name exactly the bytes that ran.
+- **Current bytes are the built bytes.** The reviewer round that corrected §*Version 2c* also edited `AcpFormal/CalibrationFamily.lean` (the vacuous `DecomposesF ↔ Legal` example was replaced by `legal_take` plus a one-part bridge example) and the D6b comment in `rust-probes/probes_decompose.rs`. Those bytes were then built and executed in their own slot, and the consuming-family property modules of §*Version 2e* (`AcpFormal/FamilyProps.lean`, `AcpFormal/ReconcileProps.lean`) were added and verified in the same way: 17 lake steps for 15 built modules with no warnings, an axiom sweep with no `Classical.choice`/`sorryAx`/`native_decide` (`legal_take` depends on `[propext, Quot.sound]`, `reconciledK_iff` on none), and 26 probes green from the digest in the table above. **The arbitrary-length copy-closure round** — `AcpFormal/Reconcile.lean` (`CopyChain`, `CopyChainP`, `copyChainP_chain`, `invalid_copy_chain`, `invalid_copy_chain_iff`, `reconciled_copy_drop_chain`, `reconciled_copy_chain_iff`), `AcpFormal/CalibrationReconcile.lean` (the `cc0`–`cc3` three-edge fixture), this report, and the D6b comment of `rust-probes/probes_decompose.rs` — was then built and executed in its own slot: `Build completed successfully.` (17 lake steps, 0 warnings, 0 errors), an axiom sweep over **393** declarations with no `Classical.choice`/`sorryAx`/`native_decide` (`CopyChain`, `CopyChainP`, `copyChainP_chain`, `invalid_copy_chain`, `cc_chain`, `cc_chainP` depend on no axioms; `invalid_copy_chain_iff`, `reconciled_copy_drop_chain`, `reconciled_copy_chain_iff`, `cc_base_invalid` on `[propext]`/`[propext, Quot.sound]`), and 26 probes green from the digest in the table above. Every value in this report therefore names bytes that were built and run.
 - No production implementation change is requested by this checkpoint.
 - The source and tests are evidence for the **calibrated snapshot** hashed in §*Executed Rust correspondence*; the `a981479` tree is the v1 historical pin only. Revalidate after rebases or behavioral changes.
 - The abstract model intentionally omits major kernel subsystems. Do not promote its theorems to universal Rust correctness claims.

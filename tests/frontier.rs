@@ -945,6 +945,81 @@ fn a_block_may_be_copied_by_two_generations() {
     assert_eq!(fx.accounted(1).unwrap().cover, Some(third[0]));
 }
 
+/// Exclusion over `copy_of` has to be transitive, and transitivity only shows up once
+/// a copy names another copy: the two-generation test above copies the *same*
+/// original twice, which is a fan-out, not a chain. Here each hop copies the block
+/// the previous hop produced, so the root's material is reachable from the tail only
+/// through the middle, and reconciliation has to walk both edges before it can say
+/// the material is gone.
+#[test]
+fn a_chain_of_copies_drops_with_the_material_at_its_root() {
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let other = fold_all(&mut fx, 2, 3, "unrelated half", 1);
+
+    let roll_up = |fx: &mut Fx, children: Vec<BlockId>, tier: u8, summary: &str| -> BlockId {
+        let view = fx.view();
+        let d = fx.carry_all();
+        let ops = vec![Op::Fold { sources: Vec::new(), children, summary: summary.to_string(), tier }];
+        fx.committed(view, ops, d)[0]
+    };
+
+    // left <- first <- second. A copy must name something inside the frontier of the
+    // block being decomposed, so each hop is wrapped in a rollup over its source.
+    let wrapped_left = roll_up(&mut fx, vec![left], 2, "left, rolled up");
+    let view = fx.view();
+    let d = fx.carry_all();
+    let bref = fx.host.kernel.block_ref(wrapped_left).unwrap();
+    let parts = vec![copy_part(left, "left, copied", 2)];
+    let first = fx.committed(view, vec![Op::Decompose { block: bref, parts }], d)[0];
+
+    let wrapped_copy = roll_up(&mut fx, vec![first], 3, "the copy, rolled up");
+    let view = fx.view();
+    let d = fx.carry_all();
+    let bref = fx.host.kernel.block_ref(wrapped_copy).unwrap();
+    let parts = vec![copy_part(first, "the copy, copied", 3)];
+    let second = fx.committed(view, vec![Op::Decompose { block: bref, parts }], d)[0];
+
+    // Each hop records one edge, and the tail reaches the original's material only
+    // through the middle link.
+    assert_eq!(fx.block(first).copied, vec![left], "the first hop copies the original");
+    assert_eq!(fx.block(second).copied, vec![first], "the second hop copies the copy");
+    assert!(fx.host.kernel.transitive_sources(second).contains(&fx.mid(0)));
+    assert!(fx.host.kernel.transitive_sources(second).contains(&fx.mid(1)));
+    assert_eq!(fx.accounted(0).unwrap().cover, Some(second));
+
+    // Recovery accepts the chain as built, before the rewrite.
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("a chain of copies loads");
+
+    // Rewrite the root's material. Every link drops in turn: the original because its
+    // text changed, each copy because it names a block that dropped, each rollup
+    // because the part that replaced it dropped.
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let (kept, invalidated) = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.contains(&left), "the rewritten original drops");
+    assert!(invalidated.contains(&first), "the copy of the original drops with it");
+    assert!(invalidated.contains(&second), "the copy of the copy drops transitively");
+    assert!(invalidated.contains(&wrapped_left), "the rollup that the first copy replaced drops");
+    assert!(invalidated.contains(&wrapped_copy), "the rollup that the second copy replaced drops");
+    assert_eq!(kept, vec![other], "material that copied nothing survives");
+
+    // The chain's coverage is gone with it, and the unrelated block still covers its own.
+    assert!(fx.accounted(0).is_none());
+    assert!(fx.accounted(1).is_none());
+    assert_eq!(fx.accounted(2).unwrap().cover, Some(other));
+    assert_eq!(fx.accounted(3).unwrap().cover, Some(other));
+
+    // The reconciled state is one recovery can adopt: nothing names a dropped block.
+    let recovered = Kernel::from_state(fx.host.kernel.state().clone()).expect("the reconciled chain loads");
+    assert_eq!(recovered.state().blocks.len(), 1);
+    assert!(recovered.state().blocks.contains_key(&other));
+    assert!(!recovered.state().blocks.contains_key(&second));
+}
+
 #[test]
 fn decomposing_a_block_the_proposal_also_unfolds_is_refused() {
     let mut fx = Fx::new(4);
