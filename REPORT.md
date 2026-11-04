@@ -823,5 +823,5 @@ before it checks must restore the pre-commit state")` — and it fails on that m
 `commit_rev: CommitRev(3)`, `next_block: 3` and an extra `BlockId(2)` against `CommitRev(2)`.
 
 `M60` keeps that guarantee honest: it drops the rollback and is killed by the strengthened test
-alone (`64 passed; 1 failed`). The inventory is 115 mutants — 64 kernel, 48 store-backed and three
-adapter — and the suite is 227 tests plus one `compile_fail` doctest, 228 runs.
+alone. The mutant inventory and the tables naming each disabled guard live in `README.md`;
+suite sizes are not restated here, because they change with every commit.

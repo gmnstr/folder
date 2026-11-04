@@ -51,8 +51,13 @@ inductive Status where
   | consumed (parent : Nat)
   /-- `Retirement::Decomposed { into }`: retired by a caller-directed decomposition; the
   retired block names the parts that replaced it. The kernel treats this as the same
-  two-ended edge as consumption — the retired block drops when any part drops. -/
+  two-ended edge as consumption — the retired block is invalidated when any part is. -/
   | decomposed (into : List Nat)
+  /-- `Retirement::Invalidated`: a rewrite invalidated this block and the kernel
+  retired it in place instead of deleting it. The tombstone keeps the block's
+  identity and provenance, so names that point at it stay resolvable, and it can
+  never be rendered, copied or consumed again. -/
+  | invalidated
   deriving DecidableEq, Repr
 
 structure Block where

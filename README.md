@@ -30,15 +30,21 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `102 passed` in the library
-(`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, `src/discovery.rs`, and the
-`src/store/` and `src/journal.rs` unit tests), `67 passed` in `tests/conformance.rs`, `52 passed` in
-`tests/durable.rs`, `2 passed` in `tests/durable_crash.rs`, `1 passed` in
-`tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `29 passed` in
-`tests/frontier.rs`, `39 passed` in `tests/lifecycle.rs`, `47 passed` in `tests/policy.rs`,
-`4 passed` in `tests/projection_cost.rs`, `1 passed` in `tests/scenario.rs`, `30 passed` in
-`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 387 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 388 runs.
+The whole verification (Lean formalization, its axiom sweep, this suite, and the
+OC2 daemon checks) runs through one fail-fast entry point, `./verify.sh`;
+`./verify.sh --oc2` adds the sibling's checks. It prints the commit it verified,
+so its result describes those bytes and not a hand-copied digest.
+
+A run on a dirty tree describes the packed working copy, not the commit: it names
+the uncommitted paths and ends with `iteration`, never `evidence`. `--evidence`
+refuses a dirty tree in either repository instead, so a green `evidence:` line
+always means that commit was tested.
+
+The suite is the library's unit tests (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`,
+`src/retrieval.rs`, `src/discovery.rs`, and the `src/store/` and `src/journal.rs` unit
+tests), the integration suites in `tests/`, and one `compile_fail` doctest. Per-suite
+counts are deliberately not recorded here: they change with every commit, so read them
+from the run itself.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -54,15 +60,16 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 `./mutants.sh` disables exactly one guard at a time, runs the test sets that can
 possibly catch it (library, conformance, findings, lifecycle, slice for the kernel;
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
-restores `src/` from a pristine copy. Observed: **115/115 mutants killed**, no survivor
-(64 kernel/identity/tier mutants, 48 file-backed-store mutants and the three adapter
-mutants below). That count predates frontier decomposition (kernel contract D11/D12):
-the anchor-uniqueness guard it once exercised no longer exists, the two rows that
-named it were re-pointed at the emission-slot tests, and no mutant in the table aims at
-`Op::Decompose`, `Block.copied` or the redistribution loop, so the discrimination of
-`tests/frontier.rs` is not yet measured. Re-running `./mutants.sh` against this tree is
-required to re-establish the count. The tables name the check each mutant is aimed at catching;
-`MUTATION-EVIDENCE.log` lists every test that failed:
+restores `src/` from a pristine copy. No survivor is expected — the check is that the
+run kills every mutant in the tables below. The tables name the check each mutant is
+aimed at catching; `MUTATION-EVIDENCE.log` lists every test that failed. The table
+predates frontier decomposition (kernel contract D11/D12): the anchor-uniqueness guard
+it once exercised no longer exists and the two rows that named it were re-pointed at the
+emission-slot tests, but no mutant aims at `Op::Decompose`, `Block.copied` or the
+redistribution loop, so the discrimination of `tests/frontier.rs` is not yet measured.
+Re-running `./mutants.sh` against this tree is required before that claim can be made.
+
+The tables name each mutant's disabled guard and the tests that catch it:
 
 | mutant | disabled guard | caught by |
 |---|---|---|

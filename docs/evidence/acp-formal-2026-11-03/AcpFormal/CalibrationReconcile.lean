@@ -25,7 +25,7 @@ def rc0a : State :=
 /-- Block 1 copies block 0 *and* declares message 0 as a source.  The kernel
 refuses this shape (`CopyWithSources`).  The model accepts it, and that is
 exactly why it is the negative calibration case: the extra source makes the copy
-drop on its own, while the block it copied survives. -/
+invalidated on its own, while the block it copied survives. -/
 def rc0 : State :=
   commit rc0a ⟨[⟨[0], [], some 0⟩], [], dispOf [(1, Disp.cover 1)]⟩
 
@@ -37,14 +37,14 @@ message 1 — nothing is re-consumed, because block 0 keeps its own provenance. 
 example : rc0.prov 1 = [0, 1] := by decide
 
 /-- Rewriting message 0 — its identity changed, membership and grouping stand —
-drops the copy-with-sources. -/
+invalidates the copy-with-sources. -/
 example : Invalid rc0 (Chg.msgsOnly rc0 [0]) 1 :=
   Invalid.sources (b := 1) (bl := ⟨[0], [], [0, 1], some 0, Status.active⟩)
     (m := 0) (by decide) (by decide) (Or.inl (by decide))
 
 /-- …while the block it copied is untouched by that rewrite.  This is the case
 the kernel makes unreachable by refusing `CopyWithSources`: a copy that carries
-sources of its own can drop without its member dropping. -/
+sources of its own can be invalidated without its member being invalidated. -/
 example : ¬ Invalid rc0 (Chg.msgsOnly rc0 [0]) 0 := by
   intro h
   have hb0 : rc0.blocks 0 = some ⟨[1], [], [1], none, Status.active⟩ := by decide
@@ -82,7 +82,7 @@ example : (g2.blocks 2).map Block.copyOf = some (some 1) := by decide
 /-- Provenance is inherited across generations without re-consumption. -/
 example : g2.prov 2 = [0] := by decide
 
-/-- The whole chain drops when the original block's source is rewritten. -/
+/-- The whole chain is invalidated when the original block's source is rewritten. -/
 example : Invalid g2 (Chg.msgsOnly g2 [0]) 2 := by
   have h0 : Invalid g2 (Chg.msgsOnly g2 [0]) 0 :=
     Invalid.sources (b := 0) (bl := ⟨[0], [], [0], none, Status.active⟩)
@@ -102,18 +102,22 @@ example : Invalid g2 (Chg.msgsOnly g2 [0]) 2 ↔ Invalid g2 (Chg.msgsOnly g2 [0]
     (by decide) (by decide) (by decide) (by decide) (by decide)
     (by decide) (by decide) (by decide) (by decide) (by decide)
 
-/-- A drop set that agrees with `Invalid` removes the chain and clears the covers
-it owned; retention is untouched.  (`g2.next = 3`: blocks 0, 1, 2 are the three
-chain members, each allocated by its own commit.) -/
+/-- A drop set that agrees with `Invalid` retires the chain in place and clears
+the covers it owned; retention is untouched.  (`g2.next = 3`: blocks 0, 1, 2 are
+the three chain members, each allocated by its own commit.) -/
 def dropChain : Nat → Bool := fun b => decide (b ≤ 2)
 
-example : (reconcileWith g2 dropChain).blocks 2 = none := by decide
+example : (reconcileWith g2 dropChain).blocks 2 =
+    some ⟨[], [], [0], some 1, Status.invalidated⟩ := by decide
+
+example : Tomb (reconcileWith g2 dropChain) 2 :=
+  ⟨⟨[], [], [0], some 1, Status.invalidated⟩, by decide, rfl⟩
 
 example : ((reconcileWith g2 dropChain).acc 2).cover = none := by decide
 
 example : ((reconcileWith g2 dropChain).acc 0).retain = (g2.acc 0).retain := by decide
 
-/-! ### A decomposed block drops with its parts
+/-! ### A decomposed block is retired with its parts
 
 The two-ended edge the kernel writes as `Retired(Decomposed { into })`: a retired
 block names the parts that replaced it, and that name must not outlive them. -/
@@ -198,14 +202,14 @@ example : ¬ Invalid dpSplit (Chg.msgsOnly dpSplit [3]) 3 := by
   · cases hst
   · cases hst
 
-/-! ### A consumed block drops with the parent it names
+/-! ### A consumed block is retired with the parent it names
 
 The other two-ended edge: `Retired(Consumed(parent))` names the block that
-absorbed this one, and `<Kernel>::reconcile` drops the child when the parent goes
-(`block_invalidated`'s first arm). The case is easy to miss because a consumed
-child is usually also a `children` entry of its parent, and then the child rule
-fires first; here the child survives structurally and drops only through the
-parent edge. -/
+absorbed this one, and `<Kernel>::reconcile` retires the child in place when the
+parent goes (`block_invalidated`'s first arm). The case is easy to miss because a
+consumed child is usually also a `children` entry of its parent, and then the
+child rule fires first; here the child survives structurally and is retired only
+through the parent edge. -/
 
 /-- Two blocks fold the two halves of a four-message history. -/
 def cpa : State :=
@@ -319,14 +323,102 @@ equivalence, so the whole chain is invalid exactly when its foot is. -/
 example : (Invalid cc3 ccChg 3 ↔ Invalid cc3 ccChg 0) := invalid_copy_chain_iff cc_chainP
 
 /-- **Three-edge reconciliation closure.** Any reconciled state of this fixture
-that dropped the foot of the chain dropped the top as well.  (The converse needs
+that retired the foot of the chain retired the top as well.  (The converse needs
 `Reconciled` to be supplied, which `reconciled_copy_chain_iff` covers for pure
 chains; constructing a concrete `Reconciled` here would require replaying
 `reconcileWith`'s fixed point by hand.) -/
-example (S' : State) (h : Reconciled cc3 S' ccChg) (hdrop : S'.blocks 0 = none) :
-    S'.blocks 3 = none :=
-  reconciled_copy_drop_chain (bl := ⟨[], [], [0, 1], some 2, Status.active⟩)
-    (bld := ⟨[0, 1], [], [0, 1], none, Status.active⟩) h cc_chain (by decide) (by decide) hdrop
+example (S' : State) (h : Reconciled cc3 S' ccChg) (htomb : Tomb S' 0) :
+    Tomb S' 3 :=
+  reconciled_copy_tomb_chain (bl := ⟨[], [], [0, 1], some 2, Status.active⟩)
+    (bld := ⟨[0, 1], [], [0, 1], none, Status.active⟩) h cc_chain (by decide) (by decide)
+    (by decide) (by decide) htomb
+
+/-- **Locality, transitively.** The rewrite only touches message 0, yet block 3
+is invalidated, because the chain reaches it: the law is stated over the
+dependency cone, not over the edited range. -/
+example : Invalid cc3 ccChg 3 :=
+  invalid_of_reaches (S := cc3) (chg := ccChg) (d := 0)
+    (Reaches.step (Depends.copied (bl := ⟨[], [], [0, 1], some 2, Status.active⟩)
+        (b := 3) (c := 2) (by decide) rfl)
+      (Reaches.step (Depends.copied (bl := ⟨[], [], [0, 1], some 1, Status.active⟩)
+          (b := 2) (c := 1) (by decide) rfl)
+        (Reaches.step (Depends.copied (bl := ⟨[], [], [0, 1], some 0, Status.active⟩)
+            (b := 1) (c := 0) (by decide) rfl)
+          (Reaches.refl 0))))
+    cc_base_invalid
+
+/-- **Locality, one step.** Blocks the fixture allocated by copying declare no
+sources of their own, so no rewrite can change their own material: they are
+invalidated only through the cone they name. -/
+example (chg : Chg) : ¬ OwnChanged cc3 chg ⟨[], [], [0, 1], some 2, Status.active⟩ :=
+  own_unchanged_of_no_sources rfl
+
+/-- **Locality, as an equivalence.** Block 3 is invalid exactly when something in
+its dependency cone is — never because of what the rewrite touched directly. -/
+example (chg : Chg) :
+    Invalid cc3 chg 3 ↔ ∃ c, Depends cc3 3 c ∧ Invalid cc3 chg c := by
+  rw [invalid_iff_own_or_dep (bl := ⟨[], [], [0, 1], some 2, Status.active⟩) (by decide)]
+  constructor
+  · rintro (hown | hdep)
+    · exact absurd hown (own_unchanged_of_no_sources rfl)
+    · exact hdep
+  · exact Or.inr
+
+/-! ### A non-vacuous witness for the transitive locality law
+
+Two blocks, neither of which names anything: no children, no copy edge, no
+retirement.  Then `Depends` is empty, the cone of block 1 is `{1}`, and the law
+applies without any way of failing for the wrong reason.  The fixture is small on
+purpose — the point of the witness is that the hypotheses are inhabited, and that
+the conclusion is about a block that really exists. -/
+
+/-- Two source-less blocks with no edges of any kind. -/
+def w2 : State where
+  hist := [0, 1]
+  groupOf := fun _ => none
+  acc := fun _ => ⟨true, none, false⟩
+  blocks := fun b => if b < 2 then some ⟨[], [], [], none, Status.active⟩ else none
+  next := 2
+
+theorem w2_block {b : Nat} {bl : Block} (h : w2.blocks b = some bl) :
+    bl = ⟨[], [], [], none, Status.active⟩ := by
+  by_cases hb : b < 2
+  · simp [w2, hb] at h
+    exact h.symm
+  · simp [w2, hb] at h
+
+/-- Both blocks of `w2` declare no sources, so no rewrite can change their own
+material — whatever the cone turns out to be. -/
+theorem w2_cone (chg : Chg) (b : Nat) : ConeUnchanged w2 chg b :=
+  fun _ _ bl hbl => own_unchanged_of_no_sources (by rw [w2_block hbl])
+
+/-- The cone hypothesis of the locality law is inhabited: whatever the rewrite,
+block 1's transitive provenance has nothing to change. -/
+example (chg : Chg) : ConeUnchanged w2 chg 1 := w2_cone chg 1
+
+/-- …and the law's conclusion follows for a block that exists. -/
+example (chg : Chg) : ¬ Invalid w2 chg 1 :=
+  not_invalid_of_cone_unchanged (w2_cone chg 1)
+
+/-- The other direction is inhabited too: in the chain fixture the rewritten
+message is the foot block's source, so the top of the chain is *not* cone
+unchanged — the law would be vacuous for `cc3` if `Reaches` did not close over
+the copy edges. -/
+example : ¬ ConeUnchanged cc3 ccChg 3 := by
+  have hreach : Reaches cc3 3 0 :=
+    Reaches.step
+      (Depends.copied (b := 3) (c := 2) (bl := ⟨[], [], [0, 1], some 2, Status.active⟩)
+        (by decide) (by decide))
+      (Reaches.step
+        (Depends.copied (b := 2) (c := 1) (bl := ⟨[], [], [0, 1], some 1, Status.active⟩)
+          (by decide) (by decide))
+        (Reaches.step
+          (Depends.copied (b := 1) (c := 0) (bl := ⟨[], [], [0, 1], some 0, Status.active⟩)
+            (by decide) (by decide))
+          (Reaches.refl 0)))
+  exact fun hc =>
+    (hc 0 hreach ⟨[0, 1], [], [0, 1], none, Status.active⟩ (by decide))
+      (Or.inl ⟨0, by decide, Or.inl (by decide)⟩)
 
 end ReconcileExamples
 end Acp

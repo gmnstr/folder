@@ -164,6 +164,12 @@ fn copy_part(of: BlockId, summary: &str, tier: u8) -> FrontierPart {
     FrontierPart { sources: Vec::new(), children: Vec::new(), copy_of: Some(of), summary: summary.to_string(), tier }
 }
 
+/// A copy part that reuses its target's summary, which is what the kernel requires.
+fn copied(fx: &Fx, of: BlockId, tier: u8) -> FrontierPart {
+    let summary = fx.block(of).summary.clone();
+    FrontierPart { sources: Vec::new(), children: Vec::new(), copy_of: Some(of), summary, tier }
+}
+
 #[test]
 fn decompose_redistributes_the_current_coverage() {
     let mut fx = Fx::new(6);
@@ -223,7 +229,7 @@ fn copy_part_inherits_provenance_without_reconsuming_the_child() {
     // consumed by the rollup, and nothing is revived.
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let parts = vec![copy_part(right, "right half again", 2), copy_part(left, "left half again", 2)];
+    let parts = vec![copied(&fx, right, 2), copied(&fx, left, 2)];
     let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
     assert_eq!(created.len(), 2);
 
@@ -264,7 +270,7 @@ fn copy_must_name_a_member_of_the_frontier() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let parts = vec![copy_part(stranger, "not mine", 2)];
+    let parts = vec![copied(&fx, stranger, 2)];
     let err = fx.submit(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all()).unwrap_err();
     match fx.defect(err) {
         Defect::CopyOutsideFrontier { block, .. } => assert_eq!(block, stranger),
@@ -546,7 +552,7 @@ fn a_second_generation_copy_reaches_through_a_part() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let parts = vec![copy_part(left, "left again", 2), copy_part(right, "right again", 2)];
+    let parts = vec![copied(&fx, left, 2), copied(&fx, right, 2)];
     let parts = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
     let (left_part, right_part) = (parts[0], parts[1]);
 
@@ -574,7 +580,7 @@ fn a_second_generation_copy_reaches_through_a_part() {
     let bref = fx.host.kernel.block_ref(second).unwrap();
     // Both parts copy, so nothing re-attributes material the parts still hold;
     // the second generation reaches `left` through `left_part.copied`.
-    let parts = vec![copy_part(left, "left once more", 3), copy_part(right, "right once more", 3)];
+    let parts = vec![copied(&fx, left, 3), copied(&fx, right, 3)];
     let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
     assert_eq!(fx.block(created[0]).copied, vec![left]);
     assert_eq!(fx.block(created[1]).copied, vec![right]);
@@ -604,7 +610,7 @@ fn exclusion_closes_over_copy_edges() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let parts = vec![copy_part(right, "right again", 2), copy_part(left, "left again", 2)];
+    let parts = vec![copied(&fx, right, 2), copied(&fx, left, 2)];
     let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
     let (right_part, left_part) = (created[0], created[1]);
 
@@ -638,7 +644,7 @@ fn a_refused_decomposition_allocates_nothing() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let parts = vec![part(vec![fx.at(view, 1)], "one", 2), copy_part(stranger, "borrowed", 2)];
+    let parts = vec![part(vec![fx.at(view, 1)], "one", 2), copied(&fx, stranger, 2)];
     let err = fx.submit(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all()).unwrap_err();
     assert!(matches!(fx.defect(err), Defect::CopyOutsideFrontier { .. }));
 
@@ -712,7 +718,7 @@ fn the_frontier_variants_survive_the_encoder() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).expect("the rollup is active");
-    let parts = vec![copy_part(right, "right half again", 2), copy_part(left, "left half again", 2)];
+    let parts = vec![copied(&fx, right, 2), copied(&fx, left, 2)];
     let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
     let copies = fx.host.kernel.state().clone();
 
@@ -793,7 +799,7 @@ fn reconciliation_drops_copies_with_what_they_copied() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let parts = vec![copy_part(left, "left again", 2), copy_part(right, "right again", 2)];
+    let parts = vec![copied(&fx, left, 2), copied(&fx, right, 2)];
     let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
 
     // The shape an operator most fears is a loop — the rollup is retired into parts
@@ -812,7 +818,7 @@ fn reconciliation_drops_copies_with_what_they_copied() {
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.contains(&created[0]), "the copy of the rewritten block drops");
-    assert!(invalidated.contains(&rollup) || fx.host.kernel.state().blocks.get(&rollup).is_none());
+    assert!(invalidated.contains(&rollup), "the rollup that replaced the copied block drops too");
 }
 
 #[test]
@@ -902,7 +908,7 @@ fn a_copy_part_cannot_also_declare_sources() {
 
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(rollup).unwrap();
-    let mut bad = copy_part(left, "confused", 2);
+    let mut bad = copied(&fx, left, 2);
     bad.sources = vec![fx.at(view, 1)];
     let err = fx.submit(view, vec![Op::Decompose { block: bref, parts: vec![bad] }], fx.carry_all()).unwrap_err();
     assert!(matches!(fx.defect(err), Defect::CopyWithSources { .. }));
@@ -933,14 +939,14 @@ fn a_block_may_be_copied_by_two_generations() {
     let first = roll_up(&mut fx, vec![left, right], 2, "both halves");
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(first).unwrap();
-    let parts = vec![copy_part(left, "left again", 2), copy_part(right, "right again", 2)];
+    let parts = vec![copied(&fx, left, 2), copied(&fx, right, 2)];
     let copies = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
 
     let second = roll_up(&mut fx, copies.clone(), 3, "both halves again");
     let view = fx.view();
     let bref = fx.host.kernel.block_ref(second).unwrap();
     // The same block is copied a second time, in a later generation.
-    let parts = vec![copy_part(left, "left a third time", 3), part(vec![fx.at(view, 3), fx.at(view, 4)], "right a third time", 3)];
+    let parts = vec![copied(&fx, left, 3), part(vec![fx.at(view, 3), fx.at(view, 4)], "right a third time", 3)];
     let third = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
     assert_eq!(fx.block(third[0]).copied, vec![left]);
     assert_eq!(fx.block(copies[0]).copied, vec![left]);
@@ -972,14 +978,14 @@ fn a_chain_of_copies_drops_with_the_material_at_its_root() {
     let view = fx.view();
     let d = fx.carry_all();
     let bref = fx.host.kernel.block_ref(wrapped_left).unwrap();
-    let parts = vec![copy_part(left, "left, copied", 2)];
+    let parts = vec![copied(&fx, left, 2)];
     let first = fx.committed(view, vec![Op::Decompose { block: bref, parts }], d)[0];
 
     let wrapped_copy = roll_up(&mut fx, vec![first], 3, "the copy, rolled up");
     let view = fx.view();
     let d = fx.carry_all();
     let bref = fx.host.kernel.block_ref(wrapped_copy).unwrap();
-    let parts = vec![copy_part(first, "the copy, copied", 3)];
+    let parts = vec![copied(&fx, first, 3)];
     let second = fx.committed(view, vec![Op::Decompose { block: bref, parts }], d)[0];
 
     // Each hop records one edge, and the tail reaches the original's material only
@@ -1003,7 +1009,7 @@ fn a_chain_of_copies_drops_with_the_material_at_its_root() {
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.contains(&left), "the rewritten original drops");
-    assert!(invalidated.contains(&first), "the copy of the original drops with it");
+    assert!(invalidated.contains(&first), "the copy of the original is invalidated with it");
     assert!(invalidated.contains(&second), "the copy of the copy drops transitively");
     assert!(invalidated.contains(&wrapped_left), "the rollup that the first copy replaced drops");
     assert!(invalidated.contains(&wrapped_copy), "the rollup that the second copy replaced drops");
@@ -1015,19 +1021,21 @@ fn a_chain_of_copies_drops_with_the_material_at_its_root() {
     assert_eq!(fx.accounted(2).unwrap().cover, Some(other));
     assert_eq!(fx.accounted(3).unwrap().cover, Some(other));
 
-    // The reconciled state is one recovery can adopt: nothing names a dropped block.
+    // The reconciled state is one recovery can adopt: nothing live names a dropped
+    // block. The invalidated blocks stay in the table as tombstones, keeping the
+    // names in their own provenance resolvable.
     let recovered = Kernel::from_state(fx.host.kernel.state().clone()).expect("the reconciled chain loads");
-    assert_eq!(recovered.state().blocks.len(), 1);
+    assert_eq!(recovered.state().blocks.len(), 6, "nothing is deleted");
     assert!(recovered.state().blocks.contains_key(&other));
-    assert!(!recovered.state().blocks.contains_key(&second));
+    assert!(recovered.state().blocks[&second].is_invalidated(), "the chain's tail is a tombstone");
+    assert!(!recovered.state().blocks[&other].is_invalidated());
 }
 
-/// A copy declares provenance instead of consuming it, so the block it names is
-/// normally retired into the rollup the decomposition replaced — which is exactly why
-/// a read of the copy cannot go looking for a child it consumed. `covers` already
-/// follows copy edges (`transitive_sources`), so a read that answers with nothing is a
-/// depth `inspect` advertised and the read did not honour, and a `BehindSummary` search
-/// over the same block would match no text at all.
+/// A copy stands in for the block it copies, so a read of it is a read of that block at
+/// the same depth: one tier up of a copy is one tier up of its target, and the material
+/// `covers` reports is the material the read returns. The target is normally retired
+/// into the rollup the decomposition replaced, which is why the read cannot reach it as
+/// a consumed child; the copy edge itself is followed instead.
 #[test]
 fn a_copy_is_readable_as_the_material_it_names() {
     let mut fx = Fx::new(4);
@@ -1047,15 +1055,16 @@ fn a_copy_is_readable_as_the_material_it_names() {
     let view = fx.view();
     let d = fx.carry_all();
     let bref = fx.host.kernel.block_ref(wrapped).unwrap();
-    let parts = vec![copy_part(left, "left, copied", 2)];
+    let parts = vec![copied(&fx, left, 2)];
     let copy = fx.committed(view, vec![Op::Decompose { block: bref, parts }], d)[0];
     assert_eq!(fx.block(copy).copied, vec![left]);
     assert_eq!(fx.accounted(0).unwrap().cover, Some(copy));
 
-    // One tier up: the block the copy stands on, as one summary line, with its
-    // material reported as coverage.
+    // One tier up of a copy is one tier up of the block it copies: the copy edge is
+    // transparent, so the read reaches the copied material itself rather than
+    // summarising the block again.
     let one = retrieval::block(&fx.host.kernel, &fx.h, copy, Depth::OneTierUp).expect("the copy is active");
-    assert_eq!(one.text(), format!("{}: left half", left.0));
+    assert_eq!(one.text(), "message 1\nmessage 2");
     assert_eq!(one.covers, vec![fx.mid(0), fx.mid(1)]);
 
     // Full depth reaches the same material the copy's provenance names.
@@ -1068,10 +1077,10 @@ fn a_copy_is_readable_as_the_material_it_names() {
     let inspection = discovery::inspect(&fx.host.kernel, &fx.h, copy).expect("the copy is inspectable");
     assert_eq!(inspection.disclosure, discovery::Disclosure::Shown);
     assert_eq!(inspection.depths, vec![Depth::OneTierUp, Depth::Full]);
-    let hits = discovery::search(&fx.host.kernel, &fx.h, &Query::behind_summary(copy, "left half"))
+    let hits = discovery::search(&fx.host.kernel, &fx.h, &Query::behind_summary(copy, "message 1"))
         .expect("search runs");
     assert_eq!(hits.found.len(), 1, "the copy's material is behind its summary");
-    assert_eq!(hits.found[0].text, format!("{}: left half", left.0));
+    assert_eq!(hits.found[0].text, "message 1\nmessage 2");
 }
 
 #[test]
@@ -1179,4 +1188,361 @@ fn an_exclusion_that_would_strand_a_block_is_refused_and_publishes_nothing() {
     assert_eq!(fx.host.kernel.state(), &before);
     assert!(fx.host.kernel.state().excluded.is_empty());
     assert_eq!(fx.host.log.last_commit_rev(), Some(before.commit_rev));
+}
+
+/// Invalidation retires a block in place instead of deleting it, so a name that
+/// points at it stays resolvable. The representative case for finding R1: a block
+/// B′ whose own provenance is untouched and which copies or consumes nothing that
+/// was invalidated survives, while the block that produced the rewritten material
+/// and everything downstream of it becomes a tombstone.
+#[test]
+fn b_prime_survives_a_rewrite_that_invalidates_its_producer() {
+    let mut fx = Fx::new(6);
+    let producer = fold_all(&mut fx, 0, 1, "the producer", 1);
+    let b_prime = fold_all(&mut fx, 2, 3, "b prime", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let ops = vec![Op::Fold {
+        sources: Vec::new(),
+        children: vec![producer],
+        summary: "the producer, rolled up".to_string(),
+        tier: 2,
+    }];
+    let top = fx.committed(view, ops, d)[0];
+    assert_eq!(fx.status(producer), BlockStatus::Retired(Retirement::Consumed(top)));
+
+    // The producer's material changes. It is invalidated by its own provenance, and
+    // the rollup that consumed it is invalidated through the consumption edge.
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let (kept, invalidated) = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.contains(&producer), "the producer's own provenance changed");
+    assert!(invalidated.contains(&top), "the rollup consumed the invalidated producer");
+    assert_eq!(kept, vec![b_prime], "B′ depends on nothing that was invalidated");
+
+    // B′ is still live, still covers its own material, and is still addressable.
+    assert!(fx.block(b_prime).is_active());
+    assert_eq!(fx.accounted(2).unwrap().cover, Some(b_prime));
+    assert_eq!(fx.accounted(3).unwrap().cover, Some(b_prime));
+    assert!(fx.host.kernel.block_ref(b_prime).is_some(), "a live block keeps its reference");
+
+    // The invalidated pair is retired, not removed: nothing in the table vanished,
+    // and the recovery gate accepts the state with both tombstones in it.
+    assert_eq!(fx.host.kernel.state().blocks.len(), 3, "no block was deleted");
+    assert!(fx.block(producer).is_invalidated());
+    assert!(fx.block(top).is_invalidated());
+    assert!(fx.host.kernel.block_ref(producer).is_none(), "a tombstone is not addressable");
+    let recovered = Kernel::from_state(fx.host.kernel.state().clone()).expect("tombstones load");
+    assert_eq!(recovered.state().blocks.len(), 3);
+}
+
+/// Retiring rather than deleting is what makes an ordinary retired intermediate
+/// legal inside a live block's provenance: the child was consumed, not invalidated,
+/// and a surviving parent may keep naming it.
+#[test]
+fn a_live_block_may_name_a_retired_intermediate() {
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let right = fold_all(&mut fx, 2, 3, "right half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let ops = vec![Op::Fold {
+        sources: Vec::new(),
+        children: vec![left, right],
+        summary: "both halves".to_string(),
+        tier: 2,
+    }];
+    let rollup = fx.committed(view, ops, d)[0];
+
+    // A rewrite elsewhere leaves every source of both halves untouched.
+    fx.rewrite(4, "message five, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let invalidated = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.is_empty(), "nothing depended on the rewritten message yet");
+
+    assert!(fx.block(rollup).is_active());
+    assert_eq!(
+        fx.block(rollup).children,
+        vec![left, right],
+        "the live parent keeps naming the children it consumed"
+    );
+    assert_eq!(fx.status(left), BlockStatus::Retired(Retirement::Consumed(rollup)));
+    assert_eq!(fx.status(right), BlockStatus::Retired(Retirement::Consumed(rollup)));
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("retired intermediates are legal provenance");
+}
+
+/// The negative case for the same rule: a *live* block may not name an invalidated
+/// block. Invalidation cascades, so this state can only be forged, and the recovery
+/// gate must refuse it rather than adopt a live block whose provenance is a
+/// tombstone.
+#[test]
+fn recovery_refuses_a_live_block_that_names_an_invalidated_block() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let ops = vec![Op::Fold {
+        sources: Vec::new(),
+        children: vec![left],
+        summary: "left, rolled up".to_string(),
+        tier: 2,
+    }];
+    let rollup = fx.committed(view, ops, d)[0];
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("the accepted state loads");
+
+    let mut forged = fx.host.kernel.state().clone();
+    forged.blocks.get_mut(&left).expect("the child is in the table").status =
+        BlockStatus::Retired(Retirement::Invalidated);
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::DependsOnInvalidated { block, dependency })) => {
+            assert_eq!(block, rollup);
+            assert_eq!(dependency, left);
+        }
+        other => panic!("expected a dependency-on-invalidated refusal, got {other:?}"),
+    }
+}
+
+/// Invalidation cascades through `copied` and `consumed` edges only, and it reaches
+/// both kinds of dependent: the rollup the copy replaced, and the copy itself. A
+/// block with no such edge to the invalidated material survives untouched.
+#[test]
+fn a_copy_of_an_invalidated_block_is_invalidated() {
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let other = fold_all(&mut fx, 2, 3, "other half", 1);
+
+    let roll_up = |fx: &mut Fx, children: Vec<BlockId>, tier: u8, summary: &str| -> BlockId {
+        let view = fx.view();
+        let d = fx.carry_all();
+        let ops = vec![Op::Fold { sources: Vec::new(), children, summary: summary.to_string(), tier }];
+        fx.committed(view, ops, d)[0]
+    };
+
+    let wrapped_left = roll_up(&mut fx, vec![left], 2, "left, rolled up");
+    let view = fx.view();
+    let d = fx.carry_all();
+    let bref = fx.host.kernel.block_ref(wrapped_left).unwrap();
+    let left_copy = fx.committed(view, vec![Op::Decompose { block: bref, parts: vec![copied(&fx, left, 2)] }], d)[0];
+
+    let wrapped_other = roll_up(&mut fx, vec![other], 2, "other, rolled up");
+    let view = fx.view();
+    let d = fx.carry_all();
+    let bref = fx.host.kernel.block_ref(wrapped_other).unwrap();
+    let other_copy = fx.committed(view, vec![Op::Decompose { block: bref, parts: vec![copied(&fx, other, 2)] }], d)[0];
+
+    // The copied material changes: the original is invalid by provenance, the copy by
+    // its copy edge, and the rollup the copy replaced by its decomposed parts.
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let (kept, invalidated) = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.contains(&left));
+    assert!(invalidated.contains(&left_copy), "the copy is invalidated with what it copied");
+    assert!(invalidated.contains(&wrapped_left), "the rollup the copy replaced is invalidated with the part");
+    assert!(!invalidated.contains(&other), "the untouched original survives");
+    assert!(!invalidated.contains(&other_copy), "a copy of untouched material survives");
+    assert_eq!(kept, vec![other, wrapped_other, other_copy], "only the unaffected chain stays live");
+
+    assert!(fx.block(left_copy).is_invalidated());
+    assert!(fx.block(other_copy).is_active());
+    assert_eq!(fx.accounted(2).unwrap().cover, Some(other_copy));
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("the reconciled state loads");
+}
+
+/// A copy stands for the block it copies, so it has to reuse that block's summary
+/// text. Discarding a caller-supplied summary silently would be worse than refusing
+/// it, so the refusal is explicit.
+#[test]
+fn a_copy_must_reuse_the_summary_of_the_block_it_copies() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let ops = vec![Op::Fold {
+        sources: Vec::new(),
+        children: vec![left],
+        summary: "left, rolled up".to_string(),
+        tier: 2,
+    }];
+    let wrapped = fx.committed(view, ops, d)[0];
+
+    let view = fx.view();
+    let bref = fx.host.kernel.block_ref(wrapped).unwrap();
+    let parts = vec![copy_part(left, "a summary of its own", 2)];
+    let err = fx.submit(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all()).unwrap_err();
+    match fx.defect(err) {
+        Defect::CopySummaryDiffers { block, .. } => assert_eq!(block, left),
+        other => panic!("expected a copy-summary refusal, got {other:?}"),
+    }
+    // Nothing was allocated by the refused proposal.
+    assert_eq!(fx.host.kernel.state().blocks.len(), 2, "the rollup and the block it consumed");
+}
+
+/// Invalidity is durable: a second reconciliation reports the tombstones it already
+/// had as *already* invalidated, not as newly so, and never revives them.
+#[test]
+fn a_second_reconciliation_reports_nothing_newly_invalidated() {
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let other = fold_all(&mut fx, 2, 3, "other half", 1);
+
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let invalidated = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert_eq!(invalidated, vec![left], "the block over the rewritten message is newly invalid");
+
+    fx.rewrite(4, "message five, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs again");
+    let (kept, invalidated) = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(invalidated.is_empty(), "a tombstone is already invalid, not newly so");
+    assert_eq!(kept, vec![other], "the tombstone is not kept and not revived");
+    assert!(fx.block(left).is_invalidated());
+    assert!(fx.block(other).is_active());
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("the second pass loads");
+}
+
+/// The dependency rule is not limited to live blocks. A consumed child vouches for the
+/// block that consumed it, so if that block was invalidated the child cannot remain a
+/// valid retirement record: the same rewrite that invalidated the consumer would have
+/// invalidated the child. Only a forged state can hold this, and recovery refuses it.
+#[test]
+fn recovery_refuses_a_retired_block_that_names_an_invalidated_parent() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let rollup = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![left],
+            summary: "left, rolled up".to_string(),
+            tier: 2,
+        }],
+        d,
+    )[0];
+    assert_eq!(
+        fx.status(left),
+        BlockStatus::Retired(Retirement::Consumed(rollup)),
+        "the child records its consumer"
+    );
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("the accepted state loads");
+
+    let mut forged = fx.host.kernel.state().clone();
+    forged.blocks.get_mut(&rollup).expect("the consumer is in the table").status =
+        BlockStatus::Retired(Retirement::Invalidated);
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::DependsOnInvalidated { block, dependency })) => {
+            assert_eq!(block, left, "the consumer's invalidated name reaches the child");
+            assert_eq!(dependency, rollup);
+        }
+        other => panic!("expected a dependency-on-invalidated refusal, got {other:?}"),
+    }
+}
+
+/// A retired copy keeps its copy edge, so an invalidated copy target must be refused
+/// there too, even though the copy itself never renders again.
+#[test]
+fn recovery_refuses_a_retired_copy_that_names_an_invalidated_block() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let wrapped = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![left],
+            summary: "left, rolled up".to_string(),
+            tier: 2,
+        }],
+        d,
+    )[0];
+    let view = fx.view();
+    let d = fx.carry_all();
+    let copy = fx.committed(
+        view,
+        vec![Op::Decompose {
+            block: fx.host.kernel.block_ref(wrapped).expect("the rollup is active"),
+            parts: vec![copied(&fx, left, 2)],
+        }],
+        d,
+    )[0];
+    assert_eq!(fx.block(copy).copied, vec![left], "the copy names what it copies");
+
+    // Invalidate the copy target and every consumer of it, leaving the copy as the one
+    // surviving block that still names the tombstone.
+    let mut forged = fx.host.kernel.state().clone();
+    forged.blocks.get_mut(&left).expect("the copy target is in the table").status =
+        BlockStatus::Retired(Retirement::Invalidated);
+    forged.blocks.get_mut(&wrapped).expect("the rollup is in the table").status =
+        BlockStatus::Retired(Retirement::Invalidated);
+    forged.blocks.get_mut(&copy).expect("the copy is in the table").status =
+        BlockStatus::Retired(Retirement::Unfolded);
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::DependsOnInvalidated { block, dependency })) => {
+            assert_eq!(block, copy);
+            assert_eq!(dependency, left);
+        }
+        other => panic!("expected a dependency-on-invalidated refusal, got {other:?}"),
+    }
+}
+
+/// The control: ordinary retirement is not invalidity. A valid state that holds a
+/// tombstone elsewhere still loads with its retired intermediates intact — the child
+/// names the block that consumed it and that block is alive.
+#[test]
+fn recovery_accepts_retired_intermediates_whose_dependencies_are_valid() {
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let other = fold_all(&mut fx, 2, 3, "other half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let rollup = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![left],
+            summary: "left, rolled up".to_string(),
+            tier: 2,
+        }],
+        d,
+    )[0];
+
+    fx.rewrite(2, "message three, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    let invalidated = match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert_eq!(invalidated, vec![other], "only the rewritten block is invalidated");
+    assert_eq!(
+        fx.status(left),
+        BlockStatus::Retired(Retirement::Consumed(rollup)),
+        "the intermediate is still only retired"
+    );
+    assert!(!fx.block(left).is_invalidated());
+    Kernel::from_state(fx.host.kernel.state().clone())
+        .expect("a retirement whose consumer survives is legal provenance");
 }

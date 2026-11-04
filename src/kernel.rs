@@ -149,6 +149,13 @@ pub enum Retirement {
     /// parts together stand for the retired block; they are not children of it and
     /// do not consume anything, so each of them is a live block in its own right.
     Decomposed { into: Vec<BlockId> },
+    /// A rewrite invalidated the block: its own provenance changed, or a block it
+    /// copies or consumes was itself invalidated. The block is kept as a tombstone
+    /// rather than deleted, so names that point at it stay resolvable, and because
+    /// it keeps the epoch it was written in it can never be rendered, copied or
+    /// consumed again. Invalidity is durable: a tombstone is never revived, and a
+    /// later reconciliation reports it as already invalidated, not as newly so.
+    Invalidated,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +194,12 @@ pub struct Block {
 impl Block {
     pub fn is_active(&self) -> bool {
         matches!(self.status, BlockStatus::Active)
+    }
+
+    /// Whether a rewrite invalidated this block. A tombstone is kept so names that
+    /// point at it stay resolvable, but it is never live again.
+    pub fn is_invalidated(&self) -> bool {
+        matches!(self.status, BlockStatus::Retired(Retirement::Invalidated))
     }
 }
 
@@ -530,6 +543,16 @@ pub enum Defect {
     /// provenance does not contain the message. Dispositions may change retention or
     /// withdraw coverage; they may not invent it.
     FrontierCoverInvented { msg: MsgId, index: usize },
+    /// A copy part carried a summary of its own. A copy stands for the block it
+    /// copies, so it reuses that block's summary instead of re-summarising.
+    CopySummaryDiffers { op: usize, part: usize, block: BlockId },
+    /// A block that is not itself invalidated depends on an invalidated one: the
+    /// dependency is a child, a copy, the parent it was consumed by or a part that
+    /// replaced it. Invalidation cascades along exactly these edges, so no proposal and
+    /// no reconciliation can produce this shape; recovery refuses a durable state that
+    /// holds it. Ordinary retirement is not invalidity: a consumed, decomposed or
+    /// unfolded dependency stays legal at every position, live or retired.
+    DependsOnInvalidated { block: BlockId, dependency: BlockId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -598,7 +621,12 @@ pub enum Reconciliation {
     Reconciled {
         from: Epoch,
         to: Epoch,
+        /// Every block that survived, in id order. Tombstones are not kept: they are
+        /// still in the table, but they are no longer part of the live projection.
         kept: Vec<BlockId>,
+        /// Blocks this pass invalidated, in id order — not the tombstones a previous
+        /// pass already made. Invalidity is durable, so a second reconciliation of an
+        /// unrelated rewrite reports nothing here.
         invalidated: Vec<BlockId>,
         commit_rev: CommitRev,
     },
@@ -1242,7 +1270,11 @@ impl Kernel {
 
     /// Explicit rewrite reconciliation. A block survives only if every source
     /// still has the same identity, content, order token *and* group structure,
-    /// and every consumed block survives too. Otherwise it is invalidated.
+    /// and no block it copies, consumes or was replaced by was invalidated.
+    /// Otherwise the block is invalidated: retired in place as a tombstone, not
+    /// deleted, so a name that points at it stays resolvable. Invalidity is
+    /// durable — a tombstone is never revived, and a second pass reports it as
+    /// already invalidated rather than as newly so.
     pub fn reconcile(&mut self, history: &History) -> Reconciliation {
         let from = self.state.epoch;
         if history.epoch() <= from {
@@ -1252,15 +1284,20 @@ impl Kernel {
             });
         }
 
-        let mut dropped: BTreeSet<BlockId> = BTreeSet::new();
+        // Tombstones from earlier passes are already invalid. They stay invalid
+        // without being re-examined, and they are what makes a later pass close
+        // over copy and consumption edges that outlive the rewrite that caused them.
+        let tombstones: BTreeSet<BlockId> =
+            self.state.blocks.iter().filter(|(_, b)| b.is_invalidated()).map(|(id, _)| *id).collect();
+        let mut invalidated: BTreeSet<BlockId> = tombstones.clone();
         loop {
             let mut changed = false;
             for (id, block) in &self.state.blocks {
-                if dropped.contains(id) {
+                if invalidated.contains(id) {
                     continue;
                 }
-                if self.block_invalidated(block, history, &dropped) {
-                    dropped.insert(*id);
+                if self.block_invalidated(block, history, &invalidated) {
+                    invalidated.insert(*id);
                     changed = true;
                 }
             }
@@ -1269,13 +1306,23 @@ impl Kernel {
             }
         }
 
-        let kept: Vec<BlockId> = self.state.blocks.keys().copied().filter(|id| !dropped.contains(id)).collect();
+        let kept: Vec<BlockId> =
+            self.state.blocks.keys().copied().filter(|id| !invalidated.contains(id)).collect();
         for id in &kept {
             if let Some(b) = self.state.blocks.get_mut(id) {
                 b.epoch = history.epoch();
             }
         }
-        self.state.blocks.retain(|id, _| !dropped.contains(id));
+        // Invalidation retires, it does not delete. The tombstone keeps its identity,
+        // its provenance and the epoch it was written in, and that epoch is what makes
+        // it unaddressable: no reference in the new epoch can name it, and
+        // `ForeignDependency` refuses a copy that reaches for it.
+        for id in invalidated.difference(&tombstones) {
+            if let Some(b) = self.state.blocks.get_mut(id) {
+                b.status = BlockStatus::Retired(Retirement::Invalidated);
+                b.restored = false;
+            }
+        }
         self.state.views.clear();
         self.state.rendered.clear();
         // Retention/omission decisions follow surviving message identities; they
@@ -1290,7 +1337,7 @@ impl Kernel {
             };
             let mut next = prev;
             if let Some(block) = next.cover {
-                if dropped.contains(&block) || !self.state.blocks.contains_key(&block) {
+                if invalidated.contains(&block) || !self.state.blocks.contains_key(&block) {
                     next.cover = None;
                 }
             }
@@ -1310,35 +1357,36 @@ impl Kernel {
             from,
             to: history.epoch(),
             kept,
-            invalidated: dropped.into_iter().collect(),
+            invalidated: invalidated.difference(&tombstones).copied().collect(),
             commit_rev: self.state.commit_rev,
         }
     }
 
-    fn block_invalidated(&self, block: &Block, history: &History, dropped: &BTreeSet<BlockId>) -> bool {
+    fn block_invalidated(&self, block: &Block, history: &History, invalidated: &BTreeSet<BlockId>) -> bool {
         // Consumption is an edge with two ends. A block drops when a child it
         // consumed drops, and equally when the parent that consumed *it* drops: a
         // retired child names its consumer, and that name must not outlive the
         // block. Checking only downward would keep a retired child pointing at a
-        // parent this same pass removed, which `validate_provenance` refuses.
+        // parent this same pass invalidated, which `validate_provenance` refuses.
         if let BlockStatus::Retired(Retirement::Consumed(parent)) = &block.status {
-            if dropped.contains(parent) || !self.state.blocks.contains_key(parent) {
+            if invalidated.contains(parent) || !self.state.blocks.contains_key(parent) {
                 return true;
             }
         }
         // A decomposition is the same two-ended edge as consumption: the retired block
         // names the parts that replaced it, and that name must not outlive them.
         if let BlockStatus::Retired(Retirement::Decomposed { into }) = &block.status {
-            if into.iter().any(|part| dropped.contains(part) || !self.state.blocks.contains_key(part)) {
+            if into.iter().any(|part| invalidated.contains(part) || !self.state.blocks.contains_key(part)) {
                 return true;
             }
         }
-        if block.children.iter().any(|c| dropped.contains(c)) {
+        if block.children.iter().any(|c| invalidated.contains(c) || !self.state.blocks.contains_key(c)) {
             return true;
         }
-        // Copying declares provenance, so a copy drops with what it copied: keeping it
-        // would leave a block whose material no longer exists in this epoch.
-        if block.copied.iter().any(|c| dropped.contains(c) || !self.state.blocks.contains_key(c)) {
+        // Copying declares provenance, so a copy is invalidated with what it copied:
+        // keeping it would leave a block whose material is no longer valid in this
+        // epoch.
+        if block.copied.iter().any(|c| invalidated.contains(c) || !self.state.blocks.contains_key(c)) {
             return true;
         }
         let mut groups: BTreeSet<GroupId> = BTreeSet::new();
@@ -1566,8 +1614,13 @@ impl Kernel {
                 child_tier: copied_tier,
             }));
         }
-        let covered = self.covered_text(&self.transitive_sources(copied));
-        fold::check_summary(oi, &part.summary, &covered)?;
+        // A copy stands for the block it copies, so it reuses that block's summary
+        // rather than re-summarising its material. Allowing a different text would let
+        // the copy and its provenance drift apart while both stayed committed.
+        let copied_summary = self.state.blocks.get(&copied).map(|b| b.summary.clone()).unwrap_or_default();
+        if part.summary != copied_summary {
+            return Err(Fault::Defect(Defect::CopySummaryDiffers { op: oi, part: pi, block: copied }));
+        }
         Ok(PendingBlock {
             epoch: history.epoch(),
             tier: part.tier,
@@ -1598,17 +1651,6 @@ impl Kernel {
             }
         }
         false
-    }
-
-    /// The joined source text of a provenance set, in projection order.
-    fn covered_text(&self, sources: &BTreeSet<MsgId>) -> String {
-        let mut text: Vec<&str> = Vec::new();
-        for item in &self.state.binding.items {
-            if sources.contains(&item.id) {
-                text.push(item.content.as_str());
-            }
-        }
-        text.join("\n")
     }
 
     /// The view the proposal was prepared against must exist and belong to the
@@ -2164,6 +2206,29 @@ fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) 
 /// and a live block may not sit under a live parent — consumption is exactly what
 /// makes a child non-renderable.
 fn check_retirement_status(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
+    // Every block that is not itself a tombstone must stand on material that is still
+    // valid. A dependency that was invalidated means the rewrite that invalidated it
+    // would have invalidated this block too, along the same edge, so a state holding
+    // one is one no proposal and no reconciliation can produce. This is checked for
+    // retired blocks as well: an intermediate nobody can name any more still vouches
+    // for the block that consumed or split it.
+    //
+    // Ordinary retirement is *not* invalidity. A consumed, decomposed or unfolded
+    // dependency stays legal at every position; only a tombstone may not be named.
+    if !b.is_invalidated() {
+        let mut dependencies: Vec<BlockId> = b.children.iter().chain(b.copied.iter()).copied().collect();
+        match &b.status {
+            BlockStatus::Retired(Retirement::Consumed(parent)) => dependencies.push(*parent),
+            BlockStatus::Retired(Retirement::Decomposed { into }) => dependencies.extend(into.iter().copied()),
+            _ => {}
+        }
+        for dependency in dependencies {
+            if blocks.get(&dependency).map(|d| d.is_invalidated()).unwrap_or(false) {
+                return Err(Defect::DependsOnInvalidated { block: id, dependency });
+            }
+        }
+    }
+
     match &b.status {
         BlockStatus::Retired(Retirement::Consumed(parent)) => {
             let owns = blocks.get(parent).map(|p| p.children.contains(&id)).unwrap_or(false);
@@ -2199,8 +2264,13 @@ fn check_retirement_status(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Bl
             if b.children.iter().any(|c| blocks.get(c).map(|x| x.is_active()).unwrap_or(false)) {
                 return Err(Defect::ConflictingBlockOps(id));
             }
+            // A live block may name a retired intermediate — consuming, decomposing or
+            // unfolding a child leaves it resolvable, and that is ordinary provenance.
+            // An invalidated one was refused above, before the arm was chosen.
             Ok(())
         }
+        // A tombstone keeps its provenance and its epoch; it owes nothing else.
+        BlockStatus::Retired(Retirement::Invalidated) => Ok(()),
     }
 }
 

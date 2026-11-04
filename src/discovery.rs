@@ -253,6 +253,11 @@ pub struct BlockCounts {
     /// where the material went: a consumed block lives on inside one named parent,
     /// a decomposed block lives on inside the parts its own decomposition named.
     pub retired_decomposed: usize,
+    /// Blocks retired because a rewrite invalidated their provenance.
+    ///
+    /// They are kept as tombstones rather than deleted, so they still stand in the
+    /// block table, but they never render and nothing may copy or consume them.
+    pub retired_invalidated: usize,
 }
 
 /// The shape of the current projection and the block table (§8).
@@ -504,6 +509,7 @@ pub fn status(kernel: &Kernel, history: &History) -> Result<StructuralStatus, Er
             BlockStatus::Retired(Retirement::Unfolded) => blocks.retired_unfolded += 1,
             BlockStatus::Retired(Retirement::Consumed(_)) => blocks.retired_consumed += 1,
             BlockStatus::Retired(Retirement::Decomposed { .. }) => blocks.retired_decomposed += 1,
+            BlockStatus::Retired(Retirement::Invalidated) => blocks.retired_invalidated += 1,
         }
     }
     tiers.sort_unstable();
@@ -1606,7 +1612,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 2, "one summary and the message after it");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0 }
+            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0, retired_invalidated: 0 }
         );
         assert_eq!(reported.tiers, vec![(1, 1)]);
         let (store, incarnation) = k.identity();
@@ -1642,7 +1648,7 @@ mod tests {
         let reported = status(&k, &h).expect("status");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 0, hidden: 1, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0 }
+            BlockCounts { shown: 0, hidden: 1, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0, retired_invalidated: 0 }
         );
         assert_eq!(reported.projection_slots, 3, "the withdrawn block prints its messages verbatim");
         assert_eq!(reported.tiers, vec![(1, 1)], "a hidden block is still accepted structure");
@@ -1655,7 +1661,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 1, "everything sits inside the parent summary");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 1, retired_decomposed: 0 }
+            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 1, retired_decomposed: 0, retired_invalidated: 0 }
         );
         assert_eq!(reported.tiers, vec![(2, 1)], "the consumed child's rung is gone with it");
     }
@@ -1668,7 +1674,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 3, "unfolding brings the messages back");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 0, hidden: 0, retired_unfolded: 1, retired_consumed: 0, retired_decomposed: 0 }
+            BlockCounts { shown: 0, hidden: 0, retired_unfolded: 1, retired_consumed: 0, retired_decomposed: 0, retired_invalidated: 0 }
         );
         assert!(reported.tiers.is_empty());
     }
@@ -1710,7 +1716,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 2, "two summaries, no verbatim message");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 2, hidden: 0, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0 }
+            BlockCounts { shown: 2, hidden: 0, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0, retired_invalidated: 0 }
         );
         assert_eq!(reported.tiers, vec![(1, 1), (2, 1)], "rungs ascend, one block each");
     }

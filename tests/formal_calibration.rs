@@ -1,18 +1,23 @@
-//! Rust-side calibration for the v1 checkpoint of AcpFormal (acp-rust `feat/kernel-reversible-lifecycle` @ a981479).
-//! This is a historical baseline: the calibration target for v2 and later is the snapshot hashed in
-//! REPORT.md §*Executed Rust correspondence*, not this commit.
-//! Copy into acp-rust/tests/ and run `cargo test --test probes_calibration`.
+//! Rust-side calibration for the v1 checkpoint of AcpFormal: the exclusion,
+//! fold and retention shapes the v1 model described, measured against the
+//! kernel.
+//!
+//! Run: `cargo test --test formal_calibration`.
+//!
+//! This is the historical baseline. The calibration target for v2 and later is
+//! `formal_correspondence.rs`, which asserts the decomposition laws; these six
+//! cases stay because they still describe live kernel behaviour, not because
+//! they complete the v2 picture.
+//!
 //! Message n in AcpFormal is `message n+1` here.
 
 use acp_txn::history::History;
-use acp_txn::identity::{recover, RecoveryPoint};
-use acp_txn::journal::{Host, RecoverError};
+use acp_txn::journal::Host;
 use acp_txn::kernel::{OmitReason, 
-    AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RangeError,
-    RefError, Rendered, Retirement, View,
+    AcceptOutcome, Block, Disposition, Fault, FoldRange, Op, ProposalDef,
+    Rendered, View,
 };
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::{BlockId, Incarnation, MsgId, ProposalId, RollbackSeq, Seq, StoreId, ViewId};
+use acp_txn::{BlockId, MsgId, ProposalId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -32,10 +37,6 @@ fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> P
 
 fn carry_all(h: &History) -> Vec<Disposition> {
     h.items().iter().map(|m| Disposition::carry(m.id)).collect()
-}
-
-fn retain_all(h: &History) -> Vec<Disposition> {
-    h.items().iter().map(|m| Disposition::retain(m.id)).collect()
 }
 
 fn cover_with(h: &History, covered: &[MsgId]) -> Vec<Disposition> {
@@ -95,21 +96,8 @@ fn commit_action(host: &mut Host, h: &History, proposal: u64, op: Op) -> Result<
     host.kernel.accept(h, &p)
 }
 
-fn restore_op(host: &Host, block: BlockId) -> Op {
-    Op::Restore { block: host.kernel.block_ref(block).expect("live block") }
-}
-
 fn unfold_op(host: &Host, block: BlockId) -> Op {
     Op::Unfold { block: host.kernel.block_ref(block).expect("live block") }
-}
-
-fn refold_op(host: &Host, block: BlockId, summary: &str, tier: Option<u8>) -> Op {
-    Op::Refold { block: host.kernel.block_ref(block).expect("live block"), summary: summary.to_string(), tier }
-}
-
-fn restore(host: &mut Host, h: &History, proposal: u64, block: BlockId) -> Result<AcceptOutcome, Fault> {
-    let r = host.kernel.block_ref(block).expect("live block");
-    commit_action(host, h, proposal, Op::Restore { block: r })
 }
 
 fn unfold(host: &mut Host, h: &History, proposal: u64, block: BlockId) -> Result<AcceptOutcome, Fault> {
@@ -117,20 +105,8 @@ fn unfold(host: &mut Host, h: &History, proposal: u64, block: BlockId) -> Result
     commit_action(host, h, proposal, Op::Unfold { block: r })
 }
 
-fn refold(host: &mut Host, h: &History, proposal: u64, block: BlockId, summary: &str, tier: Option<u8>) -> Result<AcceptOutcome, Fault> {
-    let r = host.kernel.block_ref(block).expect("live block");
-    commit_action(host, h, proposal, Op::Refold { block: r, summary: summary.to_string(), tier })
-}
-
 fn block_of(host: &Host, id: BlockId) -> Block {
     host.kernel.state().blocks.get(&id).expect("block").clone()
-}
-
-fn covers_of(host: &Host, block: BlockId) -> Vec<MsgId> {
-    let mut out: Vec<MsgId> =
-        host.kernel.state().accounting.iter().filter(|(_, a)| a.cover == Some(block)).map(|(m, _)| *m).collect();
-    out.sort();
-    out
 }
 
 fn text(host: &Host, h: &History) -> String {
@@ -144,18 +120,6 @@ fn text(host: &Host, h: &History) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn summaries(host: &Host, h: &History) -> Vec<BlockId> {
-    host.kernel
-        .render(h)
-        .expect("legal projection")
-        .iter()
-        .filter_map(|r| match r {
-            Rendered::Summary { block, .. } => Some(*block),
-            Rendered::Message { .. } => None,
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------

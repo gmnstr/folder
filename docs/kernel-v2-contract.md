@@ -285,9 +285,10 @@ edge, and (c) the redistribution below.
 * **Provenance closure includes copies.** `Block.copied` participates in
   `transitive_sources` (so `CoverNotInBlock`, `TierBelowChild`, retrieval,
   discovery provenance and reconciliation all see copied material), in
-  `check_acyclic`, and in `check_block_shape`. A copy therefore drops when what it
-  copied drops, and a strict exclusion inside a copied block's provenance stops
-  that block rendering, exactly as for a folded provenance.
+  `check_acyclic`, and in `check_block_shape`. A copy is therefore invalidated when
+  what it copied is invalidated (§9), and a strict exclusion inside a copied
+  block's provenance stops that block rendering, exactly as for a folded
+  provenance.
 
 ### D12 — Provenance order is not a position; the emission slot is
 
@@ -610,13 +611,13 @@ incarnation fence. Still open there: pinning default (item 1), tool structure
 the capability), budget acceptance (5, now host policy in `budget`), persistence
 boundary (6), summary trust (8, unchanged by D9).
 
-Suite: 37 lib + 67 conformance + 30 lifecycle + 12 findings + 29 slice + 50 store +
-2 process-abort + 1 tail-memory + 4 projection-cost = 232 tests, plus one `compile_fail`
-doctest guarding
-`identity::adopt`, so `cargo test` reports 233 runs. Historical mutation evidence
-for revision `837bca2` records 115/115 mutants killed (`mutants.sh`,
-evidence in `MUTATION-EVIDENCE.log`) — 64 kernel mutants, 48 file-backed-store mutants and
-three adapter mutants driven through `demo/codex-live/checks/lifecycle.ts`.
+Suite: the library's unit tests plus the integration suites in `tests/`, with one
+`compile_fail` doctest guarding
+`identity::adopt`. Counts are not recorded here — they drift with every change, so
+read them from the run. Historical mutation evidence
+for revision `837bca2` records no surviving mutant (`mutants.sh`,
+evidence in `MUTATION-EVIDENCE.log`); the tables in `README.md` name each disabled guard
+and the tests that catch it.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
 `366c7fe` and passes here.
 `cargo run --bin acp-lifecycle-demo` prints the lifecycle end to end
@@ -861,18 +862,18 @@ parent created later in the same commit; `copied` edges point to blocks that
 already existed when the part was resolved; `Decomposed { into }` edges point to
 parts created in the same commit. Nothing points backwards into the future of a
 chain, and `check_acyclic` walks `children ∪ copied`. Recovery's invalidation is a
-monotone least fixpoint over those edges, so it terminates and can only drop the
-copies, parts and parents of a dropped block — never an unrelated one.
+monotone least fixpoint over those edges, so it terminates and can only invalidate
+the copies, parts and parents of an invalidated block — never an unrelated one.
 `reconciliation_drops_copies_with_what_they_copied` loads such a state through
 `Kernel::from_state` and reconciles it, and
 `a_chain_of_copies_drops_with_the_material_at_its_root` builds a two-edge copy
 chain — each hop copies the block the previous hop produced, so the tail reaches
 the root's material only through the middle — and shows that rewriting the root
-drops both copies, both rollups that the parts replaced, and nothing else.
+invalidates both copies, both rollups that the parts replaced, and nothing else.
 
 ### 8.4 Tests
 
-`tests/frontier.rs` (29 tests) covers the decisions directly: redistribution with
+`tests/frontier.rs` covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
 intersections, withdrawal, refusal to invent or move coverage, empty-frontier
 equivalence with `Op::Unfold` (status, accounting, projection, revisions),
@@ -958,9 +959,98 @@ part whose only source is a message the replaced block never covered: the plan i
 refused with `Fault::Defect(Defect::UncoveredBlock { index })` for that part's
 index, no block or id is allocated and the replaced block stays active, while the
 same plan shape with a non-empty intersection commits. On the formal side,
-`docs/evidence/acp-formal-2026-11-03/rust-probes/probes_decompose.rs`
+`tests/formal_correspondence.rs`
 `empty_intersection_is_refused_and_nonempty_is_accepted` measures the same pair
 against the Lean statement `Acp.no_decomposes_of_uncovered`, and
 `part_claimed_by_neither_redistribution_nor_a_consumed_child_is_refused` isolates
 the unclaimed part behind withdrawn dispositions (its D17), the legal twin being
 D16 `child_consuming_part_may_take_nothing_from_redistribution`.
+
+## 9. Invalidation retires, it does not delete (step 2 record)
+
+Reconciliation used to remove invalid blocks from `state.blocks`. Every name that
+pointed at a removed block then had to be dropped as well — a `children` entry, a
+`copied` edge, a part in a `Decomposed { into }` record, and finally the block that
+held that name — so a rewrite that touched one producer could cascade through
+blocks whose own provenance had never changed. Deleting also made "this block was
+invalidated" indistinguishable from "this block never existed", which is precisely
+the difference a caller needs in order to tell over-invalidation from ordinary
+retirement.
+
+`Retirement::Invalidated` closes that. A block whose provenance a rewrite
+invalidates is **retired in place**: it keeps its id, its sources, its children,
+its copies and the epoch it was written in, and only its status changes.
+
+* **What invalidates.** A block is invalidated when its own provenance changed — a
+  source that moved, left the history or changed group, or a group whose rewired
+  membership no longer matches the block's declared sources — or when a block it
+  `children`s, `copied`s, `consumes` or was replaced by (`Decomposed { into }`) is
+  itself invalidated. The relation is the same six-arm closure the formal model
+  states as `Acp.Invalid` (`docs/evidence/acp-formal-2026-11-03/AcpFormal/Reconcile.lean`),
+  and it is computed as a least fixpoint, so a block is invalidated only through a
+  chain that actually reaches changed material.
+* **Invalidity is durable.** A tombstone is never revived and never re-examined. It
+  is seeded into the fixpoint, so a later pass still closes over copy and
+  consumption edges that outlive the rewrite that originally caused them.
+* **`invalidated` means newly invalidated.** `Reconciliation::Reconciled.invalidated`
+  reports the blocks *this pass* retired, not the tombstones earlier passes made;
+  `kept` lists every surviving block and excludes tombstones, which are still in
+  the table but are no longer part of the live projection. A second reconciliation
+  of an unrelated rewrite therefore reports `invalidated: []` — a change from the
+  earlier semantics, where the field named every block removed in that pass. Both
+  facts are pinned by `tests/frontier.rs`
+  `a_second_reconciliation_reports_nothing_newly_invalidated`.
+* **A tombstone keeps its epoch, and that is the guard.** It is written in the epoch
+  it was accepted in and reconciliation does not re-stamp it, so every reference
+  into the new epoch fails with `RefError::WrongEpoch`, `RefError::RetiredBlock` or
+  `ProjectionError::CoverOnRetiredBlock`, and `resolve_part` refuses a copy that
+  reaches for it with `Defect::ForeignDependency`. Nothing renders it, nothing
+  covers it, nothing copies or consumes it — without a separate "invalid" check on
+  each route.
+* **No surviving block stands on an invalidated one.** Recovery accepts an
+  ordinary retired dependency — a child this block consumed, split or unfolded, or
+  the parent that consumed it, which never implied invalidity — but refuses *any*
+  block that is not itself a tombstone when it names an invalidated block among its
+  `children`, its `copied` target, the parent it was consumed by or a part that
+  replaced it, with `Defect::DependsOnInvalidated { block, dependency }`. The rule
+  is checked for retired blocks as well as live ones: an intermediate still vouches
+  for the block that consumed it. That is the one load rule
+  deletion used to enforce by absence, and it is what keeps "a surviving block's
+  dependencies survive" from the formal locality statements
+  (`Acp.not_invalid_copied`, `Acp.reconciled_consumed_parent_live`) true of the
+  state a host loads.
+* **Locality is over the surviving state.** A block survives exactly when it is not
+  invalidated: `b_prime_survives_a_rewrite_that_invalidates_its_producer` builds a
+  block whose own sources are untouched and whose producer is invalidated, and shows
+  it stays live while both the producer and the rollup that consumed it become
+  tombstones — the R1 shape, stated from the semantics because the original review
+  findings are not in the tree.
+* **A copy reuses the summary of the block it copies.** A copy stands for that block
+  and nothing else, so `Op::Decompose` with `copy_of` requires the part's summary to
+  equal the copied block's summary; a different text is refused with
+  `Defect::CopySummaryDiffers` rather than silently ignored. Reads follow the copy
+  edge transparently: `retrieval::block(copy, Depth::OneTierUp)` returns exactly
+  what `retrieval::block(target, Depth::OneTierUp)` returns
+  (`tests/frontier.rs` `a_copy_is_readable_as_the_material_it_names`,
+  `a_copy_must_reuse_the_summary_of_the_block_it_copies`).
+
+### 9.1 Store format
+
+`Retirement` gained a fourth tag: `0 = Unfolded`, `1 = Consumed`, `2 = Decomposed`,
+`3 = Invalidated`. Nothing else in the payload changed, so the per-frame kind
+(`KIND_PAYLOAD_V2`) is unchanged and older frames decode exactly as before; a store
+written by an earlier build simply never contains a tombstone because it could not
+produce one.
+
+### 9.2 Tests
+
+`tests/frontier.rs` covers the shape directly: B′ surviving an invalidated producer,
+a live block naming a retired intermediate, recovery refusing a live block, a
+retired block and a retired copy that each name a tombstone, recovery accepting a
+retired intermediate whose consumer survives (the control), a copy of an
+invalidated block being invalidated while the
+unaffected chain stays live (control and cascade in one case), a copy refusing a
+summary of its own, and a second pass reporting nothing newly invalidated.
+`tests/exclusion_state_machine.rs` now samples `Op::Decompose` alongside folds,
+ranges, block actions and rewrites, and carries a copy edge in its provenance walk,
+so the exclusion invariant is enforced through decomposed states too.

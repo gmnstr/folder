@@ -1858,13 +1858,13 @@ fn an_invalidating_rewrite_of_a_consumer_drops_the_retired_child_and_recovers() 
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert_eq!(durable, Some(commit_rev));
-    assert!(host.kernel.state().blocks.is_empty());
+    assert!(host.kernel.state().blocks.values().all(|b| b.is_invalidated()), "both are retired in place");
     assert!(host.kernel.state().validate_provenance().is_ok(), "the written state must be one recovery accepts");
 
     drop(host);
     let mut host = open(&path, &h, 2).expect("the rewritten state recovers");
     assert_eq!(host.kernel.state().commit_rev, commit_rev);
-    assert!(host.kernel.state().blocks.is_empty());
+    assert!(host.kernel.state().blocks.values().all(|b| b.is_invalidated()));
 
     // Explicit re-projection: the surviving messages are restated as retained.
     let view = host.kernel.issue_view(&h).expect("view");
@@ -1881,8 +1881,13 @@ fn an_invalidating_rewrite_of_a_consumer_drops_the_retired_child_and_recovers() 
     // And normal work continues on top of the repaired accounting.
     let again = fold_once(&mut host, &h, 4, 0, 1, "the corrected span");
     let recovered = open(&path, &h, 3).expect("recover after re-projection");
-    assert_eq!(recovered.kernel.state().blocks.len(), 1);
-    assert!(recovered.kernel.state().blocks.contains_key(&again));
+    assert_eq!(recovered.kernel.state().blocks.len(), 3, "two tombstones and the new block");
+    assert!(recovered.kernel.state().blocks[&again].is_active());
+    assert_eq!(
+        recovered.kernel.state().blocks.values().filter(|b| b.is_invalidated()).count(),
+        2,
+        "the invalidated pair is still there, retired"
+    );
     assert_eq!(recovered.kernel.state().accounting.len(), h.items().len());
 }
 

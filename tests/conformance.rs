@@ -624,7 +624,10 @@ fn changed_content_under_an_unchanged_identity_invalidates_the_block() {
     let Reconciliation::Reconciled { kept, invalidated, .. } = k.reconcile(&h) else { panic!() };
     assert!(kept.is_empty());
     assert_eq!(invalidated, vec![block]);
-    assert!(k.state().blocks.is_empty(), "raw id equality must not preserve dependent state");
+    assert!(
+        k.state().blocks.values().all(|b| b.is_invalidated()),
+        "raw id equality must not preserve dependent state"
+    );
 }
 
 #[test]
@@ -673,7 +676,10 @@ fn invalidating_a_consuming_parent_drops_the_retired_child_that_names_it() {
         kept.is_empty(),
         "the child cannot outlive the parent that consumed it: it is retired under a block that is gone"
     );
-    assert!(k.state().blocks.is_empty(), "no block survives a rewrite that invalidates the only parent");
+    assert!(
+        k.state().blocks.values().all(|b| b.is_invalidated()),
+        "no block stays live after a rewrite that invalidates the only parent"
+    );
     assert!(
         k.state().validate_provenance().is_ok(),
         "reconciliation must never leave a state the recovery path would refuse: {:?}",
@@ -1000,7 +1006,10 @@ fn aba_rewrite_back_to_identical_bytes_resurrects_nothing() {
 
     let v2 = k.issue_view(&h).unwrap();
     assert_ne!(v2, v1, "view ids are never handed out twice within a state");
-    assert_eq!(k.state().blocks.len(), 0, "the invalidated block was not revived");
+    assert!(
+        k.state().blocks.values().all(|b| b.is_invalidated()),
+        "the invalidated block stays as a tombstone but was not revived"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,7 +1571,10 @@ fn a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap() {
     // point — a stale claim of coverage would be worse than an error.
     assert_eq!(host.kernel.projection(), Err(ProjectionError::Unaccounted(MsgId(1))));
     let st = host.kernel.state();
-    assert!(st.blocks.is_empty(), "the invalidated block is dropped");
+    assert!(
+        st.blocks.values().all(|b| b.is_invalidated()),
+        "the invalidated block is retired, not dropped"
+    );
     assert_eq!(st.accounting.get(&MsgId(1)).and_then(|a| a.cover), None);
     assert_eq!(st.accounting.get(&MsgId(3)).map(|a| a.retain), Some(true), "unaffected retention survives");
 }
@@ -1593,9 +1605,10 @@ fn an_all_retain_reprojection_after_reconciliation_is_a_commit() {
     assert!(matches!(outcome, AcceptOutcome::Committed { .. }));
     assert_eq!(host.kernel.state().accounting.values().filter(|a| a.cover.is_some()).count(), 12);
 
-    // A rewrite to five rows breaks every source binding, so reconcile drops the
-    // block; coverage was the only accounting those rows had, so the map empties
-    // while the commit revisions stand.
+    // A rewrite to five rows breaks every source binding, so reconcile invalidates
+    // the block; coverage was the only accounting those rows had, so the map empties
+    // while the commit revisions stand. The block itself is retired in place rather
+    // than deleted.
     let authored: Vec<Authored> = h.items()[..5].iter().map(Authored::carry).collect();
     h.rewrite(&authored).unwrap();
     host.history = h.clone();
@@ -1608,7 +1621,10 @@ fn an_all_retain_reprojection_after_reconciliation_is_a_commit() {
         before_reconcile.0 + 1,
         "reconciliation itself is exactly one commit, no more"
     );
-    assert!(reconciled.blocks.is_empty(), "every invalidated block is dropped");
+    assert!(
+        reconciled.blocks.values().all(|b| b.is_invalidated()),
+        "every invalidated block is a tombstone, not a dropped id"
+    );
     assert!(reconciled.accounting.is_empty(), "coverage was the only accounting");
     assert_eq!(
         host.kernel.projection(),

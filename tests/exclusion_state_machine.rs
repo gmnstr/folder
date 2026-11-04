@@ -15,7 +15,11 @@
 //! Also checked after generated transitions (which must render): the structural exclusion
 //! invariant (AcpFormal `safe_preserved`), with the generator respecting that theorem's
 //! hypotheses (no new block whose transitive provenance meets E, no explicit retain of an
-//! excluded message; unfold is unrestricted).
+//! excluded message; unfold is unrestricted). Transitions cover folds, explicit ranges,
+//! block actions, rewrites with their reconciliation, and frontier decompositions — a
+//! rollup split into copy parts, each reusing the summary of the block it copies, which
+//! is the frontier shape D11–D12 accept. Rewrites are followed by the repair proposal a
+//! host owes after reconciliation, so the machine keeps stepping in renderable states.
 //!
 //! Dependency-free (xorshift PRNG). Run
 //! `cargo test --release --test exclusion_state_machine -- --nocapture`.
@@ -25,7 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
-use acp_txn::kernel::{AcceptOutcome, Accounted, Disposition, FoldRange, OmitReason, Op, ProposalDef, Rendered};
+use acp_txn::kernel::{
+    AcceptOutcome, Accounted, Disposition, FoldRange, FrontierPart, OmitReason, Op, ProposalDef, Rendered,
+};
 use acp_txn::{BlockId, MsgId, ProposalId};
 
 struct Rng(u64);
@@ -98,6 +104,7 @@ impl Sm {
             if let Some(bl) = self.host.kernel.state().blocks.get(&x) {
                 out.extend(bl.sources.iter().map(|s| s.id));
                 stack.extend(bl.children.iter().copied());
+                stack.extend(bl.copied.iter().copied());
             }
         }
         out
@@ -195,7 +202,64 @@ impl Sm {
         }
     }
 
+    /// Fold whole blocks into a rollup whose provenance is exactly its children.
+    /// This is the shape a caller-directed decomposition splits again: one copy part
+    /// per child stands for exactly the material that child stood for. Without a
+    /// block of this shape the decomposition transition would never have a target,
+    /// because a fold over messages also records those messages as its own sources.
+    fn gen_rollup(&mut self, rng: &mut Rng) {
+        let mut pool: Vec<BlockId> = Vec::new();
+        for blk in self.active_blocks() {
+            let p = self.prov(blk);
+            if p.is_empty() || p.iter().any(|m| self.excluded.contains(m)) {
+                continue;
+            }
+            pool.push(blk);
+        }
+        if pool.is_empty() {
+            return;
+        }
+        let want = 1 + rng.below(pool.len().min(3));
+        let mut children: Vec<BlockId> = Vec::new();
+        for _ in 0..want {
+            if pool.is_empty() {
+                break;
+            }
+            let i = rng.below(pool.len());
+            children.push(pool.swap_remove(i));
+        }
+        // A child's material may not also be another child's: the parts a later
+        // decomposition builds would otherwise intersect.
+        let mut seen: BTreeSet<MsgId> = BTreeSet::new();
+        children.retain(|c| {
+            let p = self.prov(*c);
+            if p.iter().any(|m| seen.contains(m)) {
+                return false;
+            }
+            seen.extend(p);
+            true
+        });
+        if children.is_empty() {
+            return;
+        }
+        let tier = children
+            .iter()
+            .map(|c| self.host.kernel.state().blocks[c].tier.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        let summary = format!("P{}", self.next_proposal);
+        let label = format!("rollup children={children:?}");
+        let op = Op::Fold { sources: Vec::new(), children: children.clone(), summary, tier };
+        if self.submit(label, vec![op], self.carry_except(&BTreeMap::new())).is_ok() {
+            self.bump("fold");
+        }
+    }
+
     fn gen_fold(&mut self, rng: &mut Rng) {
+        if rng.chance(35) {
+            self.gen_rollup(rng);
+            return;
+        }
         let ids = self.ids();
         let free: Vec<usize> = (0..ids.len())
             .filter(|&i| self.accepted(ids[i]).cover.is_none() && !self.excluded.contains(&ids[i]))
@@ -295,6 +359,81 @@ impl Sm {
         let label = format!("{k} {blk:?}");
         if self.submit(label, vec![op], self.carry_except(&BTreeMap::new())).is_ok() {
             self.bump(k);
+        }
+    }
+
+    /// Replace a rollup with a caller-directed frontier. Every part copies one of the
+    /// rollup's children, so each part stands for exactly the material that child
+    /// stood for: the messages that render, and the material each summary stands on,
+    /// are unchanged by the commit even though the block ids are new.
+    fn gen_decompose(&mut self, rng: &mut Rng) {
+        let candidates: Vec<BlockId> = self
+            .active_blocks()
+            .into_iter()
+            .filter(|b| {
+                let bl = &self.host.kernel.state().blocks[b];
+                bl.sources.is_empty() && !bl.children.is_empty()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let target = candidates[rng.below(candidates.len())];
+        // Every part must inherit at least one message the target currently covers:
+        // a part nothing claims would lose material and is refused as an uncovered
+        // block. Children whose material the target does not cover are left out.
+        let covered: BTreeSet<MsgId> = self
+            .ids()
+            .into_iter()
+            .filter(|m| self.accepted(*m).cover == Some(target))
+            .collect();
+        let mut children: Vec<BlockId> = Vec::new();
+        let mut seen: BTreeSet<MsgId> = BTreeSet::new();
+        for c in self.host.kernel.state().blocks[&target].children.clone() {
+            let p = self.prov(c);
+            if p.is_empty() || !p.iter().any(|m| covered.contains(m)) {
+                continue;
+            }
+            if p.iter().any(|m| seen.contains(m)) {
+                continue;
+            }
+            seen.extend(p);
+            children.push(c);
+        }
+        if children.is_empty() {
+            return;
+        }
+        // A part that copies material the projection excludes would put excluded
+        // provenance into a rendered block, which the invariant forbids.
+        for c in &children {
+            if self.prov(*c).iter().any(|m| self.excluded.contains(m)) {
+                return;
+            }
+        }
+        let Some(r) = self.host.kernel.block_ref(target) else { return };
+        let mut parts = Vec::new();
+        for c in &children {
+            let child = self.host.kernel.state().blocks[c].clone();
+            let tier = child.tier.saturating_add(1);
+            // A copy reuses the summary of the block it copies; inventing one is a
+            // refusal, not a silent replacement.
+            parts.push(FrontierPart {
+                sources: Vec::new(),
+                children: Vec::new(),
+                copy_of: Some(*c),
+                summary: child.summary.clone(),
+                tier,
+            });
+        }
+        // Coverage already held by the target is redistributed by the decomposition
+        // itself, into the part whose provenance contains each message; dispositions
+        // that named a part by hand would claim another part's material.
+        let label = format!("decompose {target:?} into {} parts", parts.len());
+        if self
+            .submit(label, vec![Op::Decompose { block: r, parts }], self.carry_except(&BTreeMap::new()))
+            .is_ok()
+        {
+            self.bump("decompose");
         }
     }
 
@@ -415,11 +554,12 @@ fn run(seed: u64, steps: usize) -> Result<BTreeMap<&'static str, u64>, Failure> 
     for _ in 0..steps {
         match rng.below(100) {
             0..=7 => sm.gen_append(),
-            8..=24 => sm.gen_disposition(&mut rng),
-            25..=44 => sm.gen_fold(&mut rng),
-            45..=64 => sm.gen_range(&mut rng),
-            65..=79 => sm.gen_block_action(&mut rng),
-            80..=85 => if let Err(what) = sm.gen_rewrite(&mut rng) {
+            8..=22 => sm.gen_disposition(&mut rng),
+            23..=42 => sm.gen_fold(&mut rng),
+            43..=58 => sm.gen_range(&mut rng),
+            59..=72 => sm.gen_block_action(&mut rng),
+            73..=80 => sm.gen_decompose(&mut rng),
+            81..=87 => if let Err(what) = sm.gen_rewrite(&mut rng) {
                 return Err(Failure { seed, what: format!("rewrite: {what}"), trace: sm.trace });
             },
             _ => {
@@ -458,7 +598,15 @@ fn excludep_is_accepted_and_matches_the_model() {
     }
     println!("SM seeds={seeds} steps={steps} totals={totals:?}");
     if seeds >= 3000 && steps >= 80 {
-        for key in ["renderable-steps", "establish-committed", "establish-noop", "establish-with-unfolds", "establish-multi-unfold", "rewrite"] {
+        for key in [
+            "renderable-steps",
+            "establish-committed",
+            "establish-noop",
+            "establish-with-unfolds",
+            "establish-multi-unfold",
+            "decompose",
+            "rewrite",
+        ] {
             assert!(totals.get(key).copied().unwrap_or(0) > 0, "missing generated coverage: {key}");
         }
     }

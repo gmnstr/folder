@@ -767,6 +767,7 @@ fn write_retirement(writer: &mut Writer, value: &Retirement) {
             writer.tag(2);
             write_list(writer, into, write_block_id);
         }
+        Retirement::Invalidated => writer.tag(3),
     }
 }
 
@@ -776,6 +777,7 @@ fn read_retirement(reader: &mut Reader<'_>) -> Result<Retirement, CodecError> {
         0 => Ok(Retirement::Unfolded),
         1 => Ok(Retirement::Consumed(read_block_id(reader)?)),
         2 => Ok(Retirement::Decomposed { into: read_list(reader, read_block_id)? }),
+        3 => Ok(Retirement::Invalidated),
         other => Err(CodecError::InvalidTag { at, tag: other }),
     }
 }

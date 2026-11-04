@@ -14,9 +14,10 @@
 //! One tier up is the useful default: the material the summary replaced, with any
 //! nested summaries left folded. A nested block is normally one this consumed, because
 //! the kernel retires a child into its parent rather than keeping two live summaries
-//! over one span; a block reached through `copy_of` is the exception — it is retired
-//! into the rollup the decomposition replaced and never into the copy — so copy edges
-//! are followed without that test.
+//! over one span. A block reached through `copy_of` is the exception — it is retired
+//! into the rollup the decomposition replaced and never into the copy — and because a
+//! copy stands in for its target rather than for a summary of it, its edge is read
+//! transparently: one tier up of a copy is one tier up of the block it copies.
 
 use crate::history::History;
 use crate::kernel::{Kernel, RenderView};
@@ -27,8 +28,8 @@ use crate::{BlockId, MsgId, Seq};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
     /// The block's own material: direct messages verbatim, nested blocks — live or
-    /// consumed by this parent, or named by a `copy_of` edge — as one summary line
-    /// each.
+    /// consumed by this parent — as one summary line each. A `copy_of` edge is
+    /// transparent: the copy's tier is the copied block's tier, read the same way.
     OneTierUp,
     /// Every message the block stands for, recursively.
     Full,
@@ -93,6 +94,9 @@ fn nested(child: &Block, parent: BlockId) -> bool {
         // parent: its material now stands in those parts, so it is not part of any
         // parent's material.
         BlockStatus::Retired(Retirement::Decomposed { .. }) => false,
+        // An invalidated block stands for material a rewrite has since changed. It is
+        // a tombstone, not provenance: nothing may present its text.
+        BlockStatus::Retired(Retirement::Invalidated) => false,
     }
 }
 
@@ -110,8 +114,9 @@ fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, Strin
             Depth::OneTierUp => {
                 // A child summary with no binding position (its material is no
                 // longer bound — a state only reachable through `from_state`, since
-                // reconciliation drops such blocks) still carries material, so it is
-                // rendered after positioned material instead of aborting the read.
+                // reconciliation invalidates such blocks) still carries material, so
+                // it is rendered after positioned material instead of aborting the
+                // read.
                 let anchor = kernel.block_anchor(*child).unwrap_or(Seq(u64::MAX));
                 let line = format!("{}: {}", child_block.id.0, child_block.summary);
                 lines.push((anchor, line));
@@ -127,24 +132,12 @@ fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, Strin
     // A copy edge is provenance, not consumption: the copied block was already
     // retired into the rollup this decomposition replaced (or into something else
     // entirely), so `nested` cannot gate it — checked there, a copy would disclose
-    // nothing at all. Its material belongs to this block's one tier just as a consumed
-    // child's does, so it is read the same way, one summary line up and recursively at
-    // full depth.
+    // nothing at all. The copy stands in for its target exactly, so the read continues
+    // at the *same* depth: one tier up of a copy is one tier up of the block it copies,
+    // and a full read of the copy is a full read of that block.
     for copied in &b.copied {
         let Some(copied_block) = kernel.state().blocks.get(copied) else { continue };
-        match depth {
-            Depth::OneTierUp => {
-                let anchor = kernel.block_anchor(*copied).unwrap_or(Seq(u64::MAX));
-                let line = format!("{}: {}", copied_block.id.0, copied_block.summary);
-                lines.push((anchor, line));
-                for msg in kernel.transitive_sources(*copied) {
-                    covers.push(msg);
-                }
-            }
-            Depth::Full => {
-                collect(kernel, copied_block, depth, lines, covers);
-            }
-        }
+        collect(kernel, copied_block, depth, lines, covers);
     }
 }
 
