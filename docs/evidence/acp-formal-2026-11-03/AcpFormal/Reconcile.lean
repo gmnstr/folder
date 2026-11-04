@@ -511,7 +511,10 @@ theorem decompose_copy_blocks (S : State) (b : Nat) (parts : List FrontierPart) 
 member without declaring sources or children of its own drops exactly when that
 member drops; a part that declares sources is additionally exposed to rewrites of
 those sources.  The kernel refuses the second shape (`CopyWithSources`), and that
-is the shape for which the law fails — see `copy_with_sources_can_drop_alone`. -/
+is the shape for which the law fails — the witness is `rc0` in
+`AcpFormal/CalibrationReconcile.lean`, whose block 1 copies block 0 and also
+declares message 0 as a source: `Invalid rc0 (Chg.msgsOnly rc0 [0]) 1` holds while
+`Invalid rc0 (Chg.msgsOnly rc0 [0]) 0` does not. -/
 theorem decompose_copy_invalid_iff (S : State) (b : Nat) (parts : List FrontierPart)
     (i : Nat) (hi : i < parts.length) (chg : Chg) {c : Nat}
     (hsrc : (parts.get ⟨i, hi⟩).sources = [])

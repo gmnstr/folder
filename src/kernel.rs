@@ -2016,6 +2016,12 @@ impl State {
         // and a state the renderer refuses is not a state acceptance may record, so the
         // same rule belongs here.
         //
+        // The claim is made per covered message, not once per block's first message,
+        // because it mirrors `render_plan` exactly: a binding that gives two messages
+        // one order token can put a *later* message of one block on another block's
+        // slot, and the renderer refuses that while a first-slot-only comparison would
+        // not. Narrowing this loop would accept states rendering rejects.
+        //
         // Provenance order is *not* a position and must not be checked like one: two
         // blocks may legitimately begin at the same message — that is exactly what a
         // caller-directed frontier looks like once a former summary is split — and the

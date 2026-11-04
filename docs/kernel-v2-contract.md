@@ -593,6 +593,10 @@ limitations in §5. The discriminating tests, by claim:
 | what the model saw stays citable | `tests/lifecycle.rs::a_render_view_freezes_what_the_model_saw_and_stays_citable` |
 | unfolding stands every message again | `tests/lifecycle.rs::unfolding_stands_every_message_again_in_the_next_render_view` |
 
+This table is the stage 2–3 record and stops where that stage did: the
+decomposition claims of D11–D12 have their own table in §8.4, and the counts quoted
+below are the stage 2–3 suite, not the current one.
+
 The two cost claims are allocation counts, not timings: a timing assertion on a
 shared machine is a flake, and the defect they pin (`check_accounting_state` and
 `render` walking the material instead of the block) is structural

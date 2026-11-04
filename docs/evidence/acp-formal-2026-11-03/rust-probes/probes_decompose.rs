@@ -641,7 +641,9 @@ fn copy_edges_stack_and_exclusion_closes_over_them() {
 // copy edge** — one member copied once, then invalidated — so it is the length-1
 // instance, not a two-edge chain and not the arbitrary-length statement. The
 // length-3 case has a Lean witness (`AcpFormal/CalibrationReconcile.lean`,
-// `cc3`) and no executable counterpart here yet.
+// `cc3`); the executable counterpart of a **chain** is the kernel's own suite
+// (`tests/frontier.rs::a_chain_of_copies_drops_with_the_material_at_its_root`),
+// which reconciles two copy edges across three generations and is not run here.
 //
 // SUPERSEDED, kept as history: when this test was written the model had no
 // `Retired(Decomposed { into })` edge and no group-shape rule, so those were
