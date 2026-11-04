@@ -228,6 +228,41 @@ structure Reconciled (S S' : State) (chg : Chg) : Prop where
   drop_only : ∀ b, S'.blocks b = none → S.blocks b ≠ none → Invalid S chg b
   covers : ∀ m c, (S'.acc m).cover = some c → ¬ Invalid S chg c
 
+/-- The kernel's accounting rule that `Reconciled` leaves out.  After clearing a cover whose block
+dropped or is missing (`src/kernel.rs:1292-1296`) the kernel **deletes** an entry that is
+unretained, coverless and unomitted (`:1297-1299`), and `accepted` reads an absent entry as
+`{ retain: true, cover: None, omit: None }` (`:1239-1241`).  So in the state a reconcile leaves
+behind, no message is simultaneously unretained, coverless and unomitted.  The model's `acc` is
+total, so this is the extra rule that keeps it faithful; `reconcileWith` does not enforce it, which
+is why it is carried as a separate predicate rather than folded into `Reconciled`. -/
+def ReconciledK (S S' : State) (chg : Chg) : Prop :=
+  Reconciled S S' chg ∧
+  (∀ m : Msg, (S'.acc m).cover = none → (S'.acc m).omitted = false → (S'.acc m).retain = true)
+
+theorem reconciledK_of_reconciled {S S' : State} {chg : Chg} (h : Reconciled S S' chg)
+    (hdef : ∀ m : Msg, (S'.acc m).cover = none → (S'.acc m).omitted = false →
+      (S'.acc m).retain = true) : ReconciledK S S' chg :=
+  ⟨h, hdef⟩
+
+theorem reconciledK_reconciled {S S' : State} {chg : Chg} (h : ReconciledK S S' chg) :
+    Reconciled S S' chg := h.1
+
+/-- Under `ReconciledK` a message that ends up coverless and not omitted is visible: that is exactly
+what the kernel's default does for an entry it deleted. -/
+theorem reconciledK_visible_of_cover_none {S S' : State} {chg : Chg} (h : ReconciledK S S' chg)
+    {m : Msg} (hm : m ∈ S'.hist) (hc : (S'.acc m).cover = none) (ho : (S'.acc m).omitted = false) :
+    Visible S' m :=
+  ⟨hm, h.2 m hc ho⟩
+
+/-- The invariant is not free: a state that leaves a message coverless, unomitted and *unretained*
+is exactly what the model's `reconcileWith` produces where the kernel deletes the entry and reads it
+back as retained. This lemma states the difference as a refutation, so a calibration example can
+name the state instead of arguing prose. -/
+theorem not_reconciledK_of_unretained_coverless {S S' : State} {chg : Chg} {m : Msg}
+    (hr : (S'.acc m).retain = false) (hc : (S'.acc m).cover = none) (ho : (S'.acc m).omitted = false) :
+    ¬ ReconciledK S S' chg :=
+  fun hk => Bool.false_ne_true (hr ▸ hk.2 m hc ho)
+
 theorem reconciled_drops {S S' : State} {chg : Chg} {b : Nat} (h : Reconciled S S' chg)
     (hi : Invalid S chg b) : S'.blocks b = none :=
   h.drops b hi

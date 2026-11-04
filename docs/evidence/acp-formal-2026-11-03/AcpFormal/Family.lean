@@ -20,7 +20,7 @@ covered, because content arrives through the child it consumes.
 This file names that rule (`handOver`), defines the acceptance condition the kernel actually
 checks (`Claimed`: at least one bound message is handed to the part), and states the family's
 transition. The childless transition of `Validation.lean` is recovered as the special case
-(`decomposesF_of_decomposes`).
+(`decomposesF_iff_decomposes`).
 
 Correspondence boundary, stated up front: the kernel reaches these states by *carrying*
 dispositions, while the proposal below names the part explicitly, exactly as `decomposeP`
@@ -109,6 +109,20 @@ theorem handOver_childless {S : State} {b : Nat} {parts : List FrontierPart} {m 
 
 /-! ## Acceptance -/
 
+/-- A block is *live* when it exists and is still active — what `check_children` requires of every
+consumed child (`src/kernel.rs:1766-1789`). -/
+def LiveChild (S : State) (c : Nat) : Prop :=
+  ∃ bl : Block, S.blocks c = some bl ∧ bl.status = .active
+
+/-- No block is consumed twice by the same proposal.  The kernel keeps one
+`consumed: BTreeMap<BlockId, usize>` for the whole proposal and refuses a second insertion with
+`Defect::DuplicateChild { op, block }` (`src/kernel.rs:1385`, `:1784-1786`); this is that rule
+stated over the part list. -/
+def NoDupChild (parts : List FrontierPart) : Prop :=
+  (∀ (i : Nat) (hi : i < parts.length), (parts.get ⟨i, hi⟩).children.Nodup) ∧
+  (∀ (i : Nat) (hi : i < parts.length) (j : Nat) (hj : j < parts.length), i ≠ j →
+      ∀ c ∈ (parts.get ⟨i, hi⟩).children, c ∉ (parts.get ⟨j, hj⟩).children)
+
 /-- The acceptance condition for one part: it consumes only live children, and at least one
 bound message is handed to it. -/
 def Claimable (S : State) (b : Nat) (parts : List FrontierPart) (i : Nat) : Prop :=
@@ -141,6 +155,53 @@ def decomposeAllP (S : State) (b : Nat) (parts : List FrontierPart) : Proposal :
 /-- The extended legal transition. -/
 def DecomposesF (S : State) (b : Nat) (parts : List FrontierPart) (S' : State) : Prop :=
   LegalF S b parts ∧ S' = commit S (decomposeAllP S b parts)
+
+/-- The kernel-exact acceptance predicate for the consuming family: `LegalF` plus the two rules
+`LegalF` states only over identifiers.  `check_children` requires every consumed child to exist and
+be active (`src/kernel.rs:1766-1789`), not merely to carry an identifier below `S.next`, and the
+proposal-wide `consumed` map refuses a second consumption of the same block
+(`Defect::DuplicateChild`, `src/kernel.rs:1784-1786`).  `NoDupChild` states that rule over the part
+list, which is the shape a decomposition has. -/
+def LegalK (S : State) (b : Nat) (parts : List FrontierPart) : Prop :=
+  LegalF S b parts ∧
+  (∀ (i : Nat) (hi : i < parts.length), ∀ c ∈ (parts.get ⟨i, hi⟩).children, LiveChild S c) ∧
+  NoDupChild parts
+
+/-- The transition the kernel actually accepts: `LegalF` with live, singly consumed children. -/
+def DecomposesK (S : State) (b : Nat) (parts : List FrontierPart) (S' : State) : Prop :=
+  LegalK S b parts ∧ S' = commit S (decomposeAllP S b parts)
+
+theorem decomposesK_of_legalK {S : State} {b : Nat} {parts : List FrontierPart}
+    (h : LegalK S b parts) : DecomposesK S b parts (commit S (decomposeAllP S b parts)) :=
+  ⟨h, rfl⟩
+
+theorem decomposesK_legalK {S S' : State} {b : Nat} {parts : List FrontierPart}
+    (h : DecomposesK S b parts S') : LegalK S b parts := h.1
+
+theorem decomposesK_of_decomposesF {S S' : State} {b : Nat} {parts : List FrontierPart}
+    (hlive : ∀ (i : Nat) (hi : i < parts.length), ∀ c ∈ (parts.get ⟨i, hi⟩).children,
+      LiveChild S c)
+    (hnd : NoDupChild parts) (h : DecomposesF S b parts S') : DecomposesK S b parts S' :=
+  ⟨⟨h.1, hlive, hnd⟩, h.2⟩
+
+/-- Anything `LegalF` accepts without children is kernel-legal once the child conditions are
+vacuous — the statement that makes `LegalF` a conservative restriction of `LegalK`. -/
+theorem legalK_of_legalF_childless {S : State} {b : Nat} {parts : List FrontierPart}
+    (h : LegalF S b parts) (hch : ∀ pt ∈ parts, pt.children = []) : LegalK S b parts := by
+  refine ⟨h, ?_, ?_⟩
+  · intro i hi c hc
+    have hmem : parts.get ⟨i, hi⟩ ∈ parts := by simp
+    rw [hch (parts.get ⟨i, hi⟩) hmem] at hc
+    exact absurd hc (by simp)
+  · constructor
+    · intro i hi
+      have hmem : parts.get ⟨i, hi⟩ ∈ parts := by simp
+      rw [hch (parts.get ⟨i, hi⟩) hmem]
+      exact List.nodup_nil
+    · intro i hi j hj _ c hc
+      have hmem : parts.get ⟨i, hi⟩ ∈ parts := by simp
+      rw [hch (parts.get ⟨i, hi⟩) hmem] at hc
+      exact absurd hc (by simp)
 
 theorem decomposesF_iff {S : State} {b : Nat} {parts : List FrontierPart} {S' : State} :
     DecomposesF S b parts S' ↔

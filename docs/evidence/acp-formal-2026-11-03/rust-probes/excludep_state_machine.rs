@@ -83,7 +83,11 @@ impl Sm {
         self.host.kernel.state().accounting.get(&m).copied().unwrap_or(Accounted { retain: true, cover: None, omit: None })
     }
 
-    /// Transitive provenance P(b), from the kernel's own block records.
+    /// Transitive provenance P(b), from the kernel's own block records.  `copied` is traversed
+    /// alongside `children`: a copy inherits the provenance of the frontier member it copies, so a
+    /// message only reachable through that edge is part of P(b) as much as through `children`.
+    /// (The generator below never issues `Decompose`, so no generated state has a copy edge; the
+    /// traversal is kept correct for the ones a scripted case or a future op could create.)
     fn prov(&self, b: BlockId) -> BTreeSet<MsgId> {
         let mut out = BTreeSet::new();
         let mut stack = vec![b];
@@ -95,6 +99,7 @@ impl Sm {
             if let Some(bl) = self.host.kernel.state().blocks.get(&x) {
                 out.extend(bl.sources.iter().map(|s| s.id));
                 stack.extend(bl.children.iter().copied());
+                stack.extend(bl.copied.iter().copied());
             }
         }
         out

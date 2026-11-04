@@ -24,7 +24,7 @@ use acp_txn::history::History;
 use acp_txn::journal::{Host, HostError};
 use acp_txn::kernel::{
     AcceptOutcome, Accounted, BlockStatus, Defect, Disposition, Fault, FrontierPart, Kernel, MsgRef, OmitReason, Op,
-    ProjectionError, ProposalDef, Rendered, Retirement, State,
+    ProjectionError, ProposalDef, RenderSlot, Rendered, Retirement, State,
 };
 use acp_txn::store::{decode_state, encode_state};
 use acp_txn::store::codec::{decode_state_v1, encode_state_v1};
@@ -307,6 +307,13 @@ fn a_part_that_takes_nothing_over_is_refused() {
     // Messages the part did not take over get their own text back.
     assert_eq!(fx.accounted(2).unwrap().cover, None);
     assert!(fx.accounted(2).unwrap().retain);
+    // The withdrawal is not just bookkeeping: the covered message renders
+    // verbatim again while the part's summary stands at its own slot, so the
+    // retired rollup leaves no dangling cover behind.
+    let (verbatim, summaries) = fx.rendered();
+    assert!(verbatim.contains(&(fx.mid(2), fx.seq(2))), "the withdrawn message stands verbatim again");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].0, created[0]);
 }
 
 #[test]
@@ -668,6 +675,79 @@ fn a_decomposed_state_survives_the_encoder_and_recovery() {
     let replayed: State = fx.host.log.recover().expect("the log replays");
     assert_eq!(encode_state(&replayed), bytes);
     Kernel::from_state(replayed).expect("replaying a decomposed commit recovers");
+}
+
+#[test]
+fn the_frontier_variants_survive_the_encoder() {
+    // Discriminates: the stage-4 variants are *encoded*, not merely accepted in
+    // memory. `a_decomposed_state_survives_the_encoder_and_recovery` splits into
+    // folding parts, so it writes `copy_of: None` and an empty `copied` list; and
+    // every projection the suite otherwise persists is message-only, so the
+    // summary slot has no round trip of its own.
+    let mut fx = Fx::new(6);
+    let left = fold_all(&mut fx, 1, 2, "left half", 1);
+    let right = fold_all(&mut fx, 3, 4, "right half", 1);
+
+    let view = fx.view();
+    let d: Vec<Disposition> = fx
+        .ids()
+        .into_iter()
+        .map(|m| {
+            if (1..=4).any(|i| fx.mid(i) == m) {
+                Disposition::cover(m, 0)
+            } else {
+                Disposition::carry(m)
+            }
+        })
+        .collect();
+    let ops = vec![Op::Fold {
+        sources: Vec::new(),
+        children: vec![left, right],
+        summary: "both halves".to_string(),
+        tier: 2,
+    }];
+    let rollup = fx.committed(view, ops, d)[0];
+
+    let view = fx.view();
+    let bref = fx.host.kernel.block_ref(rollup).expect("the rollup is active");
+    let parts = vec![copy_part(right, "right half again", 2), copy_part(left, "left half again", 2)];
+    let created = fx.committed(view, vec![Op::Decompose { block: bref, parts }], fx.carry_all());
+    let copies = fx.host.kernel.state().clone();
+
+    // A recorded projection that holds a summary slot: the branch no other
+    // persisted state reaches, because the fold is committed after every view
+    // the suite issues.
+    let shown = fx.host.kernel.issue_render_view(&fx.h).expect("render view");
+    assert!(
+        shown.slots.iter().any(|slot| matches!(slot, RenderSlot::Summary { .. })),
+        "the fixture is meant to project a summary"
+    );
+    let projected = fx.host.kernel.state().clone();
+
+    let rows: [(&str, State); 2] = [
+        ("a decomposition into copy parts", copies.clone()),
+        ("a recorded projection with a summary slot", projected.clone()),
+    ];
+    for (label, state) in rows {
+        let bytes = encode_state(&state);
+        let decoded = decode_state(&bytes).unwrap_or_else(|err| panic!("{label}: canonical bytes decode: {err:?}"));
+        assert_eq!(encode_state(&decoded), bytes, "{label}: decoding is canonical");
+        assert_eq!(decoded, state, "{label}: every field survives the round trip");
+        Kernel::from_state(decoded).unwrap_or_else(|err| panic!("{label}: recovery accepts the decoded state: {err:?}"));
+    }
+
+    // The rows are only discriminating if the branches they name carried data.
+    assert_eq!(copies.blocks[&created[0]].copied, vec![right], "the copy edge was written");
+    assert_eq!(copies.blocks[&created[1]].copied, vec![left], "and the other one");
+    match &copies.blocks[&rollup].status {
+        BlockStatus::Retired(Retirement::Decomposed { into }) => assert_eq!(into, &created),
+        other => panic!("expected Decomposed, got {other:?}"),
+    }
+    let replayed = decode_state(&encode_state(&projected)).expect("the projection decodes");
+    assert!(
+        replayed.rendered[&shown.id].slots.iter().any(|slot| matches!(slot, RenderSlot::Summary { .. })),
+        "the summary slot is what the round trip carried"
+    );
 }
 
 #[test]

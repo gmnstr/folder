@@ -202,6 +202,36 @@ side of probe D20(a); the kernel refuses it with `Defect::FrontierCoverInvented`
 example : ¬ Admissible fA 0 plan (fun m => if m = 2 then Disp.cover 1 else Disp.carry) :=
   not_admissible_child_naming (m := 2) (c := 1) (i := 1) (by decide) (by decide)
 
+/-! ### The child rules `LegalK` adds
+
+`LegalF` bounds a child's identifier only.  The kernel also requires the child to be live
+(`check_children`, `src/kernel.rs:1766-1789`) and refuses a block consumed twice in one proposal
+(`Defect::DuplicateChild`, `:1784-1786`); `LegalK` states both. -/
+
+/-- A block still active is a legal child. -/
+example : LiveChild fA 1 :=
+  ⟨⟨[2, 3], [], [2, 3], none, Status.active⟩, by decide, rfl⟩
+
+/-- Consuming a block retires it, so the same block can no longer be a child of another plan. -/
+def fUsed : State := commit fA ⟨[], [.consume 1 0], fun _ => .carry⟩
+
+example : ¬ LiveChild fUsed 1 := by
+  intro h
+  obtain ⟨bl, hb, hs⟩ := h
+  rw [show fUsed.blocks 1 = some ⟨[2, 3], [], [2, 3], none, Status.consumed 2⟩ from by decide]
+    at hb
+  injection hb with hbl
+  subst hbl
+  exact absurd hs (by decide)
+
+/-- Two parts consuming the same block: the kernel refuses the second one with
+`Defect::DuplicateChild`, and `NoDupChild` is the model form of that rule. -/
+example : ¬ NoDupChild [⟨[], none, [0]⟩, ⟨[], none, [0]⟩] := by
+  intro h
+  have h2 : (0 : Nat) ∉ [0] :=
+    h.2 0 (by decide) 1 (by decide) (by decide) 0 (by simp)
+  simp at h2
+
 end FamilyExamples
 
 end Acp

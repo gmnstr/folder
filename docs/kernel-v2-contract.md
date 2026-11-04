@@ -313,6 +313,17 @@ A block's provenance order answers "what does this summary stand for"; a render
 slot answers "where does it stand". Recovery and rendering check the second, and
 `BlockRef.anchor` compares the first.
 
+An accepted block that currently covers nothing has no emission slot, so there is
+no position to report. `search` refuses it with `Error::NotDisclosed { block }`
+and `inspect` answers `Disclosure::Hidden` with no hit and no depths
+(`src/discovery.rs:437-450`). Its `Target::Block.anchor` then carries the block's
+provenance token — `kernel.block_anchor(block)` — because the alternative would be
+to invent a position the projection never printed. That is a fallback token, not a
+claim that the block stands there, and nothing compares it as one: `recheck`
+returns `DisclosedDifferently(Disclosure::Hidden)` before it reaches the anchor
+comparison (`src/discovery.rs:605-607`), so the fallback cannot go stale by
+itself. Emitted hits always quote `at`; only the hidden case quotes provenance.
+
 ## 2. Lifecycle rules, stated as rejections
 
 Each rule is a named error; none is repaired implicitly.
@@ -853,7 +864,7 @@ copies, parts and parents of a dropped block — never an unrelated one.
 
 ### 8.4 Tests
 
-`tests/frontier.rs` (26 tests) covers the decisions directly: redistribution with
+`tests/frontier.rs` (27 tests) covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
 intersections, withdrawal, refusal to invent or move coverage, empty-frontier
 equivalence with `Op::Unfold` (status, accounting, projection, revisions),

@@ -34,11 +34,11 @@ Observed with `cargo 1.99.1` / `rustc 1.99.1`: `99 passed` in the library
 (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, `src/discovery.rs`, and the
 `src/store/` and `src/journal.rs` unit tests), `67 passed` in `tests/conformance.rs`, `52 passed` in
 `tests/durable.rs`, `2 passed` in `tests/durable_crash.rs`, `1 passed` in
-`tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `26 passed` in
+`tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `27 passed` in
 `tests/frontier.rs`, `39 passed` in `tests/lifecycle.rs`, `47 passed` in `tests/policy.rs`,
 `4 passed` in `tests/projection_cost.rs`, `1 passed` in `tests/scenario.rs`, `30 passed` in
-`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 381 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 382 runs.
+`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 382 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 383 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:

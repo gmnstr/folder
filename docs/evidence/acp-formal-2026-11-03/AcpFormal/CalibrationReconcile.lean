@@ -232,5 +232,33 @@ example : Invalid cpb (Chg.msgsOnly cpb [2]) 0 := by
     (bl := ⟨[0, 1], [], [0, 1], none, Status.consumed 1⟩)
     (hb := by decide) (p := 1) (hst := by decide) hparent
 
+/-! ### Post-reconcile retention: where the model and the kernel differ
+
+The kernel deletes an accounting entry that is unretained, coverless and unomitted, and
+`accepted` reads an absent entry as retained (`src/kernel.rs:1292-1300`, `:1239-1241`). The
+model's `reconcileWith` keeps the entry and only clears the cover, so the same state is
+`retain = false, cover = none, omitted = false` — exactly what `ReconciledK` forbids.
+Probe `a_cleared_cover_leaves_an_explicit_gap_not_a_retained_message` measures the kernel
+side; it found that the deleted entry is *not* silently re-read as retained, because
+`projection` refuses the gap with `ProjectionError::Unaccounted` (`src/kernel.rs:700-712`).
+The model keeps a ledger entry where the kernel keeps none, so the two agree on what is not
+presented as covered and differ in representation. -/
+
+/-- Block 0 folds messages 0 and 1; both are covered, so neither is retained. -/
+def rk0 : State :=
+  commit (init [0, 1]) ⟨[⟨[0, 1], [], none⟩], [], dispOf [(0, Disp.cover 0), (1, Disp.cover 0)]⟩
+
+/-- Dropping the block through `reconcileWith` clears both covers and keeps both entries, still
+unretained. -/
+example : (reconcileWith rk0 (fun b => b = 0)).acc 0 =
+    { retain := false, cover := none, omitted := false } := by decide
+
+/-- So the model's own reconciliation result is *not* a `ReconciledK` state: the kernel's default
+retention is a real condition on the kernel, not a consequence of the model's rules. This is the
+matching witness for probe D26, and it is deliberately a negative one — no theorem here claims the
+two reconciles agree. -/
+example : ¬ ReconciledK rk0 (reconcileWith rk0 (fun b => b = 0)) (Chg.msgsOnly rk0 [0]) :=
+  not_reconciledK_of_unretained_coverless (m := 0) (by decide) (by decide) (by decide)
+
 end ReconcileExamples
 end Acp

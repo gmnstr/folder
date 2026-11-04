@@ -1667,3 +1667,137 @@ fn every_cover_that_moves_is_counted_once() {
     assert_eq!(moved, 4, "every cover moved, and none moved twice");
     assert_eq!(created.len(), 1, "one part, one block");
 }
+
+// D24 — the child a part consumes must be live. `check_children` (src/kernel.rs:1766-1789)
+// accepts only `Some(b) if b.is_active()`; a live-epoch but retired child is refused as
+// `Defect::RetiredChild`, and one consumed by another op of the same proposal is refused as
+// `Defect::DuplicateChild` (a single `consumed` map spans the whole proposal, `:1385`).
+//
+// Lean counterpart: `Acp.LiveChild` (`AcpFormal/Family.lean`) and `Acp.LegalK`, which requires it
+// of every declared child. `Acp.LegalF` bounds a child only by `c < S.next`, so the model's
+// earlier family accepts this plan — the gap the kernel's `RetiredChild` rule exposes. The model
+// witness is `Acp.FamilyExamples`'s `¬ LiveChild fUsed 1` (`AcpFormal/CalibrationFamily.lean`).
+#[test]
+fn a_retired_child_is_refused() {
+    let mut fx = Fx::new(6);
+    let c = fold_all(&mut fx, 0, 1, "first pair");
+    let _r = fold_rollup(&mut fx, vec![c], &[2, 3], &[0, 1, 2, 3], "first pair plus the tail");
+    let t = fold_all(&mut fx, 4, 5, "unrelated tail");
+
+    assert!(
+        matches!(fx.status(c), BlockStatus::Retired(Retirement::Consumed(_))),
+        "the child is consumed, hence retired"
+    );
+
+    let view = fx.view();
+    let before_blocks = fx.blocks_len();
+    let before_next = fx.next_block();
+    let parts = vec![FrontierPart {
+        sources: vec![fx.at(view, 4), fx.at(view, 5)],
+        children: vec![c],
+        copy_of: None,
+        summary: "takes the unrelated tail and a dead child".to_string(),
+        tier: 2,
+    }];
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(t), parts }], fx.carry_all())
+        .expect_err("a retired child cannot be consumed");
+    assert_eq!(
+        fx.defect(err),
+        Defect::RetiredChild { op: 0, block: c },
+        "the kernel names the retired child"
+    );
+    assert_eq!(fx.blocks_len(), before_blocks, "a refused plan allocates nothing");
+    assert_eq!(fx.next_block(), before_next, "a refused plan takes no id");
+}
+
+/// D25: the same live child declared by two parts of one proposal. The kernel's `consumed` map is
+/// shared across the whole proposal, so the second insertion is `Defect::DuplicateChild` — which
+/// is why the model needs `Acp.NoDupChild` rather than per-part `Nodup` alone. The model witness is
+/// `Acp.FamilyExamples`'s `¬ NoDupChild [⟨[], none, [0]⟩, ⟨[], none, [0]⟩]`.
+#[test]
+fn the_same_child_cannot_be_consumed_twice_in_one_proposal() {
+    let mut fx = Fx::new(6);
+    let c = fold_all(&mut fx, 0, 1, "first pair");
+    let r = fold_all(&mut fx, 2, 3, "second pair");
+    let _t = fold_all(&mut fx, 4, 5, "unrelated tail");
+
+    let view = fx.view();
+    let before_blocks = fx.blocks_len();
+    let part = |summary: &str, source: MsgRef| FrontierPart {
+        sources: vec![source],
+        children: vec![c],
+        copy_of: None,
+        summary: summary.to_string(),
+        tier: 2,
+    };
+    let parts = vec![
+        part("first half, consuming the pair", fx.at(view, 2)),
+        part("second half, same pair", fx.at(view, 3)),
+    ];
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], fx.carry_all())
+        .expect_err("one child cannot be consumed twice");
+    assert_eq!(
+        fx.defect(err),
+        Defect::DuplicateChild { op: 0, block: c },
+        "the kernel names the doubly consumed child"
+    );
+    assert_eq!(fx.blocks_len(), before_blocks, "a refused plan allocates nothing");
+}
+
+// D26 — two different things are called "the default", and the kernel keeps them apart.
+//
+// `accepted` reads an *absent* accounting entry as retained (`src/kernel.rs:1239-1241`), which is
+// what a message a commit never covered ends up with: retained, coverless and omitted-free, and
+// therefore rendered verbatim. That is the default-retention path this probe measures first.
+//
+// A message whose summary is invalidated is *not* that case. `reconcile` clears the cover of a
+// dropped block, then deletes every entry that is unretained, coverless and unomitted
+// (`:1292-1300`), so the message has no entry at all — and `projection` refuses to present it,
+// with `ProjectionError::Unaccounted` (`:700-712`), rather than silently re-reading it as
+// retained. Re-projection (bootstrap or recovery) is what supplies the default again, and that is
+// outside one live host's transitions.
+//
+// Lean counterparts: `Acp.ReconciledK` (`AcpFormal/Reconcile.lean`) states the kernel's
+// post-reconcile invariant over *surviving* entries and `Acp.reconciledK_visible_of_cover_none`
+// turns it into visibility. The model's `reconcileWith` keeps the entry with `retain := false`
+// instead of deleting it, so the model's post-reconcile state is *not* `ReconciledK` — that
+// negative witness is `Acp.ReconcileExamples`'s `rk0` example, and it is deliberate: the model
+// over-approximates the ledger, while the observable outcome (no summary; the message is not
+// silently retained as part of a block) agrees.
+#[test]
+fn a_cleared_cover_leaves_an_explicit_gap_not_a_retained_message() {
+    let mut fx = Fx::new(4);
+    let r = fold_all(&mut fx, 0, 1, "first pair");
+
+    let (_msgs, sums) = fx.rendered();
+    assert_eq!(sums.len(), 1);
+    assert_eq!(sums[0].0, r);
+    assert_eq!(sums[0].1, vec![fx.mid(0), fx.mid(1)], "the pair is covered by the fold");
+    assert_eq!(fx.retained().get(&fx.mid(0)), Some(&false), "covered, not retained");
+    assert_eq!(
+        fx.retained().get(&fx.mid(2)),
+        Some(&true),
+        "a message no commit covered carries the default: retained, coverless, unomitted"
+    );
+
+    // Rewrite a source of the summary: `r` loses its provenance and is dropped.
+    fx.rewrite(0, "first message, rewritten");
+    let _ = fx.host.reconcile().expect("reconciliation runs");
+
+    assert_eq!(fx.blocks_len(), 0, "the invalidated block is removed");
+    assert_eq!(fx.covers().get(&fx.mid(0)), None, "its cover is cleared");
+    assert_eq!(
+        fx.retained().get(&fx.mid(0)),
+        None,
+        "the cleared, unretained, unomitted entry is deleted, not kept"
+    );
+
+    // The deleted entry is not a silent retention: projection refuses the gap outright.
+    let projected = fx.host.kernel.projection();
+    assert!(
+        matches!(projected, Err(ProjectionError::Unaccounted(m)) if m == fx.mid(0)),
+        "the kernel reports the gap instead of presenting the message as retained, got {projected:?}"
+    );
+}
