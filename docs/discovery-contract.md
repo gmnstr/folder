@@ -131,7 +131,7 @@ kernel's own check order (store → lifetime → epoch → identity → disclosu
 | `Stale(StaleReason::Rewrite { expected, found })` | The history has a different epoch, so the witness's epoch no longer interprets. |
 | `Stale(StaleReason::Reordered { .. })` / `ContentChanged(..)` | The same identity now carries different order or different bytes. |
 | `Stale(StaleReason::SummaryReplaced { .. })` | A refold replaced the summary the hit quoted; the anchor did not move, so only the summary version exposes it. |
-| `Stale(StaleReason::MaterialChanged { .. })` | The block no longer stands at the same position or for the same text. "Position" is the token the projection emits for the summary, which the kernel derives from the block's first transitive source (`Kernel::block_anchor`) — so withdrawing one cover does *not* move it: the retained message prints verbatim, the summary still names the same token, and earlier hits stay `Fresh`. |
+| `Stale(StaleReason::MaterialChanged { .. })` | The block no longer stands at the same position or for the same text. "Position" is the slot the projection emits the summary at (`Rendered::Summary::at`, the first message the block currently covers) — so withdrawing that cover *does* move it: the block is still accepted, still `Shown`, and now stands one slot later, and a hit quoting the earlier slot is `Stale` rather than silently re-pointed. The block's provenance anchor (`first_seq`) is a different number and is not what a hit quotes. |
 | `Invalidated(Invalidation::Retired { .. })` | The block is retired (unfolded, or consumed by a parent). Terminal. |
 | `Invalidated(Invalidation::Absent { .. })` | The identity is absent from the current history, or the block is absent from accepted state (`search` names that case `Error::Unknown { block }`). Absence is reported, never resolved to a neighbour: no implicit snapping or ancestor substitution (contract §5). |
 | `DisclosedDifferently(Disclosure)` | The material is intact but the projection now shows it differently: `Summarised(block)`, `Omitted(reason)`, `Shown`, or `Hidden` — a block whose coverage was withdrawn is accepted state but not current display, so nothing is disclosed behind it and `search` names that case `Error::NotDisclosed { block }`. This is not staleness — a message that became a summary is still the same message. |
@@ -184,12 +184,16 @@ A hit carries, without a second call:
 - **scope** (`Scope`) and **status** (`Current`, `Summarised`, `Source`);
 - **identity** (`Address`: store, lifetime, epoch, revisions, target token) — for a
   block hit the anchor is the order token the **render plan itself emitted** for
-  that summary (`Rendered::Summary::first_seq`), not a second derivation. The kernel
-  derives that token from the block's first transitive source, so a hit and
-  `recheck` read the same number from the same place. A hit therefore quotes the
-  position the model saw, and no lookup failure can be mistaken for a block that
-  does not exist: a block the projection does not show is
-  `Error::NotDisclosed { block }`, never `Error::Unknown`;
+  that summary (`Rendered::Summary::at`: the first message the block currently
+  covers), not a second derivation and not the block's provenance order. So a hit
+  and `recheck` read the same number from the same place. `Rendered::Summary`
+  also carries `first_seq`, the smallest token in the block's transitive
+  provenance; that answers "what does this summary stand for" and is deliberately
+  a different question from "where does it stand", so it never becomes an
+  `Address` token. A hit therefore quotes the position the model saw, and no
+  lookup failure can be mistaken for a block that does not exist: a block the
+  projection does not show is `Error::NotDisclosed { block }`, never
+  `Error::Unknown`;
 - **provenance** for block hits (`Provenance { tier, covers, children, depths }`)
   — the tier rung, every message the block transitively stands for, the child
   blocks it consumed, and the retrieval depths that remain available for it;
@@ -270,7 +274,7 @@ before any field is read out.
 
 | field | meaning |
 | --- | --- |
-| `address` | the same descriptive `Address` a hit carries, with `Target::Block { id, anchor, summary_version }` and no view field (§3). The anchor is the token the projection emitted when the summary is shown; when it is not shown there is no emitted token, so the block's own first transitive source stands in — the number `Kernel::block_ref` would report. There is no default token: a block with no anchor is `Error::Unanchored { block }`. |
+| `address` | the same descriptive `Address` a hit carries, with `Target::Block { id, anchor, summary_version }` and no view field (§3). The anchor is the slot the projection emitted when the summary is shown; when it is not shown there is no emitted slot, so the block's provenance anchor (its first transitive source, the number `Kernel::block_ref` would report) stands in — a fallback token, not a position. There is no default token at all: a block with neither is `Error::Unanchored { block }`. |
 | `disclosure` | `Shown` when the render plan emits a summary slot for this block, `Hidden` when it does not. A block is never `Omitted`: omission is about messages (§2 D4). |
 | `tier` | the block's tier rung (`Block::tier`). |
 | `covers` | every message the block transitively stands for — the same set `Provenance::covers` reports, from `Kernel::transitive_sources`. |

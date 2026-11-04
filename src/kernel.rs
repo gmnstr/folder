@@ -139,15 +139,19 @@ pub enum RefError {
 
 /// Why a block is no longer part of the live projection. Retirement is terminal:
 /// the id is burned so a stale capability cannot silently address a new block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Retirement {
     /// The block was unfolded; carried covers are withdrawn, not historical dispositions restored.
     Unfolded,
     /// The block was consumed by another block, which now stands for it.
     Consumed(BlockId),
+    /// The block was replaced, atomically, by caller-directed frontier parts. The
+    /// parts together stand for the retired block; they are not children of it and
+    /// do not consume anything, so each of them is a live block in its own right.
+    Decomposed { into: Vec<BlockId> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockStatus {
     /// Part of the current projection. `Block::restored` says whether its text is
     /// currently shown inline.
@@ -167,6 +171,11 @@ pub struct Block {
     pub summary: String,
     pub sources: Vec<ViewItem>,
     pub children: Vec<BlockId>,
+    /// Blocks this one copies rather than consumes. A copy edge is declared
+    /// provenance and nothing else: it never retires its target and never stands
+    /// for its target's coverage, so the same block may be copied by many blocks
+    /// across many generations.
+    pub copied: Vec<BlockId>,
     pub status: BlockStatus,
     /// Its text is rendered inline while the block is still active and still owns
     /// its coverage. Restoring is a view transition, not a new block.
@@ -223,6 +232,24 @@ impl Disposition {
     }
 }
 
+/// One caller-directed frontier member. A part is a block-producing op that
+/// replaces one slice of a decomposed block's coverage. A part either folds its
+/// own sources (plus consumed children, exactly like `Op::Fold`) or copies one
+/// already-existing frontier member, in which case it inherits that member's
+/// provenance and consumes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontierPart {
+    pub sources: Vec<MsgRef>,
+    pub children: Vec<BlockId>,
+    /// The frontier member this part stands in for. `copy_of` names exactly one
+    /// block and requires `sources` and `children` to be empty: the copied block
+    /// supplies the provenance, and copying never retires or takes over its
+    /// coverage.
+    pub copy_of: Option<BlockId>,
+    pub summary: String,
+    pub tier: u8,
+}
+
 /// Only selection/projection metadata: no summarisation, no payload rewriting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -232,6 +259,13 @@ pub enum Op {
     /// rules (contiguity, group boundaries, committed overlap, summary) in the
     /// `fold` submodule. `Op::Fold` keeps its original meaning: an explicit source list.
     FoldRange { range: FoldRange, children: Vec<BlockId>, summary: String, tier: u8 },
+    /// Replace one active block with a caller-chosen frontier in a single atomic
+    /// step. The parts are produced together, in order, and cover indices refer to
+    /// them by position. Whatever current coverage the replaced block held is
+    /// redistributed to the parts by intersection with each part's provenance; the
+    /// parts' provenances may overlap, but the coverage they take over may not.
+    /// An empty `parts` list is accounting-equivalent to `Op::Unfold`.
+    Decompose { block: BlockRef, parts: Vec<FrontierPart> },
     /// Show a block's text inline. The block stays active and keeps its coverage;
     /// only the projection changes.
     Restore { block: BlockRef },
@@ -272,6 +306,7 @@ pub struct PendingBlock {
     pub summary: String,
     pub sources: Vec<ViewItem>,
     pub children: Vec<BlockId>,
+    pub copied: Vec<BlockId>,
 }
 
 /// Validated candidate. Holding one grants nothing: acceptance revalidates it
@@ -292,6 +327,8 @@ pub enum BlockAction {
     Refold { block: BlockId, summary: String, tier: Option<u8> },
     /// The block is consumed by the block-producing op at this index.
     Retire { block: BlockId, by: usize },
+    /// The block is replaced by the block-producing ops at these indices, in order.
+    Decompose { block: BlockId, into: Vec<usize> },
 }
 
 /// The whole validated plan: new blocks plus transitions. Compared as a unit, so a
@@ -303,6 +340,12 @@ pub(crate) struct Plan {
     /// The dispositions the plan was validated with, kept so the commit can turn
     /// them into accounting without re-reading the proposal.
     pub dispositions: Vec<Disposition>,
+    /// Coverage the kernel redistributes on its own authority: the current covers
+    /// of a replaced block, split among its frontier parts by provenance
+    /// intersection. A message listed here needs no disposition at all, and an
+    /// explicit disposition may only agree with it, withdraw it, or change its
+    /// retention — never point it somewhere else.
+    pub redistribute: BTreeMap<MsgId, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,6 +513,23 @@ pub enum Defect {
     ExclusionLedgerMismatch,
     Cycle(BlockId),
     PlanDrift,
+    /// A decomposition part may only stand in for one frontier member.
+    DuplicateCopy { op: usize, block: BlockId },
+    /// A decomposition part may not copy the block it is replacing.
+    SelfCopy { op: usize, block: BlockId, part: usize },
+    /// A copied block must be a member of the decomposed block's frontier. Copying
+    /// an unrelated block would import provenance the replaced block never held.
+    CopyOutsideFrontier { op: usize, block: BlockId, part: usize },
+    /// A copied part stands in for its target's provenance; it cannot also declare
+    /// sources or consume children of its own.
+    CopyWithSources { op: usize, part: usize },
+    /// Two decomposition parts both claim current coverage of the same message. The
+    /// parts' provenances may overlap; the coverage they take over may not.
+    FrontierOverlap { msg: MsgId, first: usize, second: usize },
+    /// A disposition tried to hand a replaced block's coverage to a part whose
+    /// provenance does not contain the message. Dispositions may change retention or
+    /// withdraw coverage; they may not invent it.
+    FrontierCoverInvented { msg: MsgId, index: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -919,8 +979,10 @@ impl Kernel {
         // Acceptance owns the completeness of the accounting it will write. Doing
         // this before `resolve` and before any mutation means a candidate that
         // forgets a bound message, names a foreign one or names it twice is rejected
-        // by the transaction itself and never reaches state.
-        self.check_dispositions(history, &p.dispositions)?;
+        // by the transaction itself and never reaches state. Coverage the kernel
+        // redistributes is authored by the plan, so a proposal need not restate it.
+        let redistribute = self.redistribute(&prepared.blocks, &Self::splits(&prepared.actions))?;
+        self.check_dispositions(history, &p.dispositions, &redistribute)?;
         // Revalidate the candidate against the history as it is *now*.
         let plan = self.resolve(history, p.base_view, &p.ops, &p.dispositions)?;
         if plan.blocks != prepared.blocks || plan.actions != prepared.actions {
@@ -1050,6 +1112,13 @@ impl Kernel {
                     b.restored = false;
                 }
             }
+            BlockAction::Decompose { block, into } => {
+                let parts: Vec<BlockId> = into.iter().map(|index| ids[*index]).collect();
+                if let Some(b) = self.state.blocks.get_mut(block) {
+                    b.status = BlockStatus::Retired(Retirement::Decomposed { into: parts });
+                    b.restored = false;
+                }
+            }
         }
     }
 
@@ -1063,14 +1132,19 @@ impl Kernel {
     /// Every bound message has exactly one disposition, and no disposition names a
     /// message outside the binding. Declared as a set condition so it can run
     /// before block ids exist, and therefore before `resolve` allocates anything.
-    fn check_dispositions(&self, history: &History, dispositions: &[Disposition]) -> Result<(), Fault> {
+    fn check_dispositions(
+        &self,
+        history: &History,
+        dispositions: &[Disposition],
+        redistribute: &BTreeMap<MsgId, usize>,
+    ) -> Result<(), Fault> {
         let bound: BTreeSet<MsgId> = history.items().iter().map(|m| m.id).collect();
         let mut seen: BTreeSet<MsgId> = BTreeSet::new();
         for d in dispositions {
             check_one_disposition(d, &bound, &mut seen)?;
         }
         for m in history.items() {
-            if !seen.contains(&m.id) {
+            if !seen.contains(&m.id) && !redistribute.contains_key(&m.id) {
                 return Err(Fault::Commit(CommitError::UnaccountedSource(m.id)));
             }
         }
@@ -1111,18 +1185,30 @@ impl Kernel {
     /// keeps the accepted coverage, and coverage of a block this commit retires is
     /// redirected to the surviving parent or dropped together with the block.
     fn account_commit(&self, plan: &Plan, ids: &[BlockId]) -> BTreeMap<MsgId, Accounted> {
-        let retired = retired_targets(&plan.actions);
+        let fate = retired_targets(&plan.actions);
         let mut accounting: BTreeMap<MsgId, Accounted> = BTreeMap::new();
+        // Redistribution is the default the kernel authors itself, so it is written
+        // first and any explicit disposition for the same message overwrites it.
+        for (msg, index) in &plan.redistribute {
+            accounting.insert(*msg, Accounted { retain: false, cover: Some(ids[*index]), omit: None });
+        }
         for d in &plan.dispositions {
-            accounting.insert(d.msg, self.account_entry(d, ids, &retired));
+            accounting.insert(d.msg, self.account_entry(d, ids, &fate, &plan.redistribute));
         }
         accounting
     }
 
     /// The disposition this commit records for one message: what is accepted when
     /// carried, otherwise what the disposition says, with any cover that named a
-    /// block this commit retires redirected to the parent or dropped with the block.
-    fn account_entry(&self, d: &Disposition, ids: &[BlockId], retired: &BTreeMap<BlockId, Option<usize>>) -> Accounted {
+    /// block this commit retires redirected to the parent, to the part the
+    /// redistribution assigned, or dropped with the block.
+    fn account_entry(
+        &self,
+        d: &Disposition,
+        ids: &[BlockId],
+        fate: &BTreeMap<BlockId, Fate>,
+        redistribute: &BTreeMap<MsgId, usize>,
+    ) -> Accounted {
         let mut entry = if d.carry {
             self.accepted(d.msg)
         } else {
@@ -1130,8 +1216,19 @@ impl Kernel {
         };
         debug_assert!(d.cover.is_none() || entry.cover.is_some(), "cover index out of range survived validation");
         if let Some(cover) = entry.cover {
-            if let Some(target) = retired.get(&cover) {
-                remap_cover(&mut entry, *target, ids);
+            match fate.get(&cover) {
+                Some(Fate::Parent(by)) => entry.cover = Some(ids[*by]),
+                Some(Fate::Split) => {
+                    entry.cover = redistribute.get(&d.msg).map(|index| ids[*index]);
+                    if entry.cover.is_none() {
+                        withdraw(&mut entry);
+                    }
+                }
+                Some(Fate::Dropped) => {
+                    entry.cover = None;
+                    withdraw(&mut entry);
+                }
+                None => {}
             }
         }
         entry
@@ -1224,12 +1321,24 @@ impl Kernel {
         // retired child names its consumer, and that name must not outlive the
         // block. Checking only downward would keep a retired child pointing at a
         // parent this same pass removed, which `validate_provenance` refuses.
-        if let BlockStatus::Retired(Retirement::Consumed(parent)) = block.status {
-            if dropped.contains(&parent) || !self.state.blocks.contains_key(&parent) {
+        if let BlockStatus::Retired(Retirement::Consumed(parent)) = &block.status {
+            if dropped.contains(parent) || !self.state.blocks.contains_key(parent) {
+                return true;
+            }
+        }
+        // A decomposition is the same two-ended edge as consumption: the retired block
+        // names the parts that replaced it, and that name must not outlive them.
+        if let BlockStatus::Retired(Retirement::Decomposed { into }) = &block.status {
+            if into.iter().any(|part| dropped.contains(part) || !self.state.blocks.contains_key(part)) {
                 return true;
             }
         }
         if block.children.iter().any(|c| dropped.contains(c)) {
+            return true;
+        }
+        // Copying declares provenance, so a copy drops with what it copied: keeping it
+        // would leave a block whose material no longer exists in this epoch.
+        if block.copied.iter().any(|c| dropped.contains(c) || !self.state.blocks.contains_key(c)) {
             return true;
         }
         let mut groups: BTreeSet<GroupId> = BTreeSet::new();
@@ -1277,8 +1386,65 @@ impl Kernel {
         // Blocks this proposal otherwise transitions. A block may carry at most one
         // instruction per commit, and none at all if it is being consumed.
         let mut touched: BTreeSet<BlockId> = BTreeSet::new();
-        let blocks = self.resolve_blocks(history, ops, dispositions, &mut consumed)?;
-        let mut actions = self.resolve_actions(history, ops, &mut touched)?;
+        let mut blocks: Vec<PendingBlock> = Vec::new();
+        let mut actions: Vec<BlockAction> = Vec::new();
+        // Replaced blocks with the block indices their parts were given, in order.
+        let mut splits: Vec<(BlockId, Vec<usize>)> = Vec::new();
+        for (oi, op) in ops.iter().enumerate() {
+            match op {
+                Op::Fold { sources, children, summary, tier } => {
+                    let index = blocks.len();
+                    blocks.push(self.resolve_fold(history, oi, index, sources, children, None, summary, *tier, &mut consumed)?);
+                }
+                Op::FoldRange { range, children, summary, tier } => {
+                    let index = blocks.len();
+                    blocks.push(self.expand_range(
+                        history,
+                        oi,
+                        index,
+                        range,
+                        children,
+                        summary,
+                        *tier,
+                        dispositions,
+                        &mut consumed,
+                    )?);
+                }
+                Op::Decompose { block, parts } => {
+                    let target =
+                        self.validate_block_ref(block).map_err(|err| Fault::Ref { op: oi, index: 0, err })?;
+                    if !touched.insert(target) {
+                        return Err(Fault::Defect(Defect::ConflictingBlockOps(target)));
+                    }
+                    let mut copied: BTreeSet<BlockId> = BTreeSet::new();
+                    let mut into: Vec<usize> = Vec::with_capacity(parts.len());
+                    for (pi, part) in parts.iter().enumerate() {
+                        if let Some(source) = part.copy_of {
+                            if !copied.insert(source) {
+                                return Err(Fault::Defect(Defect::DuplicateCopy { op: oi, block: source }));
+                            }
+                        }
+                        let index = blocks.len();
+                        blocks.push(self.resolve_part(history, oi, pi, index, target, part, &mut consumed)?);
+                        into.push(index);
+                    }
+                    // An empty frontier replaces the block with nothing, which is what
+                    // unfolding does: same retirement, same accounting, same projection.
+                    if into.is_empty() {
+                        actions.push(BlockAction::Unfold(target));
+                    } else {
+                        splits.push((target, into.clone()));
+                        actions.push(BlockAction::Decompose { block: target, into });
+                    }
+                }
+                Op::Restore { block } => actions.push(self.resolve_restore(oi, block, &mut touched)?),
+                Op::Unfold { block } => actions.push(self.resolve_unfold(oi, block, &mut touched)?),
+                Op::Refold { block, summary, tier } => {
+                    actions.push(self.resolve_refold(history, oi, block, summary, *tier, &mut touched)?)
+                }
+                Op::Exclude { .. } => {}
+            }
+        }
         for child in consumed.keys() {
             if touched.contains(child) {
                 return Err(Fault::Defect(Defect::ConflictingBlockOps(*child)));
@@ -1290,8 +1456,159 @@ impl Kernel {
         for (child, parent) in &consumed {
             actions.push(BlockAction::Retire { block: *child, by: *parent });
         }
-        self.check_accounting(history, &blocks, &consumed, dispositions).map_err(Fault::Defect)?;
-        Ok(Plan { blocks, actions, dispositions: dispositions.to_vec() })
+        let redistribute = self.redistribute(&blocks, &splits)?;
+        self.check_accounting(history, &blocks, &consumed, dispositions, &redistribute, &splits)
+            .map_err(Fault::Defect)?;
+        Ok(Plan { blocks, actions, dispositions: dispositions.to_vec(), redistribute })
+    }
+
+    /// The replaced blocks and the block indices of their parts, read back off a plan
+    /// so a commit can derive the same redistribution it validated.
+    fn splits(actions: &[BlockAction]) -> Vec<(BlockId, Vec<usize>)> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                BlockAction::Decompose { block, into } => Some((*block, into.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Coverage the kernel hands to the frontier on its own authority: every message
+    /// the replaced block currently covers, split among the parts by provenance
+    /// intersection. Only the intersection is redistributed, so coverage the parts do
+    /// not carry stays where the dispositions put it. Intersections must be disjoint:
+    /// provenances may overlap freely, but no message may be handed to two parts.
+    fn redistribute(
+        &self,
+        pending: &[PendingBlock],
+        splits: &[(BlockId, Vec<usize>)],
+    ) -> Result<BTreeMap<MsgId, usize>, Fault> {
+        let mut default: BTreeMap<MsgId, usize> = BTreeMap::new();
+        for (target, into) in splits {
+            let current: BTreeSet<MsgId> = self
+                .state
+                .accounting
+                .iter()
+                .filter(|(_, accounted)| accounted.cover == Some(*target))
+                .map(|(msg, _)| *msg)
+                .collect();
+            for index in into {
+                let coverage = self.pending_coverage(&pending[*index]);
+                for msg in current.intersection(&coverage) {
+                    if let Some(first) = default.insert(*msg, *index) {
+                        return Err(Fault::Defect(Defect::FrontierOverlap { msg: *msg, first, second: *index }));
+                    }
+                }
+            }
+        }
+        Ok(default)
+    }
+
+    /// One frontier part. A copying part inherits its target's provenance and consumes
+    /// nothing, so the same frontier member can stand in for several generations
+    /// without its children being retired twice. A folding part behaves exactly like
+    /// `Op::Fold`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_part(
+        &self,
+        history: &History,
+        oi: usize,
+        pi: usize,
+        index: usize,
+        target: BlockId,
+        part: &FrontierPart,
+        consumed: &mut BTreeMap<BlockId, usize>,
+    ) -> Result<PendingBlock, Fault> {
+        let source = match part.copy_of {
+            Some(source) => source,
+            None => {
+                return self.resolve_fold(
+                    history,
+                    oi,
+                    index,
+                    &part.sources,
+                    &part.children,
+                    Some(target),
+                    &part.summary,
+                    part.tier,
+                    consumed,
+                )
+            }
+        };
+        if !part.sources.is_empty() || !part.children.is_empty() {
+            return Err(Fault::Defect(Defect::CopyWithSources { op: oi, part: pi }));
+        }
+        if source == target {
+            return Err(Fault::Defect(Defect::SelfCopy { op: oi, block: target, part: pi }));
+        }
+        // A copy declares provenance; it does not consume, claim or revive its source.
+        // The ordinary frontier member has already been consumed by the rollup being
+        // decomposed, so a retired source is the normal case, not an error. What the
+        // copy must not do is reach outside the frontier it is splitting, and that is
+        // checked next.
+        let copied = match self.state.blocks.get(&source) {
+            Some(b) if b.epoch != self.state.epoch => {
+                return Err(Fault::Defect(Defect::ForeignDependency { op: oi, dependency: source, epoch: b.epoch }))
+            }
+            Some(_) => source,
+            None => return Err(Fault::Defect(Defect::MissingDependency { op: oi, missing: source })),
+        };
+        if !self.frontier_contains(target, copied) {
+            return Err(Fault::Defect(Defect::CopyOutsideFrontier { op: oi, block: copied, part: pi }));
+        }
+        let copied_tier = self.state.blocks.get(&copied).map(|b| b.tier).unwrap_or(0);
+        if part.tier < copied_tier {
+            return Err(Fault::Defect(Defect::TierBelowChild {
+                op: oi,
+                child: copied,
+                tier: part.tier,
+                child_tier: copied_tier,
+            }));
+        }
+        let covered = self.covered_text(&self.transitive_sources(copied));
+        fold::check_summary(oi, &part.summary, &covered)?;
+        Ok(PendingBlock {
+            epoch: history.epoch(),
+            tier: part.tier,
+            summary: part.summary.clone(),
+            sources: Vec::new(),
+            children: Vec::new(),
+            copied: vec![copied],
+        })
+    }
+
+    /// Whether `member` is part of `root`'s declared frontier: root itself, or a block
+    /// reachable from it through the consumption and copy edges the projection
+    /// already honours. Successive decompositions stack these edges, so the test is
+    /// the transitive closure rather than one generation.
+    fn frontier_contains(&self, root: BlockId, member: BlockId) -> bool {
+        let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+        let mut stack: Vec<BlockId> = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if id == member {
+                return true;
+            }
+            if let Some(block) = self.state.blocks.get(&id) {
+                stack.extend(block.children.iter().copied());
+                stack.extend(block.copied.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// The joined source text of a provenance set, in projection order.
+    fn covered_text(&self, sources: &BTreeSet<MsgId>) -> String {
+        let mut text: Vec<&str> = Vec::new();
+        for item in &self.state.binding.items {
+            if sources.contains(&item.id) {
+                text.push(item.content.as_str());
+            }
+        }
+        text.join("\n")
     }
 
     /// The view the proposal was prepared against must exist and belong to the
@@ -1305,48 +1622,6 @@ impl Kernel {
             return Err(Fault::Defect(Defect::BaseViewEpoch { view: view.epoch, history: history.epoch() }));
         }
         Ok(())
-    }
-
-    /// Every op that produces a block, in proposal order. A block's position in this
-    /// vector is the index `Disposition::cover` refers to.
-    fn resolve_blocks(
-        &self,
-        history: &History,
-        ops: &[Op],
-        dispositions: &[Disposition],
-        consumed: &mut BTreeMap<BlockId, usize>,
-    ) -> Result<Vec<PendingBlock>, Fault> {
-        let mut blocks: Vec<PendingBlock> = Vec::new();
-        for (oi, op) in ops.iter().enumerate() {
-            let index = blocks.len();
-            match op {
-                Op::Fold { sources, children, summary, tier } => {
-                    blocks.push(self.resolve_fold(history, oi, index, sources, children, summary, *tier, consumed)?);
-                }
-                Op::FoldRange { range, children, summary, tier } => {
-                    let b = self.expand_range(history, oi, index, range, children, summary, *tier, dispositions, consumed)?;
-                    blocks.push(b);
-                }
-                _ => {}
-            }
-        }
-        Ok(blocks)
-    }
-
-    /// Every op that transitions an existing block, in proposal order.
-    fn resolve_actions(&self, history: &History, ops: &[Op], touched: &mut BTreeSet<BlockId>) -> Result<Vec<BlockAction>, Fault> {
-        let mut actions: Vec<BlockAction> = Vec::new();
-        for (oi, op) in ops.iter().enumerate() {
-            match op {
-                Op::Restore { block } => actions.push(self.resolve_restore(oi, block, touched)?),
-                Op::Unfold { block } => actions.push(self.resolve_unfold(oi, block, touched)?),
-                Op::Refold { block, summary, tier } => {
-                    actions.push(self.resolve_refold(history, oi, block, summary, *tier, touched)?)
-                }
-                _ => {}
-            }
-        }
-        Ok(actions)
     }
 
     fn resolve_restore(&self, oi: usize, r: &BlockRef, touched: &mut BTreeSet<BlockId>) -> Result<BlockAction, Fault> {
@@ -1418,6 +1693,7 @@ impl Kernel {
         index: usize,
         sources: &[MsgRef],
         children: &[BlockId],
+        supersedes: Option<BlockId>,
         summary: &str,
         tier: u8,
         consumed: &mut BTreeMap<BlockId, usize>,
@@ -1440,8 +1716,15 @@ impl Kernel {
         self.check_children(oi, children, index, consumed)?;
         self.check_tier_above_children(oi, children, tier)?;
         self.check_group_complete(oi, &items, history)?;
-        self.check_fold_sources(oi, &items, summary, children)?;
-        Ok(PendingBlock { epoch: history.epoch(), tier, summary: summary.to_string(), sources: items, children: children.to_vec() })
+        self.check_fold_sources(oi, &items, summary, children, supersedes)?;
+        Ok(PendingBlock {
+            epoch: history.epoch(),
+            tier,
+            summary: summary.to_string(),
+            sources: items,
+            children: children.to_vec(),
+            copied: Vec::new(),
+        })
     }
 
     /// A fold of a grouped exchange takes the whole exchange: a summary that
@@ -1465,9 +1748,16 @@ impl Kernel {
     /// The list spelling answers to the same rules as a range: no re-folding of
     /// covered material, and the summary must be a summary. Blocks this op consumes
     /// are the exception: their span becomes part of this block's material.
-    fn check_fold_sources(&self, oi: usize, items: &[ViewItem], summary: &str, children: &[BlockId]) -> Result<(), Fault> {
+    fn check_fold_sources(
+        &self,
+        oi: usize,
+        items: &[ViewItem],
+        summary: &str,
+        children: &[BlockId],
+        supersedes: Option<BlockId>,
+    ) -> Result<(), Fault> {
         let ids: Vec<MsgId> = items.iter().map(|i| i.id).collect();
-        self.check_overlap(oi, &ids[..], children)?;
+        self.check_overlap(oi, &ids[..], children, supersedes)?;
         let joined: Vec<&str> = items.iter().map(|i| i.content.as_str()).collect();
         fold::check_summary(oi, summary, &joined.join("\n"))?;
         Ok(())
@@ -1526,16 +1816,23 @@ impl Kernel {
         pending: &[PendingBlock],
         consumed: &BTreeMap<BlockId, usize>,
         dispositions: &[Disposition],
+        redistribute: &BTreeMap<MsgId, usize>,
+        splits: &[(BlockId, Vec<usize>)],
     ) -> Result<(), Defect> {
         let seen = index_dispositions(history, dispositions)?;
+        let parts: BTreeSet<usize> = splits.iter().flat_map(|(_, into)| into.iter().copied()).collect();
         let coverage: Vec<BTreeSet<MsgId>> = pending.iter().map(|p| self.pending_coverage(p)).collect();
         let mut claimed: BTreeSet<usize> = BTreeSet::new();
         for m in history.items() {
-            let d = match seen.get(&m.id) {
-                Some(d) => *d,
-                None => return Err(Defect::Unaccounted(m.id)),
-            };
-            self.claim(m.id, d, &coverage, consumed, &mut claimed)?;
+            self.claim(
+                m.id,
+                seen.get(&m.id).copied(),
+                redistribute.get(&m.id).copied(),
+                &parts,
+                &coverage,
+                consumed,
+                &mut claimed,
+            )?;
         }
         // A block nothing covers is unreachable material: its creation would be a
         // commit that loses content, so it is refused before ids are allocated.
@@ -1547,18 +1844,39 @@ impl Kernel {
         Ok(())
     }
 
-    /// Record which pending block this message's disposition claims. A carried
-    /// disposition claims whatever its accepted cover names, unless this commit
-    /// consumes that block, in which case the claim moves to the parent.
+    /// Record which pending block this message's coverage belongs to. A message the
+    /// kernel redistributes needs no disposition and is claimed by the part the
+    /// intersection assigned it to. An explicit disposition may withdraw that
+    /// coverage or change its retention, but it may not hand the message to a
+    /// different block: the replaced block's coverage is redistributed, not
+    /// re-invented. A carried disposition claims whatever its accepted cover names,
+    /// unless this commit consumes or replaces that block, in which case the claim
+    /// moves to the parent or to the redistributed part.
     fn claim(
         &self,
         msg: MsgId,
-        d: &Disposition,
+        d: Option<&Disposition>,
+        default: Option<usize>,
+        parts: &BTreeSet<usize>,
         coverage: &[BTreeSet<MsgId>],
         consumed: &BTreeMap<BlockId, usize>,
         claimed: &mut BTreeSet<usize>,
     ) -> Result<(), Defect> {
+        let d = match d {
+            Some(d) => d,
+            None => match default {
+                Some(index) => {
+                    claimed.insert(index);
+                    return Ok(());
+                }
+                None => return Err(Defect::Unaccounted(msg)),
+            },
+        };
         if d.carry {
+            if let Some(index) = default {
+                claimed.insert(index);
+                return Ok(());
+            }
             if let Some(cover) = self.state.accounting.get(&msg).and_then(|a| a.cover) {
                 if let Some(parent) = consumed.get(&cover) {
                     claimed.insert(*parent);
@@ -1574,6 +1892,16 @@ impl Kernel {
             Some(s) => s,
             None => return Err(Defect::CoverOutOfRange { msg, index }),
         };
+        if let Some(expected) = default {
+            if expected != index {
+                return Err(Defect::FrontierCoverInvented { msg, index });
+            }
+        } else if parts.contains(&index) {
+            // The replaced block did not cover this message, so no frontier part
+            // inherits it: naming a part here would mint coverage the decomposition
+            // never had. Retain it, omit it, or fold it explicitly instead.
+            return Err(Defect::FrontierCoverInvented { msg, index });
+        }
         if !set.contains(&msg) {
             return Err(Defect::CoverNotInSources { msg, index });
         }
@@ -1584,6 +1912,9 @@ impl Kernel {
     fn pending_coverage(&self, p: &PendingBlock) -> BTreeSet<MsgId> {
         let mut set: BTreeSet<MsgId> = p.sources.iter().map(|s| s.id).collect();
         for c in &p.children {
+            set.extend(self.transitive_sources(*c));
+        }
+        for c in &p.copied {
             set.extend(self.transitive_sources(*c));
         }
         set
@@ -1680,11 +2011,16 @@ impl State {
             self.check_cover(*msg, block, &mut sources)?;
             Self::claim_position(&mut taken, seq, block)?;
         }
-        // A summary stands at the earliest token of everything it represents, so two
-        // blocks sharing one anchor would replace the same span twice. Rendering
-        // refuses that, and a state the renderer refuses is not a state acceptance
-        // may record, so the same rule belongs here.
-        let mut anchors: BTreeMap<Seq, BlockId> = BTreeMap::new();
+        // A summary is emitted at the first message it covers, so two blocks claiming
+        // one emission token would replace the same span twice. Rendering refuses that,
+        // and a state the renderer refuses is not a state acceptance may record, so the
+        // same rule belongs here.
+        //
+        // Provenance order is *not* a position and must not be checked like one: two
+        // blocks may legitimately begin at the same message — that is exactly what a
+        // caller-directed frontier looks like once a former summary is split — and the
+        // first token a block's material reaches is a fact about its provenance, not a
+        // slot it occupies.
         let rendering: BTreeSet<BlockId> = taken.values().copied().collect();
         for block in rendering {
             let set = match sources.get(&block) {
@@ -1697,10 +2033,6 @@ impl State {
             };
             if let Some(msg) = set.intersection(&self.excluded).next() {
                 return Err(ProjectionError::ExcludedProvenance { block, msg: *msg });
-            }
-            let anchor = set.iter().filter_map(|id| seq_of.get(id)).map(|seq| *seq).min();
-            if let Some(anchor) = anchor {
-                Self::claim_position(&mut anchors, anchor, block)?;
             }
         }
         // A block that no disposition covers any more is inert rather than
@@ -1766,7 +2098,9 @@ impl State {
         Ok(())
     }
 
-    /// Every source a block represents, following child edges.
+    /// Every source a block represents, following consumption *and* copy edges. A
+    /// copied block represents what it copies: the edge is declared provenance, and
+    /// exclusion, identity and reconciliation all close over it.
     pub fn transitive_sources(&self, id: BlockId) -> BTreeSet<MsgId> {
         let mut out = BTreeSet::new();
         let mut seen = BTreeSet::new();
@@ -1778,6 +2112,7 @@ impl State {
             if let Some(blk) = self.blocks.get(&b) {
                 out.extend(blk.sources.iter().map(|s| s.id));
                 stack.extend(blk.children.iter().copied());
+                stack.extend(blk.copied.iter().copied());
             }
         }
         out
@@ -1791,27 +2126,28 @@ impl State {
 /// state that descends in tier fails `validate_provenance` and is refused at recovery
 /// instead of being loaded and re-published.
 fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
-    if b.sources.is_empty() && b.children.is_empty() {
+    if b.sources.is_empty() && b.children.is_empty() && b.copied.is_empty() {
         return Err(Defect::EmptySources { op: 0 });
     }
-    for c in &b.children {
+    for c in b.children.iter().chain(b.copied.iter()) {
         if !blocks.contains_key(c) {
             return Err(Defect::MissingDependency { op: 0, missing: *c });
         }
         if c == &id {
             return Err(Defect::Cycle(id));
         }
-        // Tier is monotone along consumption, and that has to hold of the state, not
-        // only of the proposals that built it: a durable block that sits *below* a
-        // child is refused here exactly like a missing dependency. Equality is legal
-        // — strict ascent belongs to the policy, not to the kernel.
-        let child = &blocks[c];
-        if b.tier < child.tier {
+        // Tier is monotone along declared provenance, and that has to hold of the
+        // state, not only of the proposals that built it: a durable block that sits
+        // *below* a block it consumes or copies is refused here exactly like a missing
+        // dependency. Equality is legal — strict ascent belongs to the policy, not to
+        // the kernel.
+        let dependency = &blocks[c];
+        if b.tier < dependency.tier {
             return Err(Defect::TierBelowChild {
                 op: 0,
                 child: *c,
                 tier: b.tier,
-                child_tier: child.tier,
+                child_tier: dependency.tier,
             });
         }
     }
@@ -1822,11 +2158,28 @@ fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) 
 /// and a live block may not sit under a live parent — consumption is exactly what
 /// makes a child non-renderable.
 fn check_retirement_status(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
-    match b.status {
+    match &b.status {
         BlockStatus::Retired(Retirement::Consumed(parent)) => {
-            let owns = blocks.get(&parent).map(|p| p.children.contains(&id)).unwrap_or(false);
+            let owns = blocks.get(parent).map(|p| p.children.contains(&id)).unwrap_or(false);
             if !owns {
                 return Err(Defect::ConflictingBlockOps(id));
+            }
+            Ok(())
+        }
+        BlockStatus::Retired(Retirement::Decomposed { into }) => {
+            // The parts record what replaced the block at the moment it was split; it is
+            // a historical fact, not a live obligation. A part is created active, and may
+            // later be consumed, split again or unfolded in its own right — demanding
+            // that every historical part stay live would make the second generation of a
+            // decomposition impossible to accept or to recover. Only a part that has
+            // vanished from the state leaves a decomposition naming nothing.
+            if into.is_empty() {
+                return Err(Defect::ConflictingBlockOps(id));
+            }
+            for part in into {
+                if !blocks.contains_key(part) {
+                    return Err(Defect::ConflictingBlockOps(id));
+                }
             }
             Ok(())
         }
@@ -1860,7 +2213,8 @@ fn check_acyclic(blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
             Mark::New => {}
         }
         marks.insert(id, Mark::Open);
-        for c in &blocks[&id].children {
+        let block = &blocks[&id];
+        for c in block.children.iter().chain(block.copied.iter()) {
             visit(*c, blocks, marks)?;
         }
         marks.insert(id, Mark::Done);
@@ -1913,6 +2267,7 @@ fn new_block(id: BlockId, b: &PendingBlock) -> Block {
         summary: b.summary.clone(),
         sources: b.sources.clone(),
         children: b.children.clone(),
+        copied: b.copied.clone(),
         status: BlockStatus::Active,
         restored: false,
         refolds: 0,
@@ -1937,17 +2292,27 @@ fn check_one_disposition(d: &Disposition, bound: &BTreeSet<MsgId>, seen: &mut BT
     Ok(())
 }
 
-/// Blocks this commit retires, mapped to the index of the consumer (`None` for a
-/// block that is simply unfolded).
-fn retired_targets(actions: &[BlockAction]) -> BTreeMap<BlockId, Option<usize>> {
-    let mut retired: BTreeMap<BlockId, Option<usize>> = BTreeMap::new();
+/// What became of a block this commit retired: split into parts, consumed by a
+/// parent, or dropped with nothing to stand for it.
+enum Fate {
+    Split,
+    Parent(usize),
+    Dropped,
+}
+
+/// Blocks this commit retires, mapped to what replaces them.
+fn retired_targets(actions: &[BlockAction]) -> BTreeMap<BlockId, Fate> {
+    let mut retired: BTreeMap<BlockId, Fate> = BTreeMap::new();
     for action in actions {
         match action {
             BlockAction::Unfold(block) => {
-                retired.insert(*block, None);
+                retired.insert(*block, Fate::Dropped);
             }
             BlockAction::Retire { block, by } => {
-                retired.insert(*block, Some(*by));
+                retired.insert(*block, Fate::Parent(*by));
+            }
+            BlockAction::Decompose { block, .. } => {
+                retired.insert(*block, Fate::Split);
             }
             _ => {}
         }
@@ -1955,17 +2320,11 @@ fn retired_targets(actions: &[BlockAction]) -> BTreeMap<BlockId, Option<usize>> 
     retired
 }
 
-/// Move a cover onto the surviving block, or drop it and stand the message again
-/// when the block it named is gone.
-fn remap_cover(entry: &mut Accounted, target: Option<usize>, ids: &[BlockId]) {
-    match target {
-        Some(parent) => entry.cover = Some(ids[parent]),
-        None => {
-            entry.cover = None;
-            if !entry.retain && entry.omit.is_none() {
-                entry.retain = true;
-            }
-        }
+/// Give the message its own text back when the block that covered it is gone.
+fn withdraw(entry: &mut Accounted) {
+    entry.cover = None;
+    if !entry.retain && entry.omit.is_none() {
+        entry.retain = true;
     }
 }
 

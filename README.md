@@ -30,13 +30,15 @@ never calls them.
 cargo test
 ```
 
-Observed with `cargo 1.99.1` / `rustc 1.99.1`: `37 passed` in the library
-(`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, and the
-`src/store/` and `src/journal.rs` unit tests), `65 passed` in `tests/conformance.rs`, `28 passed` in
-`tests/lifecycle.rs`, `11 passed` in `tests/findings.rs`, `29 passed` in
-`tests/slice.rs`, `50 passed` in `tests/durable.rs`, `2 passed` in
-`tests/durable_crash.rs`, `4 passed` in `tests/projection_cost.rs` and `1 passed` in `tests/tail_memory.rs` — 227 in total,
-plus one `compile_fail` doctest, so `cargo test` reports 228 runs.
+Observed with `cargo 1.99.1` / `rustc 1.99.1`: `96 passed` in the library
+(`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`, `src/retrieval.rs`, `src/discovery.rs`, and the
+`src/store/` and `src/journal.rs` unit tests), `67 passed` in `tests/conformance.rs`, `52 passed` in
+`tests/durable.rs`, `2 passed` in `tests/durable_crash.rs`, `1 passed` in
+`tests/exclusion_state_machine.rs`, `12 passed` in `tests/findings.rs`, `24 passed` in
+`tests/frontier.rs`, `39 passed` in `tests/lifecycle.rs`, `47 passed` in `tests/policy.rs`,
+`4 passed` in `tests/projection_cost.rs`, `1 passed` in `tests/scenario.rs`, `30 passed` in
+`tests/slice.rs` and `1 passed` in `tests/tail_memory.rs` — 376 in total,
+plus one `compile_fail` doctest, so `cargo test` reports 377 runs.
 
 Both integration binaries need no files outside this directory, so each compiled
 binary is self-contained:
@@ -54,7 +56,10 @@ possibly catch it (library, conformance, findings, lifecycle, slice for the kern
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
 restores `src/` from a pristine copy. Observed: **115/115 mutants killed**, no survivor
 (64 kernel/identity/tier mutants, 48 file-backed-store mutants and the three adapter
-mutants below). The tables name the check each mutant is aimed at catching;
+mutants below). That count predates frontier decomposition (kernel contract D11/D12):
+the anchor-uniqueness guard it once exercised no longer exists, and the two rows that
+named it were re-pointed at the emission-slot tests. Re-running `./mutants.sh` against
+this tree is required to re-establish the count. The tables name the check each mutant is aimed at catching;
 `MUTATION-EVIDENCE.log` lists every test that failed:
 
 | mutant | disabled guard | caught by |
@@ -94,7 +99,7 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | M33 | list form may re-fold covered material | `fold_list_rejects_sources_a_committed_block_already_covers` |
 | M34 | list form skips the summary rule | `fold_list_rejects_a_summary_that_is_the_source_text`, `fold_list_rejects_a_summary_that_is_only_whitespace` |
 | M35 | load accepts a disposition that both covers and omits | `recovery_rejects_a_disposition_that_both_covers_and_omits` |
-| M36 | *(retired)* render ignores two summaries at one anchor | the rule is enforced before rendering: `recovery_refuses_two_blocks_that_claim_one_position` refuses the state at load, and `S47` disables the same anchor claim at the write gate |
+| M36 | *(retired)* render ignores two summaries at one emission slot | the slot rule is enforced before rendering: `recovery_refuses_two_blocks_that_claim_one_position` refuses the state at load. There is no anchor rule to disable any more — two blocks may share a provenance anchor and still render (kernel contract D12) |
 | M37 | refold on a block that was never restored | `refold_requires_the_block_to_be_restored_first` |
 | M38 | refold may lower the tier | `refold_cannot_regress_the_tier` |
 | M39 | a `carry` disposition may also carry flags | `a_carry_disposition_cannot_also_carry_flags` |
@@ -118,9 +123,9 @@ mutants below). The tables name the check each mutant is aimed at catching;
 | M57 | a retired child survives the consumer that retired it | `invalidating_a_consuming_parent_drops_the_retired_child_that_names_it` |
 | M58 | a range fold skips the child-tier guard | `a_range_fold_refuses_a_parent_below_its_child_tier` |
 | M59 | a range cover is indexed by the op ordinal | `a_restore_before_a_range_shifts_the_cover_ordinal` |
-| M60 | a refusal keeps the state it published before it checked | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded` |
-| S46 | two blocks may claim one order token | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
-| S47 | two blocks may stand at one anchor | `two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded`, `recovery_refuses_two_blocks_that_claim_one_position` |
+| M60 | a refusal keeps the state it published before it checked | `an_exclusion_that_would_strand_a_block_is_refused_and_publishes_nothing` |
+| S46 | two blocks may claim one order token | `recovery_refuses_two_blocks_that_claim_one_position` |
+| S47 | *(retired)* two blocks may stand at one anchor | no longer a guard: provenance order is not a position, so two blocks may share an anchor and still render at distinct slots (`two_summaries_that_share_a_provenance_anchor_still_render_at_distinct_slots`, kernel contract D12) |
 | S48 | covered messages rebuild their block on every check | `validating_a_wide_block_costs_work_proportional_to_its_width`, `validating_a_wide_block_stays_within_a_small_multiple_of_its_width` |
 | S51 | rendering rebuilds a block on every message | `rendering_a_wide_block_costs_work_proportional_to_its_width`, `rendering_a_wide_block_stays_within_a_small_multiple_of_its_width` |
 | S53 | loading a state skips the projection gate | `recovery_rejects_a_committed_projection_that_dangles`, `recovery_rejects_accounting_for_a_message_outside_the_binding`, `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message` |

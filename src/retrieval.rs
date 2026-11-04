@@ -77,10 +77,14 @@ pub fn at_slot(kernel: &Kernel, history: &History, view: &RenderView, index: usi
 /// one this parent consumed (the kernel retires a nested block into its parent, so
 /// "nested" and "consumed" are the same relation here).
 fn nested(child: &Block, parent: BlockId) -> bool {
-    match child.status {
+    match &child.status {
         BlockStatus::Active => true,
-        BlockStatus::Retired(Retirement::Consumed(by)) => by == parent,
+        BlockStatus::Retired(Retirement::Consumed(by)) => *by == parent,
         BlockStatus::Retired(Retirement::Unfolded) => false,
+        // A decomposed block was split into its own parts rather than folded into a
+        // parent: its material now stands in those parts, so it is not part of any
+        // parent's material.
+        BlockStatus::Retired(Retirement::Decomposed { .. }) => false,
     }
 }
 

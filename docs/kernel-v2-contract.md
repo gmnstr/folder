@@ -230,6 +230,89 @@ times a summary was replaced, not to certify any of them.
 carries epoch, view, identity, order token and content (and store/incarnation);
 a string never resolves (`src/kernel.rs:64-73`, kept).
 
+### D11 — A decomposition is caller-directed, atomic, and redistributes the intersection
+
+`Op::Decompose { block: BlockRef, parts: Vec<FrontierPart> }` replaces one block
+with its caller-named parts in a single transaction. A `FrontierPart` is either a
+fold (`sources`, `children`, `summary`, `tier`) or a copy (`copy_of`, `summary`,
+`tier`), never both.
+
+A decomposition is not a new projection primitive: each fold part resolves under
+exactly the rules `Op::Fold` resolves under, and each copy part under the rules of
+declared provenance. What is new is only (a) the atomicity, (b) the provenance
+edge, and (c) the redistribution below.
+
+* **Copy parts are provenance, not consumption.** `copy_of` names one block, which
+  must lie in the decomposed block's frontier closure — the transitive union of
+  `children` and `copied` edges reachable from the target
+  (`Defect::CopyOutsideFrontier`). The named block may be *retired*: a
+  `Retired(Consumed(parent))` member is the ordinary case, because that is what a
+  frontier looks like after a rollup. Copying neither re-consumes it, nor removes
+  the parent's claim, nor revives it; it records `Block.copied` and inherits the
+  block's provenance. A part may not copy the target itself (`Defect::SelfCopy`)
+  or declare sources or children of its own (`Defect::CopyWithSources`), and the
+  same block may not be copied twice in one decomposition
+  (`Defect::DuplicateCopy`). Because a copy takes no coverage of its own, the same
+  block may be copied again by a later generation.
+* **The replaced block retires as `Retirement::Decomposed { into }`**, listing the
+  parts in proposal order. A part may itself be consumed, split again or unfolded
+  later: `into` is the historical record of one commit, not a live obligation, and
+  recovery requires only that the named parts still exist.
+* **Redistribution is computed, not supplied.** For every part the kernel
+  intersects *the messages the replaced block currently covers*
+  (`accounting[m].cover == Some(target)`) with *the part's declared coverage*
+  (its own sources plus the transitive provenance of its children and copies).
+  These intersections must be pairwise disjoint (`Defect::FrontierOverlap`), which
+  is a stronger demand than disjointness of the provenances themselves: two parts
+  may each stand for the same retained message, but no message may be handed to
+  two parts. The intersection is applied before dispositions, so a message the
+  replaced block covered needs no disposition to keep a cover.
+* **Dispositions may narrow, never mint.** Over the redistributed default an
+  explicit disposition may agree, change retention (cover + `retain`), or withdraw
+  the cover (`retain` alone). Naming a part for a message the replaced block did
+  not currently cover is `Defect::FrontierCoverInvented`: a caller who wants such a
+  message represented makes a fold, not a coverage claim. This is why the kernel,
+  not the caller, reconstructs the coverage — otherwise every decomposition would
+  have to restate what the replaced block already said.
+* **All-or-nothing.** No part is created if any part is refused, and the target is
+  not retired. A refused decomposition allocates no identity (`next_block` does not
+  advance), exactly like a refused fold.
+* **An empty frontier is an unfold.** `parts: []` resolves to
+  `BlockAction::Unfold(target)` — the action `Op::Unfold` produces — so acceptance,
+  accounting, rendering and recovery cannot distinguish the two. That is the
+  honest reading of "decompose into nothing": it means what unfolding means, and
+  the accounting treats it identically, including the withdrawal of covers.
+* **Provenance closure includes copies.** `Block.copied` participates in
+  `transitive_sources` (so `CoverNotInBlock`, `TierBelowChild`, retrieval,
+  discovery provenance and reconciliation all see copied material), in
+  `check_acyclic`, and in `check_block_shape`. A copy therefore drops when what it
+  copied drops, and a strict exclusion inside a copied block's provenance stops
+  that block rendering, exactly as for a folded provenance.
+
+### D12 — Provenance order is not a position; the emission slot is
+
+`Rendered::Summary` carries two order tokens that used to be one:
+
+* `at` — the first message the block *currently covers*. This is the slot the
+  projection prints the summary at, and it is the token a hit quotes.
+* `first_seq` — the smallest order token in the block's transitive provenance
+  (`Kernel::block_anchor`). It does not move when coverage moves.
+
+They coincide for an untouched block and diverge as soon as the first provenance
+message is retained, omitted, or covered by another block — and they diverge
+permanently after one cover is withdrawn. Uniqueness is a property of positions,
+so the kernel checks it on `at` only: two summaries may not be emitted at one
+token, but any number of blocks may share a provenance anchor and all of them
+render. Anchor uniqueness is gone from `render_plan` and from recovery; only
+`ProjectionError::DuplicateBlockPosition` on the emission slot remains, and in
+accepted state it is unreachable by construction (one cover per message), so it
+guards hand-assembled `State`s rather than ordinary commits.
+
+The removal is not a loosening of I6: it is the correction of a category error.
+A block's provenance order answers "what does this summary stand for"; a render
+slot answers "where does it stand". Recovery and rendering check the second, and
+`BlockRef.anchor` compares the first.
+
 ## 2. Lifecycle rules, stated as rejections
 
 Each rule is a named error; none is repaired implicitly.
@@ -256,6 +339,13 @@ Each rule is a named error; none is repaired implicitly.
 | block reference with the wrong incarnation | `RefError::WrongIncarnation` |
 | block reference whose anchor moved | `RefError::AnchorMoved` |
 | block reference minted before a refold replaced the summary it named | `RefError::SummarySuperseded` |
+| decompose a block the same proposal also restores, refolds or unfolds | `Defect::ConflictingBlockOps` |
+| decompose into two parts whose current-coverage intersections overlap | `Defect::FrontierOverlap` |
+| name a copy part outside the decomposed block's frontier | `Defect::CopyOutsideFrontier` |
+| copy the block being decomposed | `Defect::SelfCopy` |
+| copy one block twice in one decomposition | `Defect::DuplicateCopy` |
+| give a copy part its own sources or children | `Defect::CopyWithSources` |
+| cover a message the replaced block did not cover with a decomposition part | `Defect::FrontierCoverInvented` |
 
 ## 3. Invariants (accepted state always satisfies)
 
@@ -301,7 +391,7 @@ Which party owes which promise:
 * **I6** Rendering is a pure, fallible function of accepted state plus history.
   On successful projection a retained bound message appears verbatim, including
   when it is also covered; an omitted message does not appear verbatim. Each
-  covered block emits one summary at its earliest covered message, while the
+  covered block emits one summary at its earliest covered message (`Rendered::Summary::at`), while the
   summary's `first_seq` reports its transitive provenance anchor. Thus a pinned
   cover can appear both verbatim and in a summary, and an omitted message can
   appear nowhere. Ordinary omission suppresses verbatim output only: a rendered
@@ -708,3 +798,88 @@ The claim the reviewer could not settle without running code — whether the gua
 fire — was settled here instead: the mutation harness kills the `spent` mutant
 (`M53`) and the unrecorded-lifetime mutant (`M55`), and the doctest above was run
 both ways during remediation.
+
+## 8. Frontier decomposition (stage 4 record)
+
+This section records what D11 and D12 became in the tree, which tests pin them,
+and the two arguments that are easy to state wrongly.
+
+### 8.1 Surface
+
+| item | shape |
+| --- | --- |
+| `kernel::FrontierPart` | `{ sources: Vec<MsgRef>, children: Vec<BlockId>, copy_of: Option<BlockId>, summary: String, tier: u8 }` |
+| `kernel::Op::Decompose` | `{ block: BlockRef, parts: Vec<FrontierPart> }` |
+| `kernel::Retirement::Decomposed` | `{ into: Vec<BlockId> }` (so `Retirement` and `BlockStatus` are `Clone`, not `Copy`) |
+| `kernel::Block::copied` | `Vec<BlockId>` — declared provenance edges, written by every commit |
+| `kernel::BlockAction::Decompose` | `{ block: BlockId, into: Vec<usize> }` — indices into the plan's block vector |
+| `kernel::Plan::redistribute` | `BTreeMap<MsgId, usize>` — message → part index, computed in `resolve` |
+| `kernel::Rendered::Summary::at` | the emission slot; `first_seq` stays the provenance anchor |
+
+`copy_of` sits on the part rather than on `Op::Fold`/`Op::FoldRange` so that no
+existing `Op` literal changes shape. A copy is only meaningful inside a
+decomposition anyway: a standalone fold that only copies a block would produce a
+block with no coverage of its own, which I2 already refuses as
+`Defect::UncoveredBlock`.
+
+### 8.2 Reuse of the fold rule
+
+Parts re-attribute material the replaced block currently covers, so the overlap
+test had to learn about supersession. `Kernel::check_overlap` now takes
+`supersedes: Option<BlockId>` and skips a covering block when it is a declared
+child *or* the superseded target; `Op::Fold` and `Op::FoldRange` pass `None`, a
+folding part passes `Some(target)`. Consumed children need no exception: their
+coverage was already remapped to the target when they were consumed, so a part
+that folds a child's span meets only the target's cover.
+
+### 8.3 Two arguments, stated correctly
+
+**Redistribution is not disposition-driven.** "One cover per message" alone does
+not make the intersections disjoint — it only makes the *result* disjoint once
+dispositions are applied. The kernel therefore validates pairwise disjointness of
+the full intersections *before* any disposition is read, and applies them as
+defaults. A disposition that withdraws a message cannot hide an overlap, because
+the overlap is refused before withdrawal is considered.
+
+**The invalidation graph cannot cycle.** Consumption edges point from a child to a
+parent created later in the same commit; `copied` edges point to blocks that
+already existed when the part was resolved; `Decomposed { into }` edges point to
+parts created in the same commit. Nothing points backwards into the future of a
+chain, and `check_acyclic` walks `children ∪ copied`. Recovery's invalidation is a
+monotone least fixpoint over those edges, so it terminates and can only drop the
+copies, parts and parents of a dropped block — never an unrelated one.
+`reconciliation_drops_copies_with_what_they_copied` loads such a state through
+`Kernel::from_state` and reconciles it.
+
+### 8.4 Tests
+
+`tests/frontier.rs` (24 tests) covers the decisions directly: redistribution with
+no disposition at all, retired-child copies, frontier containment, overlapping
+intersections, withdrawal, refusal to invent or move coverage, empty-frontier
+equivalence with `Op::Unfold` (status, accounting, projection, revisions),
+shared-anchor rendering with distinct slots, second-generation copies, exclusion
+closure over copy edges, allocation-free refusal, encoder and recovery round
+trips, previous-payload decoding, both reconciliation closures, carried
+dispositions, and multiple exclusions in one proposal. Invariants that changed
+shape keep their guard in the suites that owned them: conformance and slice both
+now assert that shared anchors *render* while a forged duplicate emission slot is
+still refused, and discovery asserts that a hit's anchor moves with the slot.
+
+### 8.5 Store format
+
+`Retirement::Decomposed`, `Block.copied` and `Op::Decompose` are new payload
+content, so payload frames carry one more kind (`KIND_PAYLOAD_V2 = 3`) while the
+envelope format stays 1.0 (`docs/durable-store.md` §2.2). Old frames keep their
+kind and decode exactly as before, through `decode_state_v1`, with `copied`
+defaulting to empty; new appends use kind 3; no store is rewritten in place.
+
+### 8.6 Limits
+
+* Parts are new blocks with new identities; the target's `BlockRef` is invalid
+  after the commit, and `Retirement::Decomposed` carries the part ids precisely so
+  a reader can follow the split without guessing.
+* `into` is a record, not a constraint: a part may later be consumed, split again
+  or unfolded. Only a missing part (a corrupted block table) is a defect.
+* Nothing here makes decomposition hierarchical in the *projection* sense —
+  rendering still emits one summary per covered block, so a part is summarised at
+  its own slot and never nested inside its siblings.

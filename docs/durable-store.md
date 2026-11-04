@@ -55,13 +55,30 @@ store is `ForeignStore`.
 | --- | --- | --- |
 | 0 | 4 | magic `ACPF` |
 | 4 | 4 | body length |
-| 8 | 1 | kind (`1` payload, `2` commit) |
+| 8 | 1 | kind (`1` payload, `2` commit, `3` payload in the current encoding) |
 | 9 | 3 | reserved, must be zero |
 | 12 | 4 | CRC-32/IEEE over header bytes 0..12 followed by the body |
 | 16 | n | body |
 
-* `kind = 1` (payload): body is the encoded `State` (§3).
+* `kind = 1` (payload): body is the encoded `State` — the encoding every journal
+  written before frontier decomposition used. It is still decoded, byte for byte,
+  by `codec::decode_state_v1`; a block read this way has no `copied` field and
+  gets an empty one.
+* `kind = 3` (payload): body is the encoded `State` in the current encoding, which
+  can carry `Block.copied`, `Retirement::Decomposed` and `Op::Decompose`. Every
+  write appends this kind.
 * `kind = 2` (commit): body is the 8-byte `commit_rev`.
+
+The envelope format does **not** move: it stays 1.0. A frame names its own body
+encoding, so persisting new content needs no preamble rewrite — and a preamble
+rewrite would mean mutating a live store, which nothing here does. Three
+consequences, all intended:
+
+* an existing journal keeps decoding exactly as before;
+* a mixed journal (old frames, then the new kind) is unambiguous, because the kind
+  travels with each frame rather than with the file;
+* an older binary meeting kind 3 refuses it as `CorruptFrame { defect:
+  UnknownKind }` instead of misparsing it as a shorter `State`.
 
 The commit frame is the commit point. There is no other commit marker, no in-band length trailer and
 no dependency on the file's size being consistent with its contents.
@@ -140,14 +157,19 @@ half of it: `State::validate_provenance` for the block graph
 (`check_block_shape`, `check_retirement_status`, `check_acyclic`) and the projection invariants
 acceptance applies (`UnboundAccounting`, `Contradictory`, `Unaccounted`, `OmittedWithoutReason`,
 `DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`, `DuplicateBlockPosition`). The last one is
-the renderer's position rule rather than a coverage rule: a summary stands at the earliest token of
-everything it represents, so two blocks may not claim one message order token and may not share one
-anchor. Rendering enforced it and acceptance did not, which let a caller withdraw part of a block's
-coverage, fold the withdrawn message into a second block at the same anchor, and commit a state
-`render_plan` refuses forever — a durable journal that could not be rendered. `Kernel::accept`
-therefore applies the whole predicate after it publishes and rolls the state back on failure, so the
-in-memory path the recorders gate is not the only one that can produce a state: the rule holds
-before the commit exists, not only before it is written. An empty accounting map stays legal —
+the renderer's position rule rather than a coverage rule: a summary stands at the first message the
+block currently covers, so two summaries may not be emitted at one message order token. It says
+nothing about provenance — two blocks may share a provenance anchor, since that number answers "what
+does this summary stand for", not "where does it stand" (`docs/kernel-v2-contract.md` D12). Because
+the slot is re-derived from current coverage on every render, a caller that withdraws a cover moves
+a summary's slot instead of colliding with another block's, so that case is legal by construction.
+The case that remains is exclusion: a commit that excludes an identity a standing block still holds
+in its provenance is refused after publication. `Kernel::accept` therefore applies the whole
+predicate after it publishes and restores the clone it took before, so a state the renderer would
+refuse never becomes the in-memory truth — the rule holds for the commit that never leaves this
+process, not only for the one that is written to a journal.
+`an_exclusion_that_would_strand_a_block_is_refused_and_publishes_nothing` pins the rollback — the
+refused commit leaves no exclusion, no revision and no block behind. An empty accounting map stays legal —
 after an invalidating rewrite the projection is a declared gap, and a re-projection is what fills
 it. Recovery validates every state it reads back, and the journal is the only copy that survives a
 process, so a state refused on the way in must be refused on the way out — otherwise the host

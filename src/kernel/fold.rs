@@ -98,10 +98,16 @@ impl std::fmt::Display for RangeError {
 
 /// One item of the model-visible projection, in render order. A summary stands in
 /// for everything it covers; a message is rendered because it survived.
+///
+/// `at` is the slot the summary was emitted at — the order token of the earliest
+/// message it currently covers. `first_seq` is a fact about provenance instead: the
+/// earliest token its material reaches transitively. The two differ as soon as a
+/// block covers material that starts earlier than the part of it that still renders
+/// (a retained message, a split frontier), and only `at` is a position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rendered {
     Message { msg: MsgId, seq: Seq, content: String },
-    Summary { block: BlockId, summary: String, covers: Vec<MsgId>, first_seq: Seq },
+    Summary { block: BlockId, summary: String, covers: Vec<MsgId>, at: Seq, first_seq: Seq },
 }
 
 /// One slot of a frozen projection. A message slot carries the capability the host
@@ -205,7 +211,7 @@ impl Kernel {
         // one stood for.
         self.check_span_blocks(oi, start, end, children)?;
         let ids: Vec<MsgId> = span.iter().map(|m| m.id).collect();
-        self.check_overlap(oi, &ids, children)?;
+        self.check_overlap(oi, &ids, children, None)?;
         check_range_coverage(oi, index, &span, dispositions, children, self)?;
         check_range_summary(oi, summary, &span)?;
         self.check_children(oi, children, index, consumed)?;
@@ -217,6 +223,7 @@ impl Kernel {
             summary: summary.to_string(),
             sources: items,
             children: children.to_vec(),
+            copied: Vec::new(),
         })
     }
 
@@ -260,12 +267,19 @@ impl Kernel {
     }
 
     /// No source may already be represented by a committed block, unless this op
-    /// consumes that block: then the material changes hands rather than being
-    /// attributed twice. Both spellings of a fold share this rule.
-    pub(crate) fn check_overlap(&self, oi: usize, ids: &[MsgId], children: &[BlockId]) -> Result<(), Fault> {
+    /// consumes that block or supersedes it as a decomposition target: then the
+    /// material changes hands rather than being attributed twice. Every spelling of
+    /// a block-producing op shares this rule.
+    pub(crate) fn check_overlap(
+        &self,
+        oi: usize,
+        ids: &[MsgId],
+        children: &[BlockId],
+        supersedes: Option<BlockId>,
+    ) -> Result<(), Fault> {
         for &id in ids {
             if let Some(block) = self.state.accounting.get(&id).and_then(|a| a.cover) {
-                if children.contains(&block) {
+                if children.contains(&block) || supersedes == Some(block) {
                     continue;
                 }
                 return Err(Fault::Range { op: oi, err: RangeError::OverlapsCommitted { at: id, block } });
@@ -351,22 +365,16 @@ impl Kernel {
             taken.insert(m.seq, block);
             plan.entry(block).or_insert(RenderPlan { at: m.seq });
         }
-        // Distinct emitted summaries may not report the same transitive provenance
-        // anchor, even if their earliest currently covered positions differ.
-        let mut anchors: BTreeMap<Seq, BlockId> = BTreeMap::new();
-        for block in plan.keys().copied().collect::<Vec<BlockId>>() {
-            if let Some(anchor) = self.block_anchor(block) {
-                if let Some(previous) = anchors.insert(anchor, block) {
-                    return Err(ProjectionError::DuplicateBlockPosition { first: previous, second: block });
-                }
-            }
-        }
+        // Provenance order is not a render position and is deliberately not checked
+        // here: two blocks may begin at the same token — a split frontier does — while
+        // each still renders at the first message it actually covers.
         Ok(plan)
     }
 
-    /// Build the summary item for one block: `first_seq` is the earliest order
-    /// token it represents transitively, so a chained block reports the start of
-    /// the material it stands for, not of its own source list.
+    /// Build the summary item for one block. `at` is the slot the walk emits it at,
+    /// taken from the plan; `first_seq` is the earliest order token the block
+    /// represents transitively, so a chained or copied block reports the start of the
+    /// material it stands for, not of its own source list.
     fn render_summary(
         &self,
         block: BlockId,
@@ -377,7 +385,11 @@ impl Kernel {
             Some(b) if b.epoch == self.state.epoch && b.is_active() => b,
             _ => return Err(ProjectionError::DanglingCover { msg, block }),
         };
-        let first_seq = self.block_anchor(block).or_else(|| plan.get(&block).map(|p| p.at)).unwrap_or(Seq(0));
+        let at = match plan.get(&block) {
+            Some(entry) => entry.at,
+            None => return Err(ProjectionError::DanglingCover { msg, block }),
+        };
+        let first_seq = self.block_anchor(block).unwrap_or(at);
         let covers: Vec<MsgId> = self
             .state
             .binding
@@ -386,7 +398,7 @@ impl Kernel {
             .filter(|m| self.state.accounting.get(&m.id).and_then(|a| a.cover) == Some(block))
             .map(|m| m.id)
             .collect();
-        Ok(Rendered::Summary { block, summary: b.summary.clone(), covers, first_seq })
+        Ok(Rendered::Summary { block, summary: b.summary.clone(), covers, at, first_seq })
     }
 }
 

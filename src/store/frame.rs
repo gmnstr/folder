@@ -38,7 +38,7 @@ use crate::journal::{Kind, Record};
 use crate::kernel::State;
 use crate::{CommitRev, StoreId};
 
-use super::codec::decode_state;
+use super::codec::{decode_state, decode_state_v1};
 use super::crc::{crc32, crc32_pair};
 use super::stream::{drive, RecordsSink, ScanError};
 use super::StoreError;
@@ -78,6 +78,16 @@ pub const FLOOR_LEN: usize = FLOOR_FIELDS + 4;
 pub const KIND_PAYLOAD: u8 = 1;
 /// A frame body carrying only the revision the preceding payload is committed at.
 pub const KIND_COMMIT: u8 = 2;
+/// A payload body in the current encoding, which may carry copied provenance and
+/// decomposed retirement.
+///
+/// The envelope version stays where it is, because the frame already names its own
+/// body encoding here: a journal written before decomposition keeps `KIND_PAYLOAD`
+/// frames that decode exactly as they always did, and a journal that gained new
+/// frames since is still readable frame by frame rather than needing a rewrite. A
+/// reader that predates this tag refuses it as an unknown kind, which is the honest
+/// failure — it cannot know what the body means.
+pub const KIND_PAYLOAD_V2: u8 = 3;
 
 /// What survives of a journal after the scan stops at a damaged tail.
 ///
@@ -253,7 +263,11 @@ pub(crate) fn check_frame_store(kind: &Kind, at: usize, store: StoreId) -> Resul
 /// Interpret a checksum-valid body by its kind tag.
 pub(crate) fn classify(tag: u8, body: &[u8]) -> Result<Kind, FrameDefect> {
     match tag {
-        KIND_PAYLOAD => match decode_state(body) {
+        KIND_PAYLOAD => match decode_state_v1(body) {
+            Ok(state) => Ok(Kind::Payload { state }),
+            Err(error) => Err(FrameDefect::Payload(error)),
+        },
+        KIND_PAYLOAD_V2 => match decode_state(body) {
             Ok(state) => Ok(Kind::Payload { state }),
             Err(error) => Err(FrameDefect::Payload(error)),
         },
@@ -314,7 +328,7 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
 
 /// The payload half of a commit: the entire state.
 pub(crate) fn payload_frame(state: &State) -> Vec<u8> {
-    frame(KIND_PAYLOAD, &super::codec::encode_state(state))
+    frame(KIND_PAYLOAD_V2, &super::codec::encode_state(state))
 }
 
 /// The commit half: the revision the preceding payload becomes durable at.

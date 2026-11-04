@@ -48,7 +48,7 @@ use crate::{CommitRev, StoreId};
 use super::codec::encode_state;
 use super::frame::{
     commit_frame, preamble, payload_frame, scan, JournalScan, TailDamage, FRAME_HEADER_LEN,
-    FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD, PREAMBLE_LEN,
+    FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD, KIND_PAYLOAD_V2, PREAMBLE_LEN,
 };
 use super::stream::{drive, LatestSink, PositionsSink, RecordsSink, Scan, ScanError};
 use super::{io_error, sync_parent_dir, FaultPoint, LatestScan, OpenError, StoreError};
@@ -350,6 +350,11 @@ impl Journal {
     /// Is the payload frame encoded in `payload` exactly what the journal's last
     /// committed pair holds?
     ///
+    /// Both payload kinds are recognised, so a checkpoint taken after the encoding
+    /// gained the block's copied provenance still compares successfully; a file
+    /// whose last payload was written by an older encoding is refused rather than
+    /// rewritten, because the bytes — not merely the decoded state — are the tip.
+    ///
     /// The comparison seeks to the end of the committed prefix and compares in
     /// [`COMPARE_CHUNK`] pieces, so it costs one pass over the encoded state and
     /// one chunk of memory — the same order as the write it guards, and bounded
@@ -378,7 +383,7 @@ impl Journal {
             .seek(SeekFrom::Start(payload_at as u64))
             .map_err(|error| io_error("seek", &error))?;
         reader.read_exact(&mut header).map_err(|error| io_error("read", &error))?;
-        if header[..4] != FRAME_MAGIC || header[8] != KIND_PAYLOAD {
+        if header[..4] != FRAME_MAGIC || !matches!(header[8], KIND_PAYLOAD | KIND_PAYLOAD_V2) {
             return Ok(false);
         }
         let body_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;

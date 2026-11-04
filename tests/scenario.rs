@@ -139,7 +139,7 @@ fn commit_range(
 }
 
 fn status_of(host: &Host, block: BlockId) -> BlockStatus {
-    host.kernel.state().blocks.get(&block).expect("block").status
+    host.kernel.state().blocks.get(&block).expect("block").status.clone()
 }
 
 fn cover_of(host: &Host, msg: MsgId) -> Option<BlockId> {

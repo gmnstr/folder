@@ -40,7 +40,12 @@ structure Acc where
 inductive Status where
   | active
   | unfolded
+  /-- `Retirement::Consumed`: retired because a new block consumed this one. -/
   | consumed (parent : Nat)
+  /-- `Retirement::Decomposed { into }`: retired by a caller-directed decomposition; the
+  retired block names the parts that replaced it. The kernel treats this as the same
+  two-ended edge as consumption — the retired block drops when any part drops. -/
+  | decomposed (into : List Nat)
   deriving DecidableEq, Repr
 
 structure Block where
@@ -48,12 +53,19 @@ structure Block where
   children : List Nat
   /-- transitive provenance `P(b) = sources ∪ ⋃ P(children)`, fixed at creation -/
   prov     : List Msg
+  /-- durable copy edge (kernel v2 `copy_of`): the member block this block was copied from;
+  recovery, exclusion and reconciliation traverse it in addition to `children` -/
+  copyOf   : Option Nat := none
   status   : Status
   deriving DecidableEq, Repr
 
 structure State where
   /-- bound history in order-token order; no appends are modelled -/
   hist   : List Msg
+  /-- the group each message belongs to (`ViewItem.group`); used by the reconciliation
+  group-shape rule, which compares a block's declared group membership against the
+  rewired history's membership for the same group -/
+  groupOf : Msg → Option Nat
   acc    : Msg → Acc
   blocks : Nat → Option Block
   /-- `next_block` -/
@@ -76,13 +88,30 @@ end Disp
 structure NewBlock where
   sources  : List Msg
   children : List Nat
+  /-- kernel v2 `copy_of`: this fresh block copies the provenance of the named member block
+  verbatim instead of re-consuming that member's children -/
+  copyOf   : Option Nat := none
   deriving DecidableEq, Repr
 
-/-- The two block actions that move coverage: unfold, and retirement of a consumed
-child (`BlockAction::Unfold`, `BlockAction::Retire`). -/
+/-- One part of a v2 frontier decomposition: a fresh block. `copyOf = some c` copies
+`P(c)` verbatim; a part is never built by re-consuming `c`'s children, so nested
+provenance is inherited through the copy edge and never re-derivable a second time. -/
+structure FrontierPart where
+  sources : List Msg := []
+  copyOf  : Option Nat := none
+  deriving DecidableEq, Repr
+
+instance : Inhabited FrontierPart := ⟨{}⟩
+
+/-- The block actions that move coverage: unfold, retirement of a consumed child, and the
+retirement performed by a caller-directed decomposition (`BlockAction::Unfold`,
+`BlockAction::Retire`, `BlockAction::Decompose`). -/
 inductive Action where
   | unfold (b : Nat)
   | consume (b : Nat) (parent : Nat)
+  /-- `BlockAction::Decompose`: `b` is retired and replaced by `n` fresh parts. The kernel
+  records `Retirement::Decomposed { into }`; with `n = 0` it records `Unfold` instead. -/
+  | split (b : Nat) (n : Nat)
   deriving DecidableEq, Repr
 
 structure Proposal where
@@ -95,6 +124,13 @@ def target : List Action → Nat → Option (Option Nat)
   | [], _ => none
   | .unfold c :: as, b => if c = b then some none else target as b
   | .consume c i :: as, b => if c = b then some (some i) else target as b
+  | .split c _ :: as, b => if c = b then some none else target as b
+
+/-- How many parts the decomposition of `b` created, if the proposal decomposes `b`. -/
+def partsOf : List Action → Nat → Option Nat
+  | [], _ => none
+  | .split c n :: as, b => if c = b then some n else partsOf as b
+  | _ :: as, b => partsOf as b
 
 /-- `remap_cover`. -/
 def remap (next : Nat) (acts : List Action) (e : Acc) : Acc :=
@@ -111,8 +147,16 @@ def State.prov (S : State) (b : Nat) : List Msg :=
   | some bl => bl.prov
   | none => []
 
+/-- Transitive provenance of a new block: declared sources, the provenance of its `copy_of`
+member (if any) inherited verbatim, and the provenance of consumed children. A copy adds no
+edge into the member's children: `P(copy) = P(member) ∪ sources`. -/
 def provNew (S : State) (nb : NewBlock) : List Msg :=
-  nb.sources ++ nb.children.flatMap S.prov
+  nb.sources ++ (match nb.copyOf with | some c => S.prov c | none => []) ++
+    nb.children.flatMap S.prov
+
+/-- Provenance a frontier part would carry: its declared sources plus the member's `P`. -/
+def partProv (S : State) (pt : FrontierPart) : List Msg :=
+  pt.sources ++ (match pt.copyOf with | some c => S.prov c | none => [])
 
 /-- `account_entry`: explicit entries are taken as stated, carried ones keep the accepted
 entry, and both pass through `remap_cover`. -/
@@ -121,21 +165,30 @@ def entry (S : State) (p : Proposal) (m : Msg) : Acc :=
   | .carry => remap S.next p.actions (S.acc m)
   | .set r c o => remap S.next p.actions ⟨r, c.map (S.next + ·), o⟩
 
-def retireStatus (next : Nat) : Option (Option Nat) → Status → Status
+/-- `BlockAction::Unfold` / `BlockAction::Retire` / `BlockAction::Decompose` applied to a
+block's status. An empty decomposition is recorded as an unfold, matching the kernel's plan
+branch, which pushes `BlockAction::Unfold` when `parts` is empty. -/
+def retireStatus (next : Nat) (parts : Option Nat) : Option (Option Nat) → Status → Status
   | none, s => s
-  | some none, _ => .unfolded
+  | some none, _ =>
+    match parts with
+    | some n => if n = 0 then .unfolded else .decomposed ((List.range n).map (next + ·))
+    | none => .unfolded
   | some (some i), _ => .consumed (next + i)
 
 /-- `apply_actions` then `insert_blocks`. -/
 def blocksAfter (S : State) (p : Proposal) (b : Nat) : Option Block :=
   if S.next ≤ b then
-    (p.newBlocks[b - S.next]?).map fun nb => ⟨nb.sources, nb.children, provNew S nb, .active⟩
+    (p.newBlocks[b - S.next]?).map fun nb =>
+      ⟨nb.sources, nb.children, provNew S nb, nb.copyOf, .active⟩
   else
-    (S.blocks b).map fun bl => { bl with status := retireStatus S.next (target p.actions b) bl.status }
+    (S.blocks b).map fun bl =>
+      { bl with status := retireStatus S.next (partsOf p.actions b) (target p.actions b) bl.status }
 
 /-- The effect of an accepted proposal on accounting and blocks (`publish`). -/
 def commit (S : State) (p : Proposal) : State :=
-  { hist := S.hist, acc := entry S p, blocks := blocksAfter S p, next := S.next + p.newBlocks.length }
+  { hist := S.hist, groupOf := S.groupOf, acc := entry S p, blocks := blocksAfter S p,
+    next := S.next + p.newBlocks.length }
 
 /-! ## Projection -/
 

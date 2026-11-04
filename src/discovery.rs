@@ -247,6 +247,12 @@ pub struct BlockCounts {
     pub retired_unfolded: usize,
     /// Blocks retired by being consumed into a parent.
     pub retired_consumed: usize,
+    /// Blocks retired by being split into frontier parts.
+    ///
+    /// Counted apart from consumption because the two say different things about
+    /// where the material went: a consumed block lives on inside one named parent,
+    /// a decomposed block lives on inside the parts its own decomposition named.
+    pub retired_decomposed: usize,
 }
 
 /// The shape of the current projection and the block table (§8).
@@ -359,8 +365,8 @@ pub fn search(kernel: &Kernel, history: &History, query: &Query) -> Result<Hits,
     let mut found: Vec<Found> = Vec::new();
     if let Scope::BehindSummary(block) = query.scope {
         let named = kernel.state().blocks.get(&block).ok_or(Error::Unknown { block })?;
-        if let BlockStatus::Retired(retirement) = named.status {
-            return Err(Error::Unavailable { block, retirement });
+        if let BlockStatus::Retired(retirement) = &named.status {
+            return Err(Error::Unavailable { block, retirement: retirement.clone() });
         }
         // Active is not the same as shown. A block whose last coverage was
         // withdrawn by an explicit retain is still accepted state, but the
@@ -395,10 +401,10 @@ pub fn search(kernel: &Kernel, history: &History, query: &Query) -> Result<Hits,
                         });
                     }
                 }
-                Rendered::Summary { block, summary, first_seq, .. } => {
+                Rendered::Summary { block, summary, at, .. } => {
                     if matches(summary) {
                         let named = state.blocks.get(block).ok_or(Error::Unknown { block: *block })?;
-                        found.push(block_found(kernel, named, *first_seq, Scope::Visible, Status::Summarised, summary.clone()));
+                        found.push(block_found(kernel, named, *at, Scope::Visible, Status::Summarised, summary.clone()));
                     }
                 }
             }
@@ -422,19 +428,20 @@ pub fn inspect(kernel: &Kernel, history: &History, block: BlockId) -> Result<Ins
     let Some(named) = state.blocks.get(&block) else {
         return Err(Error::Unknown { block });
     };
-    if let BlockStatus::Retired(retirement) = named.status {
-        return Err(Error::Unavailable { block, retirement });
+    if let BlockStatus::Retired(retirement) = &named.status {
+        return Err(Error::Unavailable { block, retirement: retirement.clone() });
     }
     let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
     kernel.check_binding(history).map_err(Error::Unbound)?;
     let shown = summary_slot(&rendered, block);
-    // The projection emitted a token only if it shows the summary. When it does
-    // not, the block's own first transitive source stands in — the number
-    // `Kernel::block_ref` reports — because there is no slot to quote. That lookup
-    // cannot fail for accepted state: a fold with neither sources nor children is
-    // refused as `Defect::EmptySources`, and `State::check_recoverable` re-checks
-    // accepted state, so a missing anchor is reported rather than defaulted to a
-    // token no block stands at.
+    // The projection emitted a position only if it shows the summary, and that
+    // position is the one a hit must quote. When it shows nothing there is no slot to
+    // quote, so the block's own first transitive source stands in — the number
+    // `Kernel::block_ref` reports about provenance, explicitly not a position. That
+    // lookup cannot fail for accepted state: a block with neither sources, children
+    // nor copies is refused as `Defect::EmptySources`, and `State::check_recoverable`
+    // re-checks accepted state, so a missing anchor is reported rather than defaulted
+    // to a token no block stands at.
     let anchor = match shown.or_else(|| kernel.block_anchor(block)) {
         Some(token) => token,
         None => return Err(Error::Unanchored { block }),
@@ -478,7 +485,7 @@ pub fn status(kernel: &Kernel, history: &History) -> Result<StructuralStatus, Er
     let mut blocks = BlockCounts::default();
     let mut tiers: Vec<(u8, usize)> = Vec::new();
     for block in state.blocks.values() {
-        match block.status {
+        match &block.status {
             BlockStatus::Active => {
                 // Same test `inspect` uses: shown means the projection emitted a
                 // summary slot, not that the block is accepted.
@@ -496,6 +503,7 @@ pub fn status(kernel: &Kernel, history: &History) -> Result<StructuralStatus, Er
             // no child list (contract §8, D6/D9).
             BlockStatus::Retired(Retirement::Unfolded) => blocks.retired_unfolded += 1,
             BlockStatus::Retired(Retirement::Consumed(_)) => blocks.retired_consumed += 1,
+            BlockStatus::Retired(Retirement::Decomposed { .. }) => blocks.retired_decomposed += 1,
         }
     }
     tiers.sort_unstable();
@@ -563,8 +571,8 @@ pub fn recheck(kernel: &Kernel, history: &History, hit: &Found) -> Freshness {
             let Some(block) = state.blocks.get(&id) else {
                 return Freshness::Invalidated(Invalidation::Absent { target: hit.address.target });
             };
-            if let BlockStatus::Retired(retirement) = block.status {
-                return Freshness::Invalidated(Invalidation::Retired { block: id, retirement });
+            if let BlockStatus::Retired(retirement) = &block.status {
+                return Freshness::Invalidated(Invalidation::Retired { block: id, retirement: retirement.clone() });
             }
             if block.refolds != summary_version {
                 return Freshness::Stale(StaleReason::SummaryReplaced {
@@ -597,13 +605,10 @@ pub fn recheck(kernel: &Kernel, history: &History, hit: &Found) -> Freshness {
             let Some(shown) = summary_slot(&rendered, id) else {
                 return Freshness::DisclosedDifferently(Disclosure::Hidden);
             };
-            // The anchor is compared against the token this projection emits, not
-            // against a re-derived one, because the token a hit quoted is the one the
-            // model saw. It is a guard rather than a demonstrable state: the renderer
-            // derives the token from the block's first transitive source, so nothing
-            // the accepted state can do moves it, and only a host whose own history
-            // disagrees with the binding can — the same boundary at which
-            // `Kernel::validate_block_ref` keeps `AnchorMoved`.
+            // The anchor is compared against the token this projection emits. It is
+            // a disclosure position, not the block's provenance: withdrawing a cover
+            // moves the summary to the next covered message, and a hit that quoted
+            // the earlier slot is stale rather than silently re-pointed.
             if shown != anchor {
                 return Freshness::Stale(StaleReason::MaterialChanged { block: id });
             }
@@ -622,15 +627,13 @@ pub fn recheck(kernel: &Kernel, history: &History, hit: &Found) -> Freshness {
     }
 }
 
-/// The order token the projection itself gave the block's summary, if the
-/// projection shows one. Reading the anchor here rather than re-deriving it from
-/// accepted state keeps a hit quoting the position the model actually saw; the
-/// renderer derives that token from the block's first transitive source
-/// (`Kernel::block_anchor`), which is also why withdrawing one cover does not move
-/// it.
+/// The position the projection itself gave the block's summary, if the projection
+/// shows one. A summary is emitted at the first message it currently covers, so that
+/// — not the block's provenance anchor — is the token a hit must quote: it is the
+/// order token the model actually saw, and it moves when the covered set moves.
 fn summary_slot(rendered: &[Rendered], block: BlockId) -> Option<Seq> {
     rendered.iter().find_map(|item| match item {
-        Rendered::Summary { block: shown, first_seq, .. } if *shown == block => Some(*first_seq),
+        Rendered::Summary { block: shown, at, .. } if *shown == block => Some(*at),
         _ => None,
     })
 }
@@ -946,7 +949,7 @@ mod tests {
         let blocks = commit(&mut k, &h, 2, view, vec![], withdrawn);
         assert!(blocks.is_empty(), "a disposition-only commit allocates no block");
 
-        let still = k.state().blocks.get(&block).expect("block survives").status;
+        let still = k.state().blocks.get(&block).expect("block survives").status.clone();
         assert_eq!(still, BlockStatus::Active, "the block is accepted state, not retired");
         let visible = search(&k, &h, &Query::visible("alpha")).expect("search");
         assert_eq!(visible.found.len(), 1, "the projection prints the text verbatim");
@@ -1183,13 +1186,13 @@ mod tests {
     }
 
     #[test]
-    fn a_summary_hit_keeps_its_anchor_when_one_cover_is_withdrawn() {
-        // Discriminates where the anchor comes from. The projection stands a summary
-        // at the block's first transitive source, so retaining the message at that
-        // token does not move the summary for the purposes of a hit — even though the
-        // printed summary now comes after that verbatim text. Deriving the anchor
-        // from the earliest remaining cover would move it and call a fresh hit a
-        // moved span.
+    fn a_summary_hit_moves_when_its_first_cover_is_withdrawn() {
+        // The anchor a hit quotes is the slot the projection emits the summary at,
+        // not the block's provenance. Withdrawing the cover of the first message
+        // sends that message back to verbatim and stands the summary at the next
+        // covered message, so the old address no longer names a position the block
+        // occupies — and saying so is the honest answer, because the model that read
+        // the hit saw a summary standing at the earlier token.
         let (h, mut k, block) = folded();
         let hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
 
@@ -1205,8 +1208,16 @@ mod tests {
 
         let after = search(&k, &h, &Query::visible("pair of notes")).expect("search");
         assert_eq!(after.found.len(), 1, "the summary is still shown");
-        assert_eq!(after.found[0].address.target, hit.address.target, "the hit still stands at the same token");
-        assert_eq!(recheck(&k, &h, &hit), Freshness::Fresh);
+        assert_eq!(
+            after.found[0].address.target,
+            Target::Block { id: block, anchor: Seq(2), summary_version: 0 },
+            "the hit reports the slot the summary is actually emitted at"
+        );
+        assert_eq!(
+            recheck(&k, &h, &hit),
+            Freshness::Stale(StaleReason::MaterialChanged { block }),
+            "the withdrawn cover moved the disclosure, so the old token is stale"
+        );
 
         let verbatim = search(&k, &h, &Query::visible("alpha")).expect("search");
         assert_eq!(verbatim.found.len(), 1);
@@ -1287,7 +1298,7 @@ mod tests {
         let expected = rendered
             .iter()
             .find_map(|item| match item {
-                Rendered::Summary { block: shown, first_seq, .. } if *shown == block => Some(*first_seq),
+                Rendered::Summary { block: shown, at, .. } if *shown == block => Some(*at),
                 _ => None,
             })
             .expect("the summary is shown");
@@ -1473,7 +1484,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 2, "one summary and the message after it");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 0 }
+            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0 }
         );
         assert_eq!(reported.tiers, vec![(1, 1)]);
         let (store, incarnation) = k.identity();
@@ -1509,7 +1520,7 @@ mod tests {
         let reported = status(&k, &h).expect("status");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 0, hidden: 1, retired_unfolded: 0, retired_consumed: 0 }
+            BlockCounts { shown: 0, hidden: 1, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0 }
         );
         assert_eq!(reported.projection_slots, 3, "the withdrawn block prints its messages verbatim");
         assert_eq!(reported.tiers, vec![(1, 1)], "a hidden block is still accepted structure");
@@ -1522,7 +1533,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 1, "everything sits inside the parent summary");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 1 }
+            BlockCounts { shown: 1, hidden: 0, retired_unfolded: 0, retired_consumed: 1, retired_decomposed: 0 }
         );
         assert_eq!(reported.tiers, vec![(2, 1)], "the consumed child's rung is gone with it");
     }
@@ -1535,7 +1546,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 3, "unfolding brings the messages back");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 0, hidden: 0, retired_unfolded: 1, retired_consumed: 0 }
+            BlockCounts { shown: 0, hidden: 0, retired_unfolded: 1, retired_consumed: 0, retired_decomposed: 0 }
         );
         assert!(reported.tiers.is_empty());
     }
@@ -1577,7 +1588,7 @@ mod tests {
         assert_eq!(reported.projection_slots, 2, "two summaries, no verbatim message");
         assert_eq!(
             reported.blocks,
-            BlockCounts { shown: 2, hidden: 0, retired_unfolded: 0, retired_consumed: 0 }
+            BlockCounts { shown: 2, hidden: 0, retired_unfolded: 0, retired_consumed: 0, retired_decomposed: 0 }
         );
         assert_eq!(reported.tiers, vec![(1, 1), (2, 1)], "rungs ascend, one block each");
     }

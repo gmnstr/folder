@@ -1,0 +1,388 @@
+import AcpFormal.Decompose
+
+/-!
+# Reconciliation over copy edges (`copy_of`)
+
+`Kernel::reconcile` (`src/kernel.rs:1246`) walks a history rewrite and drops
+every block that no longer has material to stand for: a block whose own sources
+changed, and any block that depends on such a block through a consumption,
+child or copy edge.  The walk is a fixed point (`block_invalidated`,
+`src/kernel.rs:1318`), which for a finite block set is the least set of blocks
+closed under those edges.
+
+This file models exactly that relation and proves the closure laws that the
+Rust probe `probes_decompose::reconciliation_closes_over_copy_edges` measures.
+
+## Abstraction (stated, not hidden)
+
+* A rewrite is a `Chg`: the messages whose identity changed, the full message
+  membership of the rewired history, and the rewired grouping.  This is enough to
+  model `block_invalidated` rules (5) and (6) directly:
+  * rule (5) — every source must still match `seq`/`content`/`group` — is the
+    `sources` arm, whose side condition is "the message's identity moved, or it
+    left the history, or its group changed";
+  * rule (6) — group structure preserved, no member added, removed or moved — is
+    the `groupShape` arm, which compares the rewired membership of a group against
+    the block's declared membership of that group, as the kernel's
+    `history.members(g)` comparison does.
+* What is still abstracted: `seq`, `content` and `group` are not modelled
+  separately, so the model cannot distinguish "the content changed" from "the
+  message moved to another sequence position"; both are `m ∈ chg.msgs`.  A rewrite
+  therefore has to be described by the verdict a per-source comparison reaches,
+  not by the raw bytes.
+* Block retirement is `Status.unfolded` / `.consumed p` / `.decomposed into`.
+  Because the decomposed status records the part ids, the kernel's two-ended edge
+  ("the retired block names the parts that replaced it, and that name must not
+  outlive them") is modelled by the `decomposed` arm.
+* "Missing dependency" (`!contains_key`) coincides with "dropped" for every
+  block the model allocates: `Bounded` states that no block exists at or beyond
+  `S.next`, and every dependency of an allocated block is an allocated block.
+  The model therefore treats "dropped or missing" as "dropped".
+-/
+
+namespace Acp
+
+/-- The rewrite a reconciliation compares against: what changed, what is still
+there, and how the history is grouped now.  `block_invalidated` reads all three. -/
+structure Chg where
+  /-- Messages whose identity (`content`, `seq` or `group`) the rewrite changed. -/
+  msgs : List Msg := []
+  /-- The full message membership of the rewired history, in declaration order. -/
+  live : List Msg := []
+  /-- The rewired grouping (`ViewItem.group`). -/
+  groupOf : Msg → Option Nat := fun _ => none
+
+/-- The rewrite used by calibration: these messages changed; membership and
+grouping are exactly the state's own. -/
+def Chg.msgsOnly (S : State) (ms : List Msg) : Chg :=
+  { msgs := ms, live := S.hist, groupOf := S.groupOf }
+
+/-- A block is invalidated by a rewrite: a source's identity moved or its group
+changed, a group's membership changed, or a block it consumes, is consumed by,
+copied from, or decomposed into is invalidated.  This is the least closure, i.e.
+the fixed point `Kernel::reconcile` computes, written inductively instead of by
+iteration. -/
+inductive Invalid (S : State) (chg : Chg) : Nat → Prop where
+  | sources {b : Nat} {bl : Block} (hb : S.blocks b = some bl) {m : Msg}
+      (hm : m ∈ bl.sources)
+      (hc : m ∈ chg.msgs ∨ m ∉ chg.live ∨ chg.groupOf m ≠ S.groupOf m) :
+      Invalid S chg b
+  | groupShape {b : Nat} {bl : Block} (hb : S.blocks b = some bl) (g : Nat) {m : Msg}
+      (hm : m ∈ bl.sources) (hg : S.groupOf m = some g)
+      (hshape : chg.live.filter (fun x => chg.groupOf x = some g) ≠
+        bl.sources.filter (fun x => S.groupOf x = some g)) :
+      Invalid S chg b
+  | child {b : Nat} {bl : Block} (hb : S.blocks b = some bl) {c : Nat}
+      (hm : c ∈ bl.children) (h : Invalid S chg c) : Invalid S chg b
+  | copied {b : Nat} {bl : Block} (hb : S.blocks b = some bl) {c : Nat}
+      (hcopy : bl.copyOf = some c) (h : Invalid S chg c) : Invalid S chg b
+  | consumed {b : Nat} {bl : Block} (hb : S.blocks b = some bl) {p : Nat}
+      (hst : bl.status = .consumed p) (h : Invalid S chg p) : Invalid S chg b
+  | decomposed {b : Nat} {bl : Block} (hb : S.blocks b = some bl) {into : List Nat}
+      (hst : bl.status = .decomposed into) {p : Nat} (hp : p ∈ into)
+      (hpart : Invalid S chg p) : Invalid S chg b
+
+/-! ## The relation is the least closure of its local rule -/
+
+/-- `Invalid` holds exactly when one of the six local rules fires.  Together
+with the constructors this says the relation is *the* least closed set, not an
+arbitrary over-approximation. -/
+theorem invalid_iff (S : State) (chg : Chg) (b : Nat) :
+    Invalid S chg b ↔ ∃ bl : Block, S.blocks b = some bl ∧
+      ((∃ m, m ∈ bl.sources ∧
+          (m ∈ chg.msgs ∨ m ∉ chg.live ∨ chg.groupOf m ≠ S.groupOf m)) ∨
+       (∃ g m, m ∈ bl.sources ∧ S.groupOf m = some g ∧
+          chg.live.filter (fun x => chg.groupOf x = some g) ≠
+            bl.sources.filter (fun x => S.groupOf x = some g)) ∨
+       (∃ c, c ∈ bl.children ∧ Invalid S chg c) ∨
+       (∃ c, bl.copyOf = some c ∧ Invalid S chg c) ∨
+       (∃ p, bl.status = Status.consumed p ∧ Invalid S chg p) ∨
+       (∃ into, bl.status = Status.decomposed into ∧
+          ∃ p, p ∈ into ∧ Invalid S chg p)) := by
+  constructor
+  · intro h
+    induction h with
+    | sources hb hm hc => exact ⟨_, hb, Or.inl ⟨_, hm, hc⟩⟩
+    | groupShape hb g hm hg hshape =>
+      exact ⟨_, hb, Or.inr (Or.inl ⟨g, _, hm, hg, hshape⟩)⟩
+    | child hb hm h => exact ⟨_, hb, Or.inr (Or.inr (Or.inl ⟨_, hm, h⟩))⟩
+    | copied hb hcopy h =>
+      exact ⟨_, hb, Or.inr (Or.inr (Or.inr (Or.inl ⟨_, hcopy, h⟩)))⟩
+    | consumed hb hst h =>
+      exact ⟨_, hb, Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨_, hst, h⟩))))⟩
+    | decomposed hb hst hp h =>
+      exact ⟨_, hb, Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨_, hst, _, hp, h⟩))))⟩
+  · rintro ⟨bl, hb, h⟩
+    rcases h with ⟨m, hm, hc⟩ | ⟨g, m, hm, hg, hshape⟩ | ⟨c, hm, h⟩ | ⟨c, hcopy, h⟩
+      | ⟨p, hst, h⟩ | ⟨into, hst, p, hp, h⟩
+    · exact Invalid.sources hb hm hc
+    · exact Invalid.groupShape hb g hm hg hshape
+    · exact Invalid.child hb hm h
+    · exact Invalid.copied hb hcopy h
+    · exact Invalid.consumed hb hst h
+    · exact Invalid.decomposed hb hst hp h
+
+/-- A surviving block's own material is unchanged: nothing it declares was
+rewritten, and its membership and grouping are still the declared ones.  The
+last two statements are double negations because constructively a negative
+verdict cannot produce a positive membership proof. -/
+theorem not_invalid_sources {S : State} {chg : Chg} {b : Nat} {bl : Block}
+    (hb : S.blocks b = some bl) (h : ¬ Invalid S chg b) :
+    ∀ m, m ∈ bl.sources →
+      m ∉ chg.msgs ∧ ¬ (m ∉ chg.live) ∧ ¬ (chg.groupOf m ≠ S.groupOf m) := by
+  intro m hm
+  refine ⟨?_, ?_, ?_⟩
+  · intro hc
+    exact h (Invalid.sources hb hm (Or.inl hc))
+  · intro hc
+    exact h (Invalid.sources hb hm (Or.inr (Or.inl hc)))
+  · intro hc
+    exact h (Invalid.sources hb hm (Or.inr (Or.inr hc)))
+
+/-- A surviving block's children survive. -/
+theorem not_invalid_children {S : State} {chg : Chg} {b : Nat} {bl : Block}
+    (hb : S.blocks b = some bl) (h : ¬ Invalid S chg b) :
+    ∀ c, c ∈ bl.children → ¬ Invalid S chg c := by
+  intro c hm hi
+  exact h (Invalid.child hb hm hi)
+
+/-- A surviving block's copy source survives: the copy edge is two-ended too. -/
+theorem not_invalid_copied {S : State} {chg : Chg} {b : Nat} {bl : Block}
+    (hb : S.blocks b = some bl) (h : ¬ Invalid S chg b) :
+    ∀ c, bl.copyOf = some c → ¬ Invalid S chg c := by
+  intro c hcopy hi
+  exact h (Invalid.copied hb hcopy hi)
+
+/-! ## Copies drop with what they copied -/
+
+/-- A copy part — no sources of its own, no children, active, one `copy_of`
+edge — is invalidated exactly when the block it copied is. -/
+theorem invalid_copy_iff {S : State} {chg : Chg} {b c : Nat} {bl : Block}
+    (hb : S.blocks b = some bl) (hsrc : bl.sources = []) (hch : bl.children = [])
+    (hcopy : bl.copyOf = some c) (hst : bl.status = .active) :
+    Invalid S chg b ↔ Invalid S chg c := by
+  constructor
+  · intro h
+    rw [invalid_iff] at h
+    obtain ⟨bl', hb', h'⟩ := h
+    rw [hb] at hb'
+    obtain rfl : bl = bl' := Option.some.inj hb'
+    rcases h' with ⟨m, hm, _⟩ | ⟨g, m, hm, _, _⟩ | ⟨d, hd, _⟩ | ⟨d, hd, h⟩ | ⟨p, hst', _⟩
+      | ⟨into, hst', _⟩
+    · rw [hsrc] at hm
+      exact False.elim (List.not_mem_nil hm)
+    · rw [hsrc] at hm
+      exact False.elim (List.not_mem_nil hm)
+    · rw [hch] at hd
+      exact False.elim (List.not_mem_nil hd)
+    · have hdc : d = c := by
+        have : some d = some c := by rw [← hd]; exact hcopy
+        exact Option.some.inj this
+      rwa [hdc] at h
+    · rw [hst] at hst'
+      cases hst'
+    · rw [hst] at hst'
+      cases hst'
+  · intro h
+    exact Invalid.copied hb hcopy h
+
+/-- Second-generation closure: a copy of a copy is invalidated exactly when the
+original block is, so the property iterates along the whole `copy_of` chain
+rather than holding for one generation. -/
+theorem invalid_copy_gen2 {S : State} {chg : Chg} {b1 b2 b3 : Nat} {bl1 bl2 : Block}
+    (h1 : S.blocks b1 = some bl1) (h1s : bl1.sources = []) (h1c : bl1.children = [])
+    (h1co : bl1.copyOf = some b2) (h1st : bl1.status = .active)
+    (h2 : S.blocks b2 = some bl2) (h2s : bl2.sources = []) (h2c : bl2.children = [])
+    (h2co : bl2.copyOf = some b3) (h2st : bl2.status = .active) :
+    Invalid S chg b1 ↔ Invalid S chg b3 :=
+  (invalid_copy_iff h1 h1s h1c h1co h1st).trans
+    (invalid_copy_iff h2 h2s h2c h2co h2st)
+
+/-! ## What reconciliation does to the state -/
+
+/-- The reconciliation *function*: apply a decidable drop set to a state.  The
+kernel derives the drop set as the fixed point of `block_invalidated`; here it
+is a parameter, so the interesting content is `reconcileWith_spec` below — any
+drop set that agrees with the invalidation relation produces a state in which no
+surviving block depends on a dropped one. -/
+def reconcileWith (S : State) (D : Nat → Bool) : State :=
+  { hist := S.hist
+    groupOf := S.groupOf
+    acc := fun m =>
+      { (S.acc m) with
+        cover := match (S.acc m).cover with
+                 | some c => if D c then none else some c
+                 | none => none }
+    blocks := fun b => if D b then none else S.blocks b
+    next := S.next }
+
+/-- The state a reconciling kernel produces.  Dropped blocks vanish; surviving
+blocks keep their identity, their children and their copy edges; retained and
+omitted messages are untouched; a surviving coverage never names a dropped
+block (the kernel clears such covers, `src/kernel.rs:1246`). -/
+structure Reconciled (S S' : State) (chg : Chg) : Prop where
+  hist : S'.hist = S.hist
+  retain : ∀ m, (S'.acc m).retain = (S.acc m).retain
+  drops : ∀ b, Invalid S chg b → S'.blocks b = none
+  keeps : ∀ b, ¬ Invalid S chg b → S'.blocks b = S.blocks b
+  drop_only : ∀ b, S'.blocks b = none → S.blocks b ≠ none → Invalid S chg b
+  covers : ∀ m c, (S'.acc m).cover = some c → ¬ Invalid S chg c
+
+theorem reconciled_drops {S S' : State} {chg : Chg} {b : Nat} (h : Reconciled S S' chg)
+    (hi : Invalid S chg b) : S'.blocks b = none :=
+  h.drops b hi
+
+theorem reconciled_keeps {S S' : State} {chg : Chg} {b : Nat} (h : Reconciled S S' chg)
+    (hi : ¬ Invalid S chg b) : S'.blocks b = S.blocks b :=
+  h.keeps b hi
+
+/-- A block that was allocated drops exactly when it is invalid.  Both directions
+are constructive: the forward one uses `drop_only`, the backward one `drops`, so
+no classical decidability of the invalidation relation is needed. -/
+theorem reconciled_none_iff {S S' : State} {chg : Chg} {b : Nat} (h : Reconciled S S' chg)
+    {bl : Block} (hb : S.blocks b = some bl) :
+    (S'.blocks b = none ↔ Invalid S chg b) := by
+  constructor
+  · intro hb'
+    exact h.drop_only b hb' (by rw [hb]; simp)
+  · intro hi
+    exact reconciled_drops h hi
+
+/-- **Reconciliation closure over `copy_of`.**  A copy and the block it copied
+either both survive or both drop: reconciliation never keeps a block whose
+material no longer exists in the rewritten history. -/
+theorem reconciled_copy_closure {S S' : State} {chg : Chg} {b c : Nat} {bl : Block}
+    (h : Reconciled S S' chg) (hb : S.blocks b = some bl) (hsrc : bl.sources = [])
+    (hch : bl.children = []) (hcopy : bl.copyOf = some c) (hst : bl.status = .active)
+    {blc : Block} (hbc : S.blocks c = some blc) :
+    (S'.blocks b = none ↔ S'.blocks c = none) := by
+  rw [reconciled_none_iff h hb, reconciled_none_iff h hbc]
+  exact invalid_copy_iff hb hsrc hch hcopy hst
+
+/-- The same all-or-nothing statement two copy generations deep: whatever
+happens to the original block happens to the whole chain. -/
+theorem reconciled_copy_chain {S S' : State} {chg : Chg} {b1 b2 b3 : Nat} {bl1 bl2 : Block}
+    (h : Reconciled S S' chg)
+    (h1 : S.blocks b1 = some bl1) (h1s : bl1.sources = []) (h1c : bl1.children = [])
+    (h1co : bl1.copyOf = some b2) (h1st : bl1.status = .active)
+    (h2 : S.blocks b2 = some bl2) (h2s : bl2.sources = []) (h2c : bl2.children = [])
+    (h2co : bl2.copyOf = some b3) (h2st : bl2.status = .active)
+    {bl3 : Block} (h3 : S.blocks b3 = some bl3) :
+    (S'.blocks b1 = none ↔ S'.blocks b3 = none) := by
+  rw [reconciled_none_iff h h1, reconciled_none_iff h h3]
+  exact invalid_copy_gen2 h1 h1s h1c h1co h1st h2 h2s h2c h2co h2st
+
+/-- Reconciliation never invents coverage: a surviving coverage was already in
+the pre-rewrite state and names a block that survived. -/
+theorem reconciled_cover_valid {S S' : State} {chg : Chg} {m : Msg} {c : Nat}
+    (h : Reconciled S S' chg) (hc : (S'.acc m).cover = some c) :
+    ¬ Invalid S chg c := h.covers m c hc
+
+/-- Nothing dropped keeps a summary in the projection. -/
+theorem reconciled_summary_of_survivor {S S' : State} {chg : Chg} {b : Nat}
+    (h : Reconciled S S' chg) (hr : Rendered S' b) : ¬ Invalid S chg b := by
+  obtain ⟨m, _, hc⟩ := hr
+  exact h.covers m b hc
+
+/-- Verbatim visibility is untouched by reconciliation: only blocks drop. -/
+theorem reconciled_visible_iff {S S' : State} {chg : Chg} {m : Msg}
+    (h : Reconciled S S' chg) : Visible S' m ↔ Visible S m := by
+  unfold Visible
+  rw [h.hist, h.retain m]
+
+/-- A commit allocates block `S.next + i` for its `i`-th new block. -/
+theorem blocks_new (S : State) (p : Proposal) (i : Nat) (_hi : i < p.newBlocks.length) :
+    (commit S p).blocks (S.next + i) =
+      (p.newBlocks[i]?).map
+        (fun nb => ⟨nb.sources, nb.children, provNew S nb, nb.copyOf, Status.active⟩) := by
+  have hle : S.next ≤ S.next + i := Nat.le_add_right _ _
+  simp only [commit, blocksAfter, hle, if_true, Nat.add_sub_cancel_left]
+
+/-- **The reconciliation function satisfies its specification.**  Any drop set
+that agrees with `Invalid` — in the kernel, the fixed point of
+`block_invalidated` — yields the state the kernel actually builds: invalid
+blocks and their covers vanish, everything else keeps its block and its
+retention. -/
+theorem reconcileWith_spec (S : State) (chg : Chg) (D : Nat → Bool)
+    (hD : ∀ b, D b = true ↔ Invalid S chg b) :
+    Reconciled S (reconcileWith S D) chg := by
+  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_⟩
+  · intro m
+    rfl
+  · intro b h
+    have hd : D b = true := (hD b).mpr h
+    simp [reconcileWith, hd]
+  · intro b h
+    have hd : ¬(D b = true) := fun hh => h ((hD b).mp hh)
+    cases hdb : D b with
+    | true => exact absurd hdb hd
+    | false => simp [reconcileWith, hdb]
+  · intro b hb hne
+    have hd : D b = true := by
+      cases h : D b with
+      | true => rfl
+      | false =>
+        simp [reconcileWith, h] at hb
+        exact absurd hb hne
+    exact (hD b).mp hd
+  · intro m c hc
+    simp only [reconcileWith] at hc
+    cases hcov : (S.acc m).cover with
+    | none => simp [hcov] at hc
+    | some c' =>
+      simp only [hcov] at hc
+      split at hc
+      · simp at hc
+      · rename_i hd
+        have hcc : c' = c := by simpa using hc
+        have hni : ¬ Invalid S chg c' := fun hi => hd ((hD c').mpr hi)
+        simpa [hcc] using hni
+
+/-! ## Decomposition parts inherit the member's reconciliation status -/
+
+/-- A commit leaves every block below `S.next` alone when no action targets it. -/
+theorem commit_blocks_old (S : State) (p : Proposal) (c : Nat) (hc : c < S.next)
+    (ht : target p.actions c = none) : (commit S p).blocks c = S.blocks c := by
+  have hle : ¬ S.next ≤ c := Nat.not_le.mpr hc
+  simp only [commit, blocksAfter, hle, if_false, ht]
+  cases hb : S.blocks c with
+  | none => simp [hb]
+  | some bl => simp [hb, retireStatus]
+
+/-- The block a decomposition allocates for part `i`. -/
+theorem decompose_copy_blocks (S : State) (b : Nat) (parts : List FrontierPart) (i : Nat)
+    (hi : i < parts.length) :
+    (commit S (decomposeP S b parts)).blocks (S.next + i) =
+      some ⟨(parts.get ⟨i, hi⟩).sources, [],
+            provNew S (newBlockOf (parts.get ⟨i, hi⟩)),
+            (parts.get ⟨i, hi⟩).copyOf, Status.active⟩ := by
+  have hlen : (decomposeP S b parts).newBlocks.length = parts.length := by
+    simp [decomposeP]
+  have hi' : i < (decomposeP S b parts).newBlocks.length := by
+    rw [hlen]; exact hi
+  rw [blocks_new S (decomposeP S b parts) i hi']
+  have hmap : (decomposeP S b parts).newBlocks[i]? = some (newBlockOf (parts.get ⟨i, hi⟩)) := by
+    show (parts.map newBlockOf)[i]? = _
+    exact map_newBlocks_getElem parts i hi
+  rw [hmap]
+  simp [newBlockOf]
+
+/-- **Copy parts inherit reconciliation status.**  A part that names a frontier
+member without declaring sources of its own drops exactly when that member
+drops; a part that declares sources is additionally exposed to rewrites of those
+sources.  The kernel refuses the second shape (`CopyWithSources`), and that is
+the shape for which the law fails — see `copy_with_sources_can_drop_alone`. -/
+theorem decompose_copy_invalid_iff (S : State) (b : Nat) (parts : List FrontierPart)
+    (i : Nat) (hi : i < parts.length) (chg : Chg) {c : Nat}
+    (hsrc : (parts.get ⟨i, hi⟩).sources = [])
+    (hcopy : (parts.get ⟨i, hi⟩).copyOf = some c) :
+    Invalid (commit S (decomposeP S b parts)) chg (S.next + i)
+      ↔ Invalid (commit S (decomposeP S b parts)) chg c := by
+  have hbl := decompose_copy_blocks S b parts i hi
+  refine invalid_copy_iff (chg := chg) (b := S.next + i) (c := c) hbl ?_ ?_ ?_ ?_
+  · simpa using hsrc
+  · simp
+  · simpa using hcopy
+  · rfl
+
+end Acp

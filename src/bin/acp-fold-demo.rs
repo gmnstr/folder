@@ -244,7 +244,7 @@ fn print_render(label: &str, rendered: &[Rendered]) {
             Rendered::Message { msg, seq, content } => {
                 println!("  msg id={} seq={} chars={}", msg.0, seq.0, content.chars().count())
             }
-            Rendered::Summary { block, summary, covers, first_seq } => {
+            Rendered::Summary { block, summary, covers, first_seq, .. } => {
                 let shown: Vec<String> = covers.iter().take(6).map(|c| c.0.to_string()).collect();
                 let more = if covers.len() > shown.len() { ",..." } else { "" };
                 println!(

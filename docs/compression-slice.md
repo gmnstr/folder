@@ -60,8 +60,9 @@ material): the message renders verbatim even though a summary also represents it
 returns `Vec<Rendered>` in order-token order:
 
 - a covered, non-retained message renders nothing; its block renders exactly once,
-  at the position of its earliest covered message (`first_seq` is the minimum seq
-  over the block's transitive sources);
+  at the slot of its earliest covered message (`Rendered::Summary::at`), while
+  `first_seq` reports a different number: the minimum seq over the block's
+  transitive sources, which is provenance rather than a position (contract D12);
 - a retained message renders verbatim even when a block also covers it (and it
   precedes the summary when both sit at the same position);
 - an omitted message renders nothing, and its `OmitReason` stays in the
@@ -72,11 +73,13 @@ returns `Vec<Rendered>` in order-token order:
   accepted yet" case `projection()` reports as `Ok(None)`);
 - it fails closed: `Unaccounted`, `DanglingCover`, `Contradictory`,
   `OmittedWithoutReason`, `DuplicateBlockPosition` and `StaleEpoch` are errors,
-  never silent skips. `DuplicateBlockPosition` is checked twice over: on the
-  *anchor* each summary stands at, so two blocks that would replace one span are
-  refused even when the accounting credits them to different messages, and on
-  each covered message's order token, so no message is credited to two blocks.
-  Both checks run wherever the projection invariants run — at load, at the
+  never silent skips. `DuplicateBlockPosition` is checked on the *slot* each
+  summary is emitted at — the first message the block currently covers — so two
+  blocks cannot print at one message order token, while any number of blocks may
+  share a provenance anchor and still render (kernel contract D12). Because
+  accounting already allows one cover per message, the slot rule is structurally
+  implied and only a hand-assembled `State` can violate it.
+  That check runs wherever the projection invariants run — at load, at the
   recorders' gate, and in `Kernel::accept` — so a projection the renderer would
   refuse cannot become a commit in the first place.
 
@@ -175,5 +178,8 @@ resolved by the restatement. A block losing its covers this way produces no
 invalidation record, which is the accounting model working as specified: the host
 said "show these verbatim". `a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_printing_twice`
 pins it, and `recovery_refuses_two_blocks_that_claim_one_position` guards the
-forged-payload case where two blocks do anchor at one position: acceptance and
-recovery refuse the state by name, so the renderer never sees it.
+forged-payload case where two blocks claim one *emission slot*: acceptance and
+recovery refuse the state by name, so the renderer never sees it. Its companion
+`recovery_accepts_two_blocks_that_share_a_provenance_anchor` pins the other half
+of the rule — a shared anchor is legal and both summaries print, at their own
+slots.

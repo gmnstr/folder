@@ -30,8 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::history::Message;
 use crate::kernel::{
-    Accounted, Applied, Binding, Block, BlockRef, BlockStatus, Disposition, FoldRange, MsgRef, OmitReason, Op,
-    Proposal, RangePoint, RenderSlot, RenderView, Retirement, State, View, ViewItem,
+    Accounted, Applied, Binding, Block, BlockRef, BlockStatus, Disposition, FoldRange, FrontierPart, MsgRef,
+    OmitReason, Op, Proposal, RangePoint, RenderSlot, RenderView, Retirement, State, View, ViewItem,
 };
 use crate::{
     BlockId, CommitRev, Epoch, GroupId, HistoryRev, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId,
@@ -104,31 +104,97 @@ impl std::error::Error for CodecError {}
 /// Encode one state. The result is the canonical form: `encode_state` of the
 /// decoded value is this exact byte string.
 pub fn encode_state(state: &State) -> Vec<u8> {
-    let mut writer = Writer::new();
+    encode_with(state, Format::V2)
+}
+
+/// Encode one state in the first body encoding: blocks carry no `copied` list.
+///
+/// Nothing in this crate writes it to a journal — new commits are always the
+/// current encoding. It exists so a store written by the first payload encoding
+/// can be reproduced byte for byte, which is what makes old-store recovery
+/// testable rather than merely asserted.
+pub fn encode_state_v1(state: &State) -> Vec<u8> {
+    encode_with(state, Format::V1)
+}
+
+fn encode_with(state: &State, format: Format) -> Vec<u8> {
+    let mut writer = Writer::with_format(format);
     write_state(&mut writer, state);
     writer.into_bytes()
 }
 
 /// Decode one state, or refuse. Trailing bytes are a refusal, not extra data.
+///
+/// This reads the current body encoding. A journal frame written before the
+/// frontier fields existed carries the older body encoding and is decoded by
+/// [`decode_state_v1`], which the frame classifier selects from the frame's kind
+/// tag — so an existing store keeps recovering without being rewritten.
 pub fn decode_state(bytes: &[u8]) -> Result<State, CodecError> {
-    let mut reader = Reader::new(bytes);
+    decode_with(bytes, Format::V2)
+}
+
+/// Decode a state body written by the first payload encoding: blocks carry no
+/// `copied` list, and no block is retired by decomposition. Everything else is
+/// field-for-field the same, which is why one reader serves both.
+pub fn decode_state_v1(bytes: &[u8]) -> Result<State, CodecError> {
+    decode_with(bytes, Format::V1)
+}
+
+fn decode_with(bytes: &[u8], format: Format) -> Result<State, CodecError> {
+    let mut reader = Reader::with_format(bytes, format);
     let state = read_state(&mut reader)?;
     reader.finish()?;
     Ok(state)
+}
+
+/// Which body encoding a reader is looking at.
+///
+/// The difference is additive: a later body may end a block with fields an
+/// earlier one never wrote, so the reader has to know whether the bytes it is
+/// about to consume belong to this block or to the next one. Nothing else about
+/// the two encodings differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    V1,
+    V2,
+}
+
+impl Format {
+    /// Whether blocks in this encoding may carry copied provenance.
+    pub(crate) fn has_copied(self) -> bool {
+        match self {
+            Format::V1 => false,
+            Format::V2 => true,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Buffers
 // ---------------------------------------------------------------------------
 
-/// The write side of the format. One buffer, appended in field order.
+/// The write side of the format. One buffer, appended in field order, and the
+/// body encoding it is writing — the mirror of [`Reader::format`], so the older
+/// encoding stays producible for compatibility tests and migrations.
 pub(crate) struct Writer {
     buf: Vec<u8>,
+    format: Format,
 }
 
 impl Writer {
+    /// A writer for the current encoding. Only tests build one directly — every
+    /// production path names a format.
+    #[cfg(test)]
     pub(crate) fn new() -> Writer {
-        Writer { buf: Vec::new() }
+        Writer::with_format(Format::V2)
+    }
+
+    pub(crate) fn with_format(format: Format) -> Writer {
+        Writer { buf: Vec::new(), format }
+    }
+
+    pub(crate) fn format(&self) -> Format {
+        self.format
     }
 
     pub(crate) fn u8(&mut self, value: u8) {
@@ -187,11 +253,25 @@ impl Writer {
 pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     at: usize,
+    format: Format,
 }
 
 impl<'a> Reader<'a> {
+    /// A reader for the current encoding. Only tests build one directly — every
+    /// production path names a format.
+    #[cfg(test)]
     pub(crate) fn new(buf: &'a [u8]) -> Reader<'a> {
-        Reader { buf, at: 0 }
+        Reader::with_format(buf, Format::V2)
+    }
+
+    pub(crate) fn with_format(buf: &'a [u8], format: Format) -> Reader<'a> {
+        Reader { buf, at: 0, format }
+    }
+
+    /// The body encoding this reader applies, so a field an older body never
+    /// wrote is read only where the format says it exists.
+    pub(crate) fn format(&self) -> Format {
+        self.format
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -683,6 +763,10 @@ fn write_retirement(writer: &mut Writer, value: &Retirement) {
             writer.tag(1);
             write_block_id(writer, by);
         }
+        Retirement::Decomposed { into } => {
+            writer.tag(2);
+            write_list(writer, into, write_block_id);
+        }
     }
 }
 
@@ -691,6 +775,7 @@ fn read_retirement(reader: &mut Reader<'_>) -> Result<Retirement, CodecError> {
     match tag {
         0 => Ok(Retirement::Unfolded),
         1 => Ok(Retirement::Consumed(read_block_id(reader)?)),
+        2 => Ok(Retirement::Decomposed { into: read_list(reader, read_block_id)? }),
         other => Err(CodecError::InvalidTag { at, tag: other }),
     }
 }
@@ -724,20 +809,25 @@ fn write_block(writer: &mut Writer, value: &Block) {
     write_block_status(writer, &value.status);
     writer.boolean(value.restored);
     writer.u32(value.refolds);
+    if writer.format().has_copied() {
+        write_list(writer, &value.copied, write_block_id);
+    }
 }
 
 fn read_block(reader: &mut Reader<'_>) -> Result<Block, CodecError> {
-    Ok(Block {
-        id: read_block_id(reader)?,
-        epoch: read_epoch(reader)?,
-        tier: reader.u8()?,
-        summary: reader.string()?,
-        sources: read_list(reader, read_view_item)?,
-        children: read_list(reader, read_block_id)?,
-        status: read_block_status(reader)?,
-        restored: reader.boolean()?,
-        refolds: reader.u32()?,
-    })
+    let id = read_block_id(reader)?;
+    let epoch = read_epoch(reader)?;
+    let tier = reader.u8()?;
+    let summary = reader.string()?;
+    let sources = read_list(reader, read_view_item)?;
+    let children = read_list(reader, read_block_id)?;
+    let status = read_block_status(reader)?;
+    let restored = reader.boolean()?;
+    let refolds = reader.u32()?;
+    // A body written before frontier decomposition ended the block here, so the
+    // list is read only where the encoding says it was written.
+    let copied = if reader.format().has_copied() { read_list(reader, read_block_id)? } else { Vec::new() };
+    Ok(Block { id, epoch, tier, summary, sources, children, copied, status, restored, refolds })
 }
 
 // ---------------------------------------------------------------------------
@@ -812,7 +902,30 @@ fn write_op(writer: &mut Writer, value: &Op) {
             writer.tag(5);
             write_msg_ref(writer, message);
         }
+        Op::Decompose { block, parts } => {
+            writer.tag(6);
+            write_block_ref(writer, block);
+            write_list(writer, parts, write_frontier_part);
+        }
     }
+}
+
+fn write_frontier_part(writer: &mut Writer, value: &FrontierPart) {
+    write_list(writer, &value.sources, write_msg_ref);
+    write_list(writer, &value.children, write_block_id);
+    write_option(writer, &value.copy_of, write_block_id);
+    writer.string(&value.summary);
+    writer.u8(value.tier);
+}
+
+fn read_frontier_part(reader: &mut Reader<'_>) -> Result<FrontierPart, CodecError> {
+    Ok(FrontierPart {
+        sources: read_list(reader, read_msg_ref)?,
+        children: read_list(reader, read_block_id)?,
+        copy_of: read_option(reader, read_block_id)?,
+        summary: reader.string()?,
+        tier: reader.u8()?,
+    })
 }
 
 /// `Op::Refold`'s tier is optional because keeping the current tier and setting a
@@ -851,6 +964,11 @@ fn read_op(reader: &mut Reader<'_>) -> Result<Op, CodecError> {
             Ok(Op::Refold { block, summary, tier })
         }
         5 => Ok(Op::Exclude { message: read_msg_ref(reader)? }),
+        6 => {
+            let block = read_block_ref(reader)?;
+            let parts = read_list(reader, read_frontier_part)?;
+            Ok(Op::Decompose { block, parts })
+        }
         other => Err(CodecError::InvalidTag { at, tag: other }),
     }
 }

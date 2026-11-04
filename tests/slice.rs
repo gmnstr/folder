@@ -249,6 +249,7 @@ fn render_replaces_the_range_with_one_summary_at_the_first_covered_position() {
                 block,
                 summary: "sum of two and three".to_string(),
                 covers: vec![MsgId(2), MsgId(3), MsgId(4)],
+                at: Seq(2),
                 first_seq: Seq(2),
             },
             Rendered::Message { msg: MsgId(5), seq: Seq(5), content: "message 5".to_string() },
@@ -277,7 +278,7 @@ fn render_keeps_a_retained_message_that_is_also_covered() {
     host.kernel.accept(&h, &p).unwrap();
     let out = host.kernel.render(&h).unwrap();
     assert_eq!(out.len(), 4);
-    assert_eq!(out[1], Rendered::Summary { block: BlockId(1), summary: "sum".to_string(), covers: vec![MsgId(2), MsgId(3), MsgId(4)], first_seq: Seq(2) });
+    assert_eq!(out[1], Rendered::Summary { block: BlockId(1), summary: "sum".to_string(), covers: vec![MsgId(2), MsgId(3), MsgId(4)], at: Seq(2), first_seq: Seq(2) });
     assert_eq!(out[2], Rendered::Message { msg: MsgId(3), seq: Seq(3), content: "message 3".to_string() });
 }
 
@@ -506,6 +507,7 @@ fn an_invalidating_rewrite_withdraws_the_summary_until_the_host_reprojects() {
                 block: fresh,
                 summary: "the corrected first three".to_string(),
                 covers: covered.clone(),
+                at: Seq(2),
                 first_seq: Seq(2),
             },
             Rendered::Message { msg: MsgId(5), seq: Seq(5), content: "message 5".to_string() },
@@ -623,13 +625,34 @@ fn recovery_rejects_an_omission_without_a_reason() {
 
 #[test]
 fn recovery_refuses_two_blocks_that_claim_one_position() {
-    // Discriminates: two summaries at the same span would replace it twice. The
-    // projection is refused at load by name, so rendering never has to print both —
-    // and a state acceptance could never produce cannot be opened.
+    // Discriminates: provenance order is not a position, so two blocks may share the
+    // anchor their material starts at. What a projection cannot survive is two
+    // summaries printed at one slot, and the only way a state can say that is a
+    // binding that gives two messages one sequence. That payload is refused by name
+    // at load, so rendering never has to print both.
     let mut state = committed_state();
     let mut second = state.blocks.get(&BlockId(1)).expect("first block").clone();
     second.id = BlockId(2);
-    // Starts where the first block starts, so both claim the same render position.
+    second.sources = vec![ViewItem { id: MsgId(4), seq: Seq(2), content: "message 4".to_string(), group: None }];
+    state.blocks.insert(BlockId(2), second);
+    state.next_block = 3;
+    // The forged binding moves message 4 onto message 2's sequence.
+    if let Some(item) = state.binding.items.iter_mut().find(|i| i.id == MsgId(4)) {
+        item.seq = Seq(2);
+    }
+    state.accounting.insert(MsgId(4), Accounted { retain: false, cover: Some(BlockId(2)), omit: None });
+    let err = Kernel::from_state(state).unwrap_err();
+    assert_eq!(err, Fault::Projection(ProjectionError::DuplicateBlockPosition { first: BlockId(1), second: BlockId(2) }));
+}
+
+#[test]
+fn recovery_accepts_two_blocks_that_share_a_provenance_anchor() {
+    // The rule the projection actually keeps: blocks may be anchored where their
+    // material begins even when that is the same message, because each summary is
+    // printed at the first message it currently covers.
+    let mut state = committed_state();
+    let mut second = state.blocks.get(&BlockId(1)).expect("first block").clone();
+    second.id = BlockId(2);
     second.sources = vec![
         ViewItem { id: MsgId(2), seq: Seq(2), content: "message 2".to_string(), group: None },
         ViewItem { id: MsgId(4), seq: Seq(4), content: "message 4".to_string(), group: None },
@@ -637,8 +660,17 @@ fn recovery_refuses_two_blocks_that_claim_one_position() {
     state.blocks.insert(BlockId(2), second);
     state.next_block = 3;
     state.accounting.insert(MsgId(4), Accounted { retain: false, cover: Some(BlockId(2)), omit: None });
-    let err = Kernel::from_state(state).unwrap_err();
-    assert_eq!(err, Fault::Projection(ProjectionError::DuplicateBlockPosition { first: BlockId(1), second: BlockId(2) }));
+    let kernel = Kernel::from_state(state).expect("a shared anchor is not a shared position");
+    let h = hist(5);
+    let rendered = kernel.render(&h).expect("the loaded projection renders");
+    let slots: Vec<(BlockId, Seq)> = rendered
+        .iter()
+        .filter_map(|r| match r {
+            Rendered::Summary { block, at, .. } => Some((*block, *at)),
+            Rendered::Message { .. } => None,
+        })
+        .collect();
+    assert_eq!(slots, vec![(BlockId(1), Seq(2)), (BlockId(2), Seq(4))]);
 }
 
 

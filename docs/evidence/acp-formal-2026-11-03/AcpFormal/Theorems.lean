@@ -147,7 +147,7 @@ explicit-source `Fold` this precondition is not sufficient (Calibration, case 4)
 the fold proposal may itself change other dispositions. -/
 
 def rangeFold (srcs : List Msg) : Proposal :=
-  ⟨[⟨srcs, []⟩], [], fun m => if m ∈ srcs then Disp.cover 0 else .carry⟩
+  ⟨[⟨srcs, [], none⟩], [], fun m => if m ∈ srcs then Disp.cover 0 else .carry⟩
 
 def CoversBelow (S : State) : Prop := ∀ m c, (S.acc m).cover = some c → c < S.next
 
@@ -284,20 +284,21 @@ theorem sound_preserved (S : State) (p : Proposal) (hsound : Sound S) (hbd : Bou
     have new_ok : ∀ i, b = S.next + i → (∃ nb, p.newBlocks[i]? = some nb ∧ m ∈ provNew S nb) →
         ∃ bl, blocksAfter S p b = some bl ∧ m ∈ bl.prov := by
       rintro i rfl ⟨nb, hnb, hp⟩
-      refine ⟨⟨nb.sources, nb.children, provNew S nb, .active⟩, ?_, hp⟩
+      refine ⟨⟨nb.sources, nb.children, provNew S nb, nb.copyOf, .active⟩, ?_, hp⟩
       simp [blocksAfter, Nat.add_sub_cancel_left, hnb]
     simp only [commit, entry] at hcov
     split at hcov
     · rcases remap_cover_cases _ _ _ _ hcov with ⟨h1, _⟩ | ⟨c, i, h1, ht, rfl⟩
       · obtain ⟨bl, hbl, hp⟩ := hsound m b h1
         have hblt := lt_of_block S hbd b bl hbl
-        refine ⟨{ bl with status := retireStatus S.next (target p.actions b) bl.status }, ?_, hp⟩
+        refine ⟨{ bl with status := retireStatus S.next (partsOf p.actions b) (target p.actions b) bl.status }, ?_, hp⟩
         simp [blocksAfter, Nat.not_le.mpr hblt, hbl]
       · obtain ⟨nb, hnb, hch⟩ := hc2 c i ht
         obtain ⟨bl, hbl, hp⟩ := hsound m c h1
         refine new_ok i rfl ⟨nb, hnb, ?_⟩
-        simp only [provNew, List.mem_append, List.mem_flatMap]
-        exact Or.inr ⟨c, hch, by simp [State.prov, hbl, hp]⟩
+        have hchild : m ∈ nb.children.flatMap S.prov :=
+          List.mem_flatMap.mpr ⟨c, hch, by simp [State.prov, hbl, hp]⟩
+        exact List.mem_append.mpr (Or.inr hchild)
     · rename_i r c o hd
       rcases remap_cover_cases _ _ _ _ hcov with ⟨h1, _⟩ | ⟨c', i, h1, ht, rfl⟩
       · cases c with
@@ -423,9 +424,9 @@ The Rust kernel accepts one proposal unfolding both and omitting m1; the result 
 `message 1, message 3, message 4`. The model's `excludeP` picks the same two blocks and
 produces the same projection. -/
 
-def x1 : State := commit (init [0, 1, 2, 3]) ⟨[⟨[0, 1], []⟩], [], dispOf [(0, Disp.cover 0), (1, Disp.cover 0)]⟩
+def x1 : State := commit (init [0, 1, 2, 3]) ⟨[⟨[0, 1], [], none⟩], [], dispOf [(0, Disp.cover 0), (1, Disp.cover 0)]⟩
 def x2 : State := commit x1 ⟨[], [], dispOf [(1, Disp.retain)]⟩
-def x3 : State := commit x2 ⟨[⟨[1, 2], []⟩], [], dispOf [(1, Disp.cover 0), (2, Disp.cover 0)]⟩
+def x3 : State := commit x2 ⟨[⟨[1, 2], [], none⟩], [], dispOf [(1, Disp.cover 0), (2, Disp.cover 0)]⟩
 
 example : render x3 = [.sum 0, .sum 1, .msg 3] := by decide
 example : affected x3 1 = [0, 1] := by decide

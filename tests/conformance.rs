@@ -8,7 +8,7 @@ use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, HostError, Kind, Log, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
-    Accounted, BlockStatus, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation,
+    Accounted, BlockStatus, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation, Rendered,
     Retirement, State, View, ViewError,
 };
 use acp_txn::{BlockId, CommitRev, Epoch, GroupId, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId};
@@ -768,19 +768,23 @@ fn a_restore_before_a_range_shifts_the_cover_ordinal() {
 }
 
 #[test]
-fn two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded() {
+fn two_summaries_that_share_a_provenance_anchor_still_render_at_distinct_slots() {
     let h = hist(6);
     let mut host = Host::bootstrap(h.clone()).unwrap();
 
-    // Block A stands for messages 1 and 3, so it is anchored at message 1.
+    // Block A stands for messages 1 and 3 and is anchored at message 1.
     let view = host.kernel.issue_view(&h).unwrap();
     let a_ids: Vec<MsgId> = vec![h.items()[0].id, h.items()[2].id];
     let ops = vec![fold(host.kernel.view(view).unwrap(), &a_ids, vec![], "first")];
     let p = host.kernel.prepare(&h, def(1, view, ops, cover_with(&h, &a_ids))).unwrap();
-    assert!(matches!(host.accept(&p).unwrap().0, AcceptOutcome::Committed { .. }));
+    let a = match host.accept(&p).unwrap().0 {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
 
     // Withdraw coverage of message 1 alone. A still names it as a source, so A
-    // keeps standing at message 1 even though it now covers only message 3.
+    // keeps its provenance anchor at message 1, but it now covers only message 3
+    // and therefore prints at message 3.
     let view = host.kernel.issue_view(&h).unwrap();
     let withdrawn: Vec<Disposition> = h
         .items()
@@ -807,35 +811,33 @@ fn two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded()
         })
         .collect();
     let p = host.kernel.prepare(&h, def(3, view, ops, dispositions)).unwrap();
+    let b = match host.accept(&p).unwrap().0 {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
 
-    // Two summaries cannot occupy one position: rendering would have to replace
-    // the same span twice. The refusal must come before the commit is recorded,
-    // because a recorded state the renderer refuses cannot be presented again.
-    match host.accept(&p) {
-        Err(HostError::Rejected(Fault::Projection(ProjectionError::DuplicateBlockPosition { .. }))) => {}
-        Ok((AcceptOutcome::Committed { commit_rev, .. }, durable)) => panic!(
-            "a projection the renderer refuses was committed at {commit_rev:?} (durable {durable:?}): {:?}",
-            host.kernel.render(&h).map(|r| r.len())
-        ),
-        other => panic!("expected the duplicate-position refusal, got {other:?}"),
-    }
-    assert_eq!(host.kernel.render(&h).map(|r| r.len()).is_ok(), true, "the accepted projection still renders");
+    // Provenance order is not a position. Two blocks may share the anchor their
+    // material starts at; what cannot coincide is the slot each is printed at,
+    // and one cover per message already guarantees that.
+    let anchor = |id| {
+        let sources = host.kernel.transitive_sources(id);
+        sources.iter().filter_map(|m| h.get(*m).map(|m| m.seq)).min()
+    };
+    assert_eq!(anchor(a), Some(h.items()[0].seq));
+    assert_eq!(anchor(b), Some(h.items()[0].seq));
 
-    // The host stages a clone, so the host path cannot leave a half-applied state
-    // behind even if `Kernel::accept` did. A caller that drives a kernel directly
-    // has only the rollback inside `Kernel::accept`, so refuse there as well and
-    // require the kernel to be exactly what it was before the attempt.
-    let mut direct = host.kernel.clone();
-    let before = direct.state().clone();
-    match direct.accept(&h, &p) {
-        Err(Fault::Projection(ProjectionError::DuplicateBlockPosition { .. })) => {}
-        other => panic!("the kernel itself must refuse the projection, got {other:?}"),
-    }
-    assert_eq!(
-        direct.state(),
-        &before,
-        "a refusal that publishes before it checks must restore the pre-commit state"
-    );
+    let mut slots: Vec<(BlockId, Seq)> = host
+        .kernel
+        .render(&h)
+        .expect("the accepted projection renders")
+        .into_iter()
+        .filter_map(|item| match item {
+            Rendered::Summary { block, at, .. } => Some((block, at)),
+            Rendered::Message { .. } => None,
+        })
+        .collect();
+    slots.sort_by_key(|(_, at)| at.0);
+    assert_eq!(slots, vec![(b, h.items()[0].seq), (a, h.items()[2].seq)]);
 }
 
 /// The durable host reports "nothing new became durable" when an accept moved no

@@ -1,0 +1,905 @@
+//! Rust-side correspondence probes for the v2 frontier-decomposition laws that
+//! `AcpFormal/Decompose.lean` proves (acp-rust `feat/kernel-reversible-lifecycle`,
+//! working tree: HEAD 94c7090 plus the uncommitted v2 kernel).
+//!
+//! Copy into `acp-rust/tests/` and run `cargo test --test probes_decompose`.
+//!
+//! Correspondence conventions: message `n` in AcpFormal is `message n+1` here,
+//! and kernel block ids are allocated in `State.next` order, so Lean's i-th
+//! committed block is the i-th id here. The probes compare observable state —
+//! cover sets, rendered slots, block status and provenance, allocation counts —
+//! never internals the Lean model leaves abstract (view/epoch bookkeeping, tier,
+//! summary text).
+//!
+//! Deliberate non-correspondences (recorded in REPORT.md, not probed): Lean
+//! permits `copyOf` to name any earlier block including the replaced block, and
+//! permits a copy part to declare `sources`/`children`; the kernel refuses those
+//! as `SelfCopy` and `CopyWithSources`. Every shape asserted below is legal on
+//! both sides. The kernel also requires a declared `OmitReason` where Lean has a
+//! bare `omitted` flag, so withdrawals here use `PolicyBudget`.
+
+use std::collections::BTreeMap;
+
+use acp_txn::history::History;
+use acp_txn::journal::{Host, HostError};
+use acp_txn::kernel::{
+    AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FrontierPart, MsgRef, OmitReason, Op,
+    ProjectionError, ProposalDef, Reconciliation, Rendered, Retirement,
+};
+use acp_txn::{BlockId, MsgId, ProposalId, Seq, ViewId};
+
+// ---------------------------------------------------------------------------
+// fixture
+// ---------------------------------------------------------------------------
+
+struct Fx {
+    host: Host,
+    h: History,
+    next: u64,
+}
+
+impl Fx {
+    fn new(n: usize) -> Fx {
+        let mut h = History::new();
+        for i in 0..n {
+            h.append(format!("message {}", i + 1));
+        }
+        let host = Host::bootstrap(h.clone()).expect("bootstrap");
+        Fx { host, h, next: 1 }
+    }
+
+    fn mid(&self, index: usize) -> MsgId {
+        self.h.at(index).expect("message").id
+    }
+
+    fn view(&mut self) -> ViewId {
+        self.host.kernel.issue_view(&self.h).expect("view")
+    }
+
+    fn at(&self, view: ViewId, index: usize) -> MsgRef {
+        self.host.kernel.view(view).expect("live view").msg_ref_at(index).expect("ref")
+    }
+
+    fn block(&self, id: BlockId) -> acp_txn::kernel::Block {
+        self.host.kernel.state().blocks.get(&id).expect("block").clone()
+    }
+
+    fn status(&self, id: BlockId) -> BlockStatus {
+        self.block(id).status
+    }
+
+    fn covers(&self) -> BTreeMap<MsgId, BlockId> {
+        self.host
+            .kernel
+            .state()
+            .accounting
+            .iter()
+            .filter_map(|(m, a)| a.cover.map(|b| (*m, b)))
+            .collect()
+    }
+
+    fn blocks_len(&self) -> usize {
+        self.host.kernel.state().blocks.len()
+    }
+
+    fn next_block(&self) -> BlockId {
+        BlockId(self.host.kernel.state().next_block)
+    }
+
+    fn carry_all(&self) -> Vec<Disposition> {
+        self.h.items().iter().map(|m| Disposition::carry(m.id)).collect()
+    }
+
+    fn submit(
+        &mut self,
+        view: ViewId,
+        ops: Vec<Op>,
+        d: Vec<Disposition>,
+    ) -> Result<AcceptOutcome, HostError> {
+        let id = self.next;
+        self.next += 1;
+        let p = self
+            .host
+            .kernel
+            .prepare(&self.h, ProposalDef { id: ProposalId(id), base_view: view, ops, dispositions: d })
+            .map_err(HostError::Rejected)?;
+        self.host.accept(&p).map(|(outcome, _)| outcome)
+    }
+
+    fn committed(&mut self, view: ViewId, ops: Vec<Op>, d: Vec<Disposition>) -> Vec<BlockId> {
+        match self.submit(view, ops, d).expect("proposal accepted") {
+            AcceptOutcome::Committed { blocks, .. } => blocks,
+            other => panic!("expected a commit, got {other:?}"),
+        }
+    }
+
+    /// `(verbatim messages, summaries as (block, sorted covers, at))`, in render order.
+    fn rendered(&self) -> (Vec<MsgId>, Vec<(BlockId, Vec<MsgId>, Seq)>) {
+        let mut msgs = Vec::new();
+        let mut sums = Vec::new();
+        for slot in self.host.kernel.render(&self.h).expect("legal projection") {
+            match slot {
+                Rendered::Message { msg, .. } => msgs.push(msg),
+                Rendered::Summary { block, mut covers, at, .. } => {
+                    covers.sort();
+                    sums.push((block, covers, at));
+                }
+            }
+        }
+        (msgs, sums)
+    }
+
+    fn defect(&self, err: HostError) -> Defect {
+        match err {
+            HostError::Rejected(Fault::Defect(defect)) => defect,
+            other => panic!("expected a plan defect, got {other:?}"),
+        }
+    }
+
+    /// Rewrite one message on the host's own history — the copy `Host::reconcile`
+    /// reads — and mirror the new epoch into the fixture's view history.
+    fn rewrite(&mut self, index: usize, text: &str) {
+        let mut authored = self.host.history.carry_all();
+        authored[index].content = text.to_string();
+        self.host.history.rewrite(&authored).expect("rewrite opens an epoch");
+        self.h = self.host.history.clone();
+    }
+
+    fn block_ref(&self, id: BlockId) -> acp_txn::kernel::BlockRef {
+        self.host.kernel.block_ref(id).expect("live block")
+    }
+
+    fn transitive(&self, id: BlockId) -> Vec<MsgId> {
+        self.host.kernel.transitive_sources(id).into_iter().collect()
+    }
+}
+
+/// Fold `[from..=to]` into one block covering exactly those messages.
+fn fold_all(fx: &mut Fx, from: usize, to: usize, summary: &str) -> BlockId {
+    let view = fx.view();
+    let sources: Vec<MsgRef> = (from..=to).map(|i| fx.at(view, i)).collect();
+    let d: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| {
+            if (from..=to).contains(&i) {
+                Disposition::cover(fx.mid(i), 0)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect();
+    let op = Op::Fold { sources, children: Vec::new(), summary: summary.to_string(), tier: 1 };
+    fx.committed(view, vec![op], d)[0]
+}
+
+/// Fold a parent around existing children. It covers exactly `covered`, which must
+/// be a subset of the union of the children's sources plus `own`.
+fn fold_rollup(
+    fx: &mut Fx,
+    children: Vec<BlockId>,
+    own: &[usize],
+    covered: &[usize],
+    summary: &str,
+) -> BlockId {
+    let view = fx.view();
+    let sources: Vec<MsgRef> = own.iter().map(|i| fx.at(view, *i)).collect();
+    let d: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| {
+            if covered.contains(&i) {
+                Disposition::cover(fx.mid(i), 0)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect();
+    // A rollup sits above its children in the tier lattice; the leaves are tier 1.
+    let op = Op::Fold { sources, children, summary: summary.to_string(), tier: 2 };
+    fx.committed(view, vec![op], d)[0]
+}
+
+/// A copy part inherits its member's tier: the kernel refuses a part below the
+/// block it copies (`Defect::TierBelowChild`).
+fn copy_part(fx: &Fx, of: BlockId, summary: &str) -> FrontierPart {
+    FrontierPart {
+        sources: Vec::new(),
+        children: Vec::new(),
+        copy_of: Some(of),
+        summary: summary.to_string(),
+        tier: fx.block(of).tier,
+    }
+}
+
+fn withdraw(fx: &Fx, index: usize) -> Vec<Disposition> {
+    (0..fx.h.items().len())
+        .map(|i| {
+            if i == index {
+                Disposition::omit(fx.mid(i), OmitReason::PolicyBudget)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect()
+}
+
+/// Four messages rolled up as `R{ A(0,1), B(2,3) }`, `R` covering all four.
+fn rollup() -> (Fx, BlockId, BlockId, BlockId) {
+    let mut fx = Fx::new(4);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let b = fold_all(&mut fx, 2, 3, "second pair");
+    let r = fold_rollup(&mut fx, vec![a, b], &[], &[0, 1, 2, 3], "both pairs");
+    (fx, r, a, b)
+}
+
+// ---------------------------------------------------------------------------
+// D1/D3 — redistribution is `current covers(R) ∩ provenance(part)`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decompose_covers_equal_the_intersection_with_part_provenance() {
+    let (mut fx, r, a, b) = rollup();
+    let want: BTreeMap<MsgId, BlockId> =
+        [(fx.mid(0), r), (fx.mid(1), r), (fx.mid(2), r), (fx.mid(3), r)].into_iter().collect();
+    assert_eq!(fx.covers(), want, "the rollup covers everything before the decomposition");
+
+    let before_status = fx.status(a);
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let created = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], fx.carry_all());
+    assert_eq!(created.len(), 2, "one fresh copy per part");
+
+    // Lean `partA R 0 pt0 = [0,1]`, `partA R 0 pt1 = [2,3]`: the messages are
+    // rebound to the copies and the replaced block keeps nothing.
+    let want: BTreeMap<MsgId, BlockId> = [
+        (fx.mid(0), created[0]),
+        (fx.mid(1), created[0]),
+        (fx.mid(2), created[1]),
+        (fx.mid(3), created[1]),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(fx.covers(), want);
+
+    // Lean: the replaced block's status records the parts that stand for it.
+    match fx.status(r) {
+        BlockStatus::Retired(Retirement::Decomposed { into }) => assert_eq!(into, created),
+        other => panic!("expected Retired(Decomposed), got {other:?}"),
+    }
+
+    // Lean `provNew`/`partProv`: a copy inherits its member's provenance and
+    // consumes nothing, so the member survives.
+    assert_eq!(fx.transitive(created[0]), fx.transitive(a));
+    assert!(fx.block(created[0]).children.is_empty(), "a copied part consumes nothing");
+    assert_eq!(fx.block(created[0]).copied, vec![a], "the copy edge is durable");
+    assert_eq!(fx.status(a), before_status, "copying does not retire the member");
+}
+
+#[test]
+fn intersections_are_disjoint_while_provenances_overlap() {
+    // `a` holds messages 0,1. `r1` consumes `a` and adds 2,3, so its provenance
+    // is 0..3 — strictly containing `a`'s. `r2` consumes `r1` and covers message
+    // 2 only, so the two copies have overlapping provenance while only one of
+    // them inherits any of `r2`'s coverage (Lean `d3`).
+    //
+    // Divergence measured here: Lean's `DisjointA` admits a part whose
+    // intersection is empty and merely gives it nothing, while the kernel
+    // refuses to allocate a block no disposition covers
+    // (`Defect::UncoveredBlock`). So the disjoint case is executed as that
+    // refusal; the second half shows the overlap itself is refused once both
+    // parts do inherit something.
+    let mut fx = Fx::new(4);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let view = fx.view();
+    let sources: Vec<MsgRef> = (2..=3).map(|i| fx.at(view, i)).collect();
+    let d: Vec<Disposition> = (0..4).map(|i| Disposition::cover(fx.mid(i), 0)).collect();
+    let r1 = fx.committed(
+        view,
+        vec![Op::Fold { sources, children: vec![a], summary: "everything".to_string(), tier: 2 }],
+        d,
+    )[0];
+    let view = fx.view();
+    let d: Vec<Disposition> = (0..4)
+        .map(|i| {
+            if i == 2 {
+                Disposition::cover(fx.mid(i), 0)
+            } else {
+                Disposition::omit(fx.mid(i), OmitReason::PolicyBudget)
+            }
+        })
+        .collect();
+    let r2 = fx.committed(
+        view,
+        vec![Op::Fold { sources: Vec::new(), children: vec![r1], summary: "third message".to_string(), tier: 3 }],
+        d,
+    )[0];
+    assert_eq!(fx.covers().get(&fx.mid(2)), Some(&r2), "r2 holds message 2 alone");
+
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, r1, "everything")];
+    let before = fx.covers();
+    let before_next = fx.next_block();
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r2), parts }], fx.carry_all())
+        .expect_err("a part that inherits nothing is unreachable material");
+    match fx.defect(err) {
+        // Lean `partA r2 0 (copy a) = []`: the intersection is empty, so nothing
+        // would ever cover the first copy. Lean permits it, the kernel does not.
+        Defect::UncoveredBlock { index } => assert_eq!(index, 0),
+        other => panic!("expected UncoveredBlock, got {other:?}"),
+    }
+    assert_eq!(fx.covers(), before, "a refused plan changes no coverage");
+    assert_eq!(fx.next_block(), before_next, "a refused plan allocates nothing");
+
+    // Second half: let the rollup cover 0 and 2, so both copies inherit
+    // something (`partA r2 0 = [0]`, `partA r2 1 = [0, 2]`). The provenances
+    // overlap and so do the intersections, which the kernel refuses (Lean
+    // `DisjointA`). `r1` is retired by the first half, so rebuild the chain.
+    let mut fx = Fx::new(4);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let view = fx.view();
+    let sources: Vec<MsgRef> = (2..=3).map(|i| fx.at(view, i)).collect();
+    let d: Vec<Disposition> = (0..4).map(|i| Disposition::cover(fx.mid(i), 0)).collect();
+    let r1 = fx.committed(
+        view,
+        vec![Op::Fold { sources, children: vec![a], summary: "everything".to_string(), tier: 2 }],
+        d,
+    )[0];
+    let view = fx.view();
+    let d: Vec<Disposition> = (0..4)
+        .map(|i| match i {
+            0 | 2 => Disposition::cover(fx.mid(i), 0),
+            _ => Disposition::omit(fx.mid(i), OmitReason::PolicyBudget),
+        })
+        .collect();
+    let r2b = fx.committed(
+        view,
+        vec![Op::Fold { sources: Vec::new(), children: vec![r1], summary: "first and third".to_string(), tier: 3 }],
+        d,
+    )[0];
+    assert_eq!(fx.covers().get(&fx.mid(0)), Some(&r2b));
+    assert_eq!(fx.covers().get(&fx.mid(2)), Some(&r2b));
+
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, r1, "everything")];
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r2b), parts }], fx.carry_all())
+        .expect_err("overlapping intersections are refused even when every part inherits");
+    match fx.defect(err) {
+        Defect::FrontierOverlap { msg, first, second } => {
+            assert_eq!(msg, fx.mid(0));
+            assert_eq!((first, second), (0, 1));
+        }
+        other => panic!("expected FrontierOverlap, got {other:?}"),
+    }
+}
+
+#[test]
+fn full_intersection_overlap_is_refused_even_when_a_disposition_withdraws_it() {
+    // `a` holds 0,1; `r1` consumes `a` and adds 2,3; `r2` consumes `r1` and
+    // covers everything. Copying `a` and copying `r1` both intersect `r2`'s
+    // coverage, so the full intersections overlap and the plan must be refused
+    // before any disposition is consulted (Lean `DisjointA`).
+    let mut fx = Fx::new(4);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let view = fx.view();
+    let sources: Vec<MsgRef> = (2..=3).map(|i| fx.at(view, i)).collect();
+    let d: Vec<Disposition> = (0..4).map(|i| Disposition::cover(fx.mid(i), 0)).collect();
+    let r1 = fx.committed(
+        view,
+        vec![Op::Fold { sources, children: vec![a], summary: "everything".to_string(), tier: 2 }],
+        d,
+    )[0];
+    let view = fx.view();
+    let d: Vec<Disposition> = (0..4).map(|i| Disposition::cover(fx.mid(i), 0)).collect();
+    let r2 = fx.committed(
+        view,
+        vec![Op::Fold { sources: Vec::new(), children: vec![r1], summary: "still everything".to_string(), tier: 3 }],
+        d,
+    )[0];
+    assert_eq!(fx.covers().get(&fx.mid(0)), Some(&r2));
+    let before = fx.covers();
+    let before_next = fx.next_block();
+
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, r1, "everything")];
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r2), parts }], withdraw(&fx, 0))
+        .expect_err("overlap refused even though the disposition withdraws message 0");
+    match fx.defect(err) {
+        Defect::FrontierOverlap { msg, first, second } => {
+            assert_eq!(msg, fx.mid(0));
+            assert_eq!((first, second), (0, 1));
+        }
+        other => panic!("expected FrontierOverlap, got {other:?}"),
+    }
+    // Lean "nothing is allocated on refusal".
+    assert_eq!(fx.covers(), before);
+    assert_eq!(fx.next_block(), before_next);
+}
+
+// ---------------------------------------------------------------------------
+// D4 — dispositions may withdraw or change retention, never invent coverage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_withdrawing_disposition_removes_the_redistributed_cover() {
+    let (mut fx, r, a, b) = rollup();
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let created = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], withdraw(&fx, 0));
+
+    // Lean `d1wd`: the withdrawn message loses its cover and renders nowhere.
+    assert_eq!(fx.covers().get(&fx.mid(0)), None, "coverage withdrawn");
+    assert_eq!(fx.covers().get(&fx.mid(1)), Some(&created[0]));
+    let (msgs, sums) = fx.rendered();
+    assert!(!msgs.contains(&fx.mid(0)), "an omitted message is not rendered verbatim");
+    assert!(sums.iter().all(|(_, covers, _)| !covers.contains(&fx.mid(0))), "no summary covers it");
+    assert_eq!(sums.len(), 2, "the other part still renders its summary");
+}
+
+#[test]
+fn a_disposition_may_not_move_or_invent_frontier_coverage() {
+    // (a) Move: message 0 is redistributed to part 0, so naming part 1 is refused.
+    let (mut fx, r, a, b) = rollup();
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let d: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| {
+            if i == 0 {
+                Disposition::cover(fx.mid(i), 1)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect();
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], d)
+        .expect_err("misdirected cover refused");
+    match fx.defect(err) {
+        Defect::FrontierCoverInvented { msg, index } => {
+            assert_eq!((msg, index), (fx.mid(0), 1));
+        }
+        other => panic!("expected FrontierCoverInvented, got {other:?}"),
+    }
+
+    // (b) Mint: the rollup holds messages 0 and 1 only; claiming part 0 for
+    // message 2 names coverage the replaced block never had (Lean `dx`, and the
+    // kernel's second `FrontierCoverInvented` arm).
+    let mut fx = Fx::new(4);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let b = fold_all(&mut fx, 2, 3, "second pair");
+    // The replaced block must genuinely cover 0 and 1 only. Carrying messages 2
+    // and 3 through the consumption edge would remap their cover onto `r`, so the
+    // parent withdraws them instead.
+    let view = fx.view();
+    let d: Vec<Disposition> = (0..4)
+        .map(|i| {
+            if i <= 1 {
+                Disposition::cover(fx.mid(i), 0)
+            } else {
+                Disposition::omit(fx.mid(i), OmitReason::PolicyBudget)
+            }
+        })
+        .collect();
+    let r = fx.committed(
+        view,
+        vec![Op::Fold { sources: Vec::new(), children: vec![a, b], summary: "first pair only".to_string(), tier: 2 }],
+        d,
+    )[0];
+    assert_eq!(fx.covers().get(&fx.mid(2)), None, "the rollup does not cover message 3");
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let d: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| {
+            if i == 2 {
+                Disposition::cover(fx.mid(i), 0)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect();
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], d)
+        .expect_err("minted cover refused");
+    match fx.defect(err) {
+        Defect::FrontierCoverInvented { msg, index } => assert_eq!((msg, index), (fx.mid(2), 0)),
+        other => panic!("expected FrontierCoverInvented, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D5 — an empty frontier is accounting-equivalent to Unfold
+// ---------------------------------------------------------------------------
+
+#[test]
+fn empty_frontier_matches_unfold() {
+    let (mut fx, r, _, _) = rollup();
+    let mut twin = Fx::new(4);
+    let a = fold_all(&mut twin, 0, 1, "first pair");
+    let b = fold_all(&mut twin, 2, 3, "second pair");
+    let r2 = fold_rollup(&mut twin, vec![a, b], &[], &[0, 1, 2, 3], "both pairs");
+
+    let view = fx.view();
+    let before = fx.next_block();
+    let created = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts: Vec::new() }], fx.carry_all());
+    assert!(created.is_empty(), "no block is allocated for an empty frontier");
+    assert_eq!(fx.next_block(), before, "cost: zero allocation");
+
+    let view = twin.view();
+    twin.committed(view, vec![Op::Unfold { block: twin.block_ref(r2) }], twin.carry_all());
+
+    // Lean `decompose_empty_eq_unfold`: same accounting, same projection.
+    assert_eq!(fx.covers(), twin.covers());
+    let (m1, mut s1) = fx.rendered();
+    let (m2, mut s2) = twin.rendered();
+    s1.sort();
+    s2.sort();
+    assert_eq!(m1, m2, "same verbatim slots");
+    assert_eq!(s1, s2, "same summary slots");
+    // The retirement reason is the one thing the two paths record differently:
+    // the kernel plans an empty frontier as `BlockAction::Unfold(target)`, so the
+    // replaced block records `Unfolded` rather than `Decomposed { into: [] }`.
+    // Lean's `decompose_empty_eq_unfold` states exactly this equivalence.
+    assert_eq!(fx.status(r), BlockStatus::Retired(Retirement::Unfolded));
+    assert_eq!(twin.status(r2), BlockStatus::Retired(Retirement::Unfolded));
+}
+
+// ---------------------------------------------------------------------------
+// D6 — identity, multi-generation copies, exclusion closure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn copy_edges_stack_and_exclusion_closes_over_them() {
+    let (mut fx, r, a, b) = rollup();
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let gen1 = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], fx.carry_all());
+
+    let before_status = fx.status(a);
+    // Second generation: split the first copy, copying the same member again.
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair again")];
+    let gen2 = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(gen1[0]), parts }], fx.carry_all());
+    assert_eq!(fx.covers().get(&fx.mid(0)), Some(&gen2[0]));
+    assert_eq!(fx.block(gen2[0]).copied, vec![a], "the second generation still names the member");
+    assert_eq!(fx.status(a), before_status, "the member is never consumed by copying");
+    assert_eq!(fx.transitive(gen2[0]), fx.transitive(a), "provenance is inherited, not recomputed");
+
+    // Exclusion closes over copy edges. A live block still holds message 2 in its
+    // transitive provenance (the copies inherit it), so a bare exclusion is
+    // refused; the refusal names the copy, not the consumed original.
+    let target = fx.mid(2);
+    let view = fx.view();
+    let d: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| {
+            if i == 2 {
+                Disposition::omit(fx.mid(i), OmitReason::PolicyBudget)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect();
+    let err = fx
+        .submit(view, vec![Op::Exclude { message: fx.at(view, 2) }], d)
+        .expect_err("a live copy still declares the message in its provenance");
+    match err {
+        HostError::Rejected(Fault::Projection(ProjectionError::ExcludedProvenance { block, msg })) => {
+            assert_eq!(msg, target);
+            assert!(
+                block == gen1[1] || block == gen2[0],
+                "the holder is a copy block, got {block:?}"
+            );
+        }
+        other => panic!("expected ExcludedProvenance, got {other:?}"),
+    }
+
+    // Once the holding copy is retired in the same proposal, the exclusion is
+    // accepted and the message leaves the projection entirely.
+    let view = fx.view();
+    let d: Vec<Disposition> = (0..fx.h.items().len())
+        .map(|i| {
+            if i == 2 {
+                Disposition::omit(fx.mid(i), OmitReason::PolicyBudget)
+            } else {
+                Disposition::carry(fx.mid(i))
+            }
+        })
+        .collect();
+    fx.committed(
+        view,
+        vec![Op::Unfold { block: fx.block_ref(gen1[1]) }, Op::Exclude { message: fx.at(view, 2) }],
+        d,
+    );
+
+    let (msgs, sums) = fx.rendered();
+    assert!(!msgs.contains(&target), "an excluded message is not rendered verbatim");
+    assert!(sums.iter().all(|(_, covers, _)| !covers.contains(&target)), "no summary may cover it");
+}
+
+// ---------------------------------------------------------------------------
+// D6b — reconciliation closes over copy edges
+//
+// NOTE ON STATUS: this probe is the execution-linked counterpart of
+// `AcpFormal/Reconcile.lean`. The Lean model abstracts a rewrite as a set of
+// changed message ids (`Chg`) and proves the invalidation closure over the
+// `sources`, `children`, `consume` and `copy_of` edges, plus the two-generation
+// closure (`invalid_copy_gen2`, `reconciled_copy_chain`). It does not model
+// epochs, the `Retired(Decomposed { into })` two-ended edge (the model's
+// `Status` does not record part ids) or the group-shape rule. This test
+// therefore measures what the model cannot state: that the same closure holds
+// under a real epoch rewrite, for the kernel's own projection and cover maps.
+// The correspondence is asserted, not derived; REPORT.md records it as such.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reconciliation_closes_over_copy_edges() {
+    // Two independent consume chains, so that one can drop and the other survive
+    // under the same rewrite.
+    let mut fx = Fx::new(4);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let b = fold_all(&mut fx, 2, 3, "second pair");
+    let r1 = fold_rollup(&mut fx, vec![a], &[], &[0, 1], "first pair");
+    let r2 = fold_rollup(&mut fx, vec![b], &[], &[2, 3], "second pair");
+
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair, copied")];
+    let c1 = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r1), parts }], fx.carry_all());
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, b, "second pair, copied")];
+    let c2 = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r2), parts }], fx.carry_all());
+
+    // Rewrite message 0, which lies inside the first chain's provenance only.
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+
+    let (kept, invalidated) = match outcome {
+        Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        other => panic!("expected a reconciliation, got {other:?}"),
+    };
+    assert!(
+        invalidated.contains(&c1[0]),
+        "the copy of a rewritten member goes with it: its provenance is not what it declared"
+    );
+    assert!(
+        !invalidated.contains(&c2[0]),
+        "a copy whose provenance the rewrite did not touch is kept"
+    );
+    assert!(kept.contains(&c2[0]));
+    assert!(kept.contains(&b), "the untouched consume chain stays whole");
+}
+
+// ---------------------------------------------------------------------------
+// D7 — cost, in the shape the model can state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cost_is_one_commit_and_one_block_per_part() {
+    let (mut fx, r, a, b) = rollup();
+    let before_blocks = fx.blocks_len();
+    let before_next = fx.next_block();
+    let before_covers = fx.covers();
+
+    // A duplicated member is refused outright (Lean permits it when the
+    // intersections stay empty; the kernel's `DuplicateCopy` is stricter).
+    let view = fx.view();
+    let dup = vec![copy_part(&fx, a, "pair"), copy_part(&fx, b, "pair"), copy_part(&fx, a, "pair again")];
+    let err = fx
+        .submit(view, vec![Op::Decompose { block: fx.block_ref(r), parts: dup }], fx.carry_all())
+        .expect_err("duplicated member refused");
+    assert!(matches!(fx.defect(err), Defect::DuplicateCopy { .. }));
+    assert_eq!(fx.blocks_len(), before_blocks, "a refused plan allocates nothing");
+    assert_eq!(fx.next_block(), before_next);
+
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "pair"), copy_part(&fx, b, "pair")];
+    let created = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], fx.carry_all());
+    assert_eq!(created.len(), 2);
+    assert_eq!(fx.blocks_len(), before_blocks + 2, "no hidden allocation");
+    assert_eq!(fx.next_block(), BlockId(before_next.0 + 2), "ids are dense");
+    // The parts carry no sources of their own: redistribution cost is per message
+    // covered, not per part.
+    assert!(fx.block(created[0]).sources.is_empty());
+
+    // Cost in the only shape the model can state: exactly the messages in
+    // covers(R) ∩ ⋃ provenance(parts) change cover, one write each, and no other
+    // message is touched. (The Lean side states this as `decompose_cover_cases`
+    // plus `decompose_next`; it does not model wall-clock cost.)
+    let after_covers = fx.covers();
+    let changed: Vec<MsgId> = before_covers
+        .keys()
+        .chain(after_covers.keys())
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|m| before_covers.get(m) != after_covers.get(m))
+        .collect();
+    let mut want = vec![fx.mid(0), fx.mid(1), fx.mid(2), fx.mid(3)];
+    want.sort();
+    let mut got = changed.clone();
+    got.sort();
+    assert_eq!(got, want, "redistribution rewrites exactly the covered messages");
+}
+
+// ---------------------------------------------------------------------------
+// D8 — exclusion still closes over copies when the holder is unfolded later
+// ---------------------------------------------------------------------------
+//
+// `copy_edges_stack_and_exclusion_closes_over_them` retires the holder in the
+// same proposal as the exclusion. The invariant has to hold across separate
+// proposals too: no live block may declare the message. Here the copy is
+// unfolded in one commit and the message excluded in the next. The Lean
+// counterpart is the same `Invalid` closure: once the holder is out of the live
+// set the provenance edge is gone, so the exclusion obligation is satisfiable
+// afterwards and was not satisfiable before.
+#[test]
+fn exclusion_after_a_later_unfold_still_closes_over_copies() {
+    let (mut fx, r, a, b) = rollup();
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let gen1 = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], fx.carry_all());
+
+    let target = fx.mid(2);
+    let omitted = |fx: &Fx| -> Vec<Disposition> {
+        (0..fx.h.items().len())
+            .map(|i| {
+                if fx.mid(i) == target {
+                    Disposition::omit(target, OmitReason::PolicyBudget)
+                } else {
+                    Disposition::carry(fx.mid(i))
+                }
+            })
+            .collect()
+    };
+
+    // While the copy of `b` is live the exclusion is refused, naming that copy.
+    let view = fx.view();
+    let err = fx
+        .submit(view, vec![Op::Exclude { message: fx.at(view, 2) }], omitted(&fx))
+        .expect_err("a live copy still declares the message");
+    match err {
+        HostError::Rejected(Fault::Projection(ProjectionError::ExcludedProvenance { block, msg })) => {
+            assert_eq!(msg, target);
+            assert_eq!(block, gen1[1], "the refusal names the copy that declares it");
+        }
+        other => panic!("expected ExcludedProvenance, got {other:?}"),
+    }
+
+    // Retire the holder on its own, then exclude: the second commit must be
+    // accepted because no live block declares the message any more.
+    let view = fx.view();
+    fx.committed(view, vec![Op::Unfold { block: fx.block_ref(gen1[1]) }], fx.carry_all());
+    let view = fx.view();
+    fx.committed(view, vec![Op::Exclude { message: fx.at(view, 2) }], omitted(&fx));
+
+    let (verbatim, summaries) = fx.rendered();
+    assert!(!verbatim.contains(&target), "the excluded message does not render verbatim");
+    assert!(
+        summaries.iter().all(|(_, covers, _)| !covers.contains(&target)),
+        "no surviving summary covers the excluded message"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D9 — automatic redistribution is exactly the explicitly stated redistribution
+// ---------------------------------------------------------------------------
+//
+// `Plan::redistribute` is `pub(crate)`, so an integration test cannot read the
+// default map; it can compare its effect. The same rollup is decomposed twice:
+// once with `carry_all()` (no disposition names a part at all) and once with
+// every covered message explicitly handed to the part the model's `owner`
+// selects. The resulting cover maps must agree, which is the kernel-side
+// counterpart of `decomposeP` (default) and `decomposeWithdrawP` with agreeing
+// dispositions producing the same state.
+#[test]
+fn automatic_redistribution_matches_explicit_redistribution() {
+    let (mut fx, r, a, b) = rollup();
+    let view = fx.view();
+    let parts = vec![copy_part(&fx, a, "first pair"), copy_part(&fx, b, "second pair")];
+    let created = fx.committed(view, vec![Op::Decompose { block: fx.block_ref(r), parts }], fx.carry_all());
+    let automatic = fx.covers();
+
+    let (mut fx2, r2, c, d) = rollup();
+    let view2 = fx2.view();
+    let parts2 = vec![copy_part(&fx2, c, "first pair"), copy_part(&fx2, d, "second pair")];
+    let stated: Vec<Disposition> = (0..fx2.h.items().len())
+        .map(|i| match i {
+            0 | 1 => Disposition::cover(fx2.mid(i), 0),
+            2 | 3 => Disposition::cover(fx2.mid(i), 1),
+            _ => Disposition::carry(fx2.mid(i)),
+        })
+        .collect();
+    let created2 = fx2.committed(view2, vec![Op::Decompose { block: fx2.block_ref(r2), parts: parts2 }], stated);
+    let explicit = fx2.covers();
+
+    assert_eq!(created, created2, "both fixtures allocate the same ids");
+    assert_eq!(
+        automatic, explicit,
+        "the default redistribution is exactly the one the model's `owner` states"
+    );
+    assert_eq!(automatic.get(&fx.mid(0)), Some(&created[0]));
+    assert_eq!(automatic.get(&fx.mid(3)), Some(&created[1]));
+}
+
+// ---------------------------------------------------------------------------
+// D9. The three remaining copy guards
+// ---------------------------------------------------------------------------
+
+/// `SelfCopy`, `CopyOutsideFrontier` and `CopyWithSources` are the guards that
+/// `AcpFormal/Validation.lean` states as preconditions (`LegalPart`) rather than
+/// as theorems: the model accepts such parts, the kernel refuses them. This test
+/// measures the refusals, so the guard table in REPORT.md rests on executed
+/// evidence for those arms too, not only on reading `resolve_part`.
+#[test]
+fn copy_guards_refuse_self_outside_frontier_and_extra_sources() {
+    // Three sibling folds; `r` rolls up only the first two, so `c` stays live and
+    // outside `r`'s frontier.
+    let mut fx = Fx::new(6);
+    let a = fold_all(&mut fx, 0, 1, "first pair");
+    let b = fold_all(&mut fx, 2, 3, "second pair");
+    let c = fold_all(&mut fx, 4, 5, "third pair");
+    let r = fold_rollup(&mut fx, vec![a, b], &[], &[0, 1, 2, 3], "both pairs");
+    let before_blocks = fx.blocks_len();
+    let before_next = fx.next_block();
+
+    // A part may not copy the block it replaces.
+    let view = fx.view();
+    let self_parts = vec![copy_part(&fx, r, "itself")];
+    let err = fx
+        .submit(
+            view,
+            vec![Op::Decompose {
+                block: fx.block_ref(r),
+                parts: self_parts,
+            }],
+            fx.carry_all(),
+        )
+        .expect_err("a self-copy is refused");
+    assert!(
+        matches!(fx.defect(err), Defect::SelfCopy { block, .. } if block == r),
+        "the kernel refuses a part that copies the decomposed block"
+    );
+
+    // A live block outside the decomposed block's frontier is not a member.
+    let view = fx.view();
+    let outside_parts = vec![copy_part(&fx, c, "the third pair")];
+    let err = fx
+        .submit(
+            view,
+            vec![Op::Decompose {
+                block: fx.block_ref(r),
+                parts: outside_parts,
+            }],
+            fx.carry_all(),
+        )
+        .expect_err("a copy outside the frontier is refused");
+    assert!(
+        matches!(fx.defect(err), Defect::CopyOutsideFrontier { .. }),
+        "the kernel requires the copied block to be a frontier member"
+    );
+
+    // A copy part may not also declare sources of its own.
+    let view = fx.view();
+    let widened = vec![FrontierPart {
+        sources: vec![fx.at(view, 0)],
+        children: Vec::new(),
+        copy_of: Some(a),
+        summary: "pair, plus a source of its own".to_string(),
+        tier: fx.block(a).tier,
+    }];
+    let err = fx
+        .submit(
+            view,
+            vec![Op::Decompose {
+                block: fx.block_ref(r),
+                parts: widened,
+            }],
+            fx.carry_all(),
+        )
+        .expect_err("a copy part may not carry sources");
+    assert!(
+        matches!(fx.defect(err), Defect::CopyWithSources { .. }),
+        "the kernel refuses a copy part that declares sources of its own"
+    );
+
+    // Every refusal happened before ids were allocated.
+    assert_eq!(fx.blocks_len(), before_blocks);
+    assert_eq!(fx.next_block(), before_next);
+}

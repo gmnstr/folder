@@ -1080,7 +1080,7 @@ fn commit_block_at_tier(
 }
 
 fn status_of(host: &Host, block: BlockId) -> BlockStatus {
-    host.kernel.state().blocks.get(&block).expect("a live block").status
+    host.kernel.state().blocks.get(&block).expect("a live block").status.clone()
 }
 
 fn cover_of(host: &Host, msg: MsgId) -> Option<BlockId> {
