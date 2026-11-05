@@ -28,6 +28,7 @@ use crate::kernel::{Kernel, RenderView};
 use crate::kernel::Block;
 use crate::kernel::{BlockStatus, Retirement};
 use crate::{BlockId, MsgId, Seq};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
@@ -72,7 +73,8 @@ pub fn block(kernel: &Kernel, history: &History, block: BlockId, depth: Depth) -
     }
     let mut lines: Vec<(Seq, String)> = Vec::new();
     let mut covers: Vec<MsgId> = Vec::new();
-    collect(kernel, b, depth, &mut lines, &mut covers);
+    let mut seen: BTreeSet<MsgId> = BTreeSet::new();
+    collect(kernel, b, depth, &mut lines, &mut covers, &mut seen);
     lines.sort_by_key(|(seq, _)| *seq);
     covers.sort_by_key(|id| history.get(*id).map(|m| m.seq.0).unwrap_or(u64::MAX));
     // `covers` is a set of messages in sequence order: the block may reach one message
@@ -129,8 +131,23 @@ fn nested(child: &Block, parent: BlockId) -> bool {
     }
 }
 
-fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, String)>, covers: &mut Vec<MsgId>) {
+fn collect(
+    kernel: &Kernel,
+    b: &Block,
+    depth: Depth,
+    lines: &mut Vec<(Seq, String)>,
+    covers: &mut Vec<MsgId>,
+    seen: &mut BTreeSet<MsgId>,
+) {
     for source in &b.sources {
+        // One line per message, not one per path: a block may reach the same message
+        // through more than one declared edge — a source its child also covers, or two
+        // copies of one original — and repeating it would describe the same material
+        // twice. The key is the identity, so two distinct messages with equal text
+        // stay two lines.
+        if !seen.insert(source.id) {
+            continue;
+        }
         lines.push((source.seq, source.content.clone()));
         covers.push(source.id);
     }
@@ -154,7 +171,7 @@ fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, Strin
                 }
             }
             Depth::Full => {
-                collect(kernel, child_block, depth, lines, covers);
+                collect(kernel, child_block, depth, lines, covers, seen);
             }
         }
     }
@@ -166,7 +183,7 @@ fn collect(kernel: &Kernel, b: &Block, depth: Depth, lines: &mut Vec<(Seq, Strin
     // and a full read of the copy is a full read of that block.
     for copied in &b.copied {
         let Some(copied_block) = kernel.state().blocks.get(copied) else { continue };
-        collect(kernel, copied_block, depth, lines, covers);
+        collect(kernel, copied_block, depth, lines, covers, seen);
     }
 }
 

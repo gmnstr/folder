@@ -1032,6 +1032,57 @@ fn a_chain_of_copies_drops_with_the_material_at_its_root() {
     assert!(!recovered.state().blocks[&other].is_invalidated());
 }
 
+/// A block may reach one message by two declared edges: `check_overlap` exempts a block
+/// named as a child, so a fold may declare a source that the block it consumes already
+/// covers. That is an ordinary accepted state, and a full read of it must still describe
+/// each message once — `covers` is a set, so the lines are one per message too.
+#[test]
+fn a_message_reached_by_two_edges_is_read_once() {
+    let mut fx = Fx::new(3);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let first = fx.at(view, 0);
+    let d = vec![
+        Disposition::cover(fx.mid(0), 0),
+        Disposition::cover(fx.mid(1), 0),
+        Disposition::carry(fx.mid(2)),
+    ];
+    let parent = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: vec![first],
+            children: vec![left],
+            summary: "the first message of the left half, named twice".to_string(),
+            tier: 2,
+        }],
+        d,
+    )[0];
+
+    assert_eq!(fx.block(parent).sources.len(), 1, "the parent names one message of its own");
+    assert_eq!(fx.block(parent).children, vec![left], "and consumes the block that also covers it");
+    let read = retrieval::block(&fx.host.kernel, &fx.h, parent, Depth::Full).expect("the parent is active");
+    assert_eq!(read.text(), "message 1\nmessage 2", "each message is described once, not once per edge");
+    assert_eq!(read.covers, vec![fx.mid(0), fx.mid(1)]);
+}
+
+/// Two distinct messages may carry identical text. The read keys on identity, so both
+/// survive: a text-keyed dedupe would silently drop one of them.
+#[test]
+fn two_messages_with_one_text_are_both_read() {
+    let mut fx = Fx::new(2);
+    fx.rewrite(0, "same words");
+    fx.rewrite(1, "same words");
+    // A rewrite opens an epoch; reconciliation re-binds the kernel to it. There are no
+    // blocks yet, so nothing is invalidated.
+    fx.host.reconcile().expect("the rewritten history reconciles");
+    let block = fold_all(&mut fx, 0, 1, "two lines that read alike", 1);
+
+    let read = retrieval::block(&fx.host.kernel, &fx.h, block, Depth::Full).expect("the block is active");
+    assert_eq!(read.text(), "same words\nsame words", "identity, not text, decides what repeats");
+    assert_eq!(read.covers.len(), 2);
+}
+
 /// A copy stands in for the block it copies, so a read of it is a read of that block at
 /// the same depth: one tier up of a copy is one tier up of its target — the same lines,
 /// the same covers, the same nesting — and the material `covers` reports is the material
@@ -1601,6 +1652,166 @@ fn recovery_accepts_retired_intermediates_whose_dependencies_are_valid() {
     assert!(!fx.block(left).is_invalidated());
     Kernel::from_state(fx.host.kernel.state().clone())
         .expect("a retirement whose consumer survives is legal provenance");
+}
+
+/// A copy stands for exactly one block. `resolve_part` refuses a frontier part that
+/// copies and also names sources or children, and the shape is checked again when a
+/// durable state is loaded: provenance is frozen when a block is allocated, so a
+/// stored block holding both edges cannot be one that acceptance produced.
+#[test]
+fn recovery_refuses_a_block_that_copies_and_names_material() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let rollup = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![left],
+            summary: "left, rolled up".to_string(),
+            tier: 2,
+        }],
+        d,
+    )[0];
+
+    let view = fx.view();
+    let d = fx.carry_all();
+    let copy = fx.committed(
+        view,
+        vec![Op::Decompose {
+            block: fx.host.kernel.block_ref(rollup).expect("the rollup is addressable"),
+            parts: vec![copied(&fx, left, 2)],
+        }],
+        d,
+    )[0];
+    assert_eq!(fx.block(copy).copied, vec![left], "the part copies the left half");
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("a copy-only block loads");
+
+    let mut forged = fx.host.kernel.state().clone();
+    forged.blocks.get_mut(&copy).expect("the copy is retained").children.push(left);
+
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::CopyWithSources { op, part })) => {
+            assert_eq!((op, part), (0, 0), "a load-time refusal names no operation");
+        }
+        other => panic!("expected a copy-shape refusal, got {other:?}"),
+    }
+}
+
+/// Declared sources are a span of the history in order, which is what every fold,
+/// range and frontier part names. A stored block whose sources run backwards could
+/// not have been produced by acceptance, and nothing a later rewrite does can put it
+/// right: the list is frozen when the block is allocated.
+#[test]
+fn recovery_refuses_sources_out_of_order() {
+    let mut fx = Fx::new(4);
+    let folded = fold_all(&mut fx, 0, 2, "the first three", 1);
+    assert_eq!(fx.block(folded).sources.len(), 3, "the fold names three messages");
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("a fold in order loads");
+
+    let mut forged = fx.host.kernel.state().clone();
+    let sources = &mut forged.blocks.get_mut(&folded).expect("the fold is retained").sources;
+    sources.swap(0, 2);
+
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::SourceOrder { op })) => {
+            assert_eq!(op, 0, "a load-time refusal names no operation");
+        }
+        other => panic!("expected an order refusal, got {other:?}"),
+    }
+}
+
+/// A block is consumed by at most one parent. Acceptance enforces it twice over — the
+/// `consumed` map refuses a second consumption inside one proposal (`DuplicateChild`),
+/// and across proposals the first commit retires the child so a later fold is refused as
+/// `RetiredChild` — so two live parents naming one retired child is a forged shape.
+/// Recovery reads the same rule back from the record: `children` lists are recorded, and
+/// nothing legitimate names one block twice.
+#[test]
+fn recovery_refuses_a_block_consumed_by_two_parents() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let other = fold_all(&mut fx, 2, 3, "other half", 1);
+    let view = fx.view();
+    let rollup = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![left],
+            summary: "left, rolled up".to_string(),
+            tier: 2,
+        }],
+        fx.carry_all(),
+    )[0];
+    let view = fx.view();
+    let second = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![other],
+            summary: "other, rolled up".to_string(),
+            tier: 2,
+        }],
+        fx.carry_all(),
+    )[0];
+    assert_eq!(fx.status(left), BlockStatus::Retired(Retirement::Consumed(rollup)));
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("one consumer loads");
+
+    let mut forged = fx.host.kernel.state().clone();
+    forged.blocks.get_mut(&second).expect("the second rollup is retained").children.push(left);
+
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::DoubleConsumption { block, first, second: other })) => {
+            assert_eq!(block, left, "the child consumed twice");
+            assert_eq!((first, other), (rollup, second), "both consumers, in id order");
+        }
+        other => panic!("expected a double-consumption refusal, got {other:?}"),
+    }
+}
+
+/// A child is consumed when its parent is allocated, and no transition returns a block to
+/// the live projection, so a retired parent naming a live child cannot come out of
+/// acceptance. The legitimate case — parent and child retired together by the same
+/// invalidation — must still load, and so must a child that was later unfolded, which is
+/// retired rather than live.
+#[test]
+fn recovery_refuses_a_live_child_under_a_retired_parent() {
+    let mut fx = Fx::new(4);
+    let left = fold_all(&mut fx, 0, 1, "left half", 1);
+    let view = fx.view();
+    let rollup = fx.committed(
+        view,
+        vec![Op::Fold {
+            sources: Vec::new(),
+            children: vec![left],
+            summary: "left, rolled up".to_string(),
+            tier: 2,
+        }],
+        fx.carry_all(),
+    )[0];
+    fx.rewrite(0, "message one, rewritten");
+    let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
+    match outcome {
+        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => {
+            assert!(invalidated.contains(&left), "the child is invalidated with its parent");
+            assert!(invalidated.contains(&rollup), "the parent is invalidated");
+        }
+        other => panic!("expected a reconciliation, got {other:?}"),
+    }
+    Kernel::from_state(fx.host.kernel.state().clone()).expect("both tombstones load");
+
+    let mut forged = fx.host.kernel.state().clone();
+    forged.blocks.get_mut(&left).expect("the child is retained").status = BlockStatus::Active;
+
+    match Kernel::from_state(forged) {
+        Err(Fault::Defect(Defect::LiveChild { block, parent })) => {
+            assert_eq!(block, left, "the child that was forged live");
+            assert_eq!(parent, rollup, "the retired parent that names it");
+        }
+        other => panic!("expected a live-child refusal, got {other:?}"),
+    }
 }
 
 /// A tombstone keeps the epoch it was written in, so a proposal made in the current

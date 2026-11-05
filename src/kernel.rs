@@ -605,6 +605,17 @@ pub enum Defect {
     /// would answer a reference with another presentation's material; no kernel
     /// path writes one, and recovery refuses a durable state that holds it.
     PresentationKeyMismatch { key: ViewId, embedded: ViewId },
+    /// Two blocks name the same block as a child, so it would have been consumed
+    /// twice. Acceptance refuses a second consumption — within one proposal through
+    /// `DuplicateChild`, across proposals because the first commit retires the child
+    /// and `RetiredChild` refuses it — so only a forged state can hold the shape.
+    DoubleConsumption { block: BlockId, first: BlockId, second: BlockId },
+    /// A block a retired parent names as its child is still active. A child is consumed
+    /// when its parent is allocated, and no transition returns a block to the live
+    /// projection, so the shape cannot come out of acceptance; a forged durable state can
+    /// hold it. (An *active* parent naming an active child is a different defect and is
+    /// reported as `ConflictingBlockOps`.)
+    LiveChild { block: BlockId, parent: BlockId },
     Cycle(BlockId),
     PlanDrift,
     /// A decomposition part may only stand in for one frontier member.
@@ -794,7 +805,10 @@ impl Kernel {
     /// invalidate coverage and demand fresh planning), but a dangling cover, a
     /// cover by a block that does not represent the message, a disposition for a
     /// message outside the committed binding, or a contradictory entry is never
-    /// legal — a durable record that could not have been accepted proves damage.
+    /// legal — a durable record holding one proves damage. These are the rules a
+    /// later record can still decide: they read the binding, the block table and the
+    /// accounting, and none of them asks what the proposal looked like when a block
+    /// was allocated.
     fn check_accounting_state(&self) -> Result<(), ProjectionError> {
         self.state.check_accounting_state()
     }
@@ -2190,6 +2204,23 @@ impl State {
             check_block_shape(*id, b, &self.blocks)?;
             check_retirement_status(*id, b, &self.blocks)?;
         }
+        // I3 read back from the record: a block is consumed by at most one parent, and a
+        // child is never live. Both are facts about the recorded structure, not about the
+        // proposal that wrote it, so recovery can decide them; acceptance cannot produce
+        // either shape, and a record holding one proves damage. The second rule is stated
+        // for retired parents only, because an active parent naming an active child is
+        // `ConflictingBlockOps` and is reported there.
+        let mut consumers: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+        for (id, b) in &self.blocks {
+            for child in &b.children {
+                if let Some(first) = consumers.insert(*child, *id) {
+                    return Err(Defect::DoubleConsumption { block: *child, first, second: *id });
+                }
+                if !b.is_active() && self.blocks.get(child).map(|c| c.is_active()).unwrap_or(false) {
+                    return Err(Defect::LiveChild { block: *child, parent: *id });
+                }
+            }
+        }
         check_acyclic(&self.blocks)
     }
 
@@ -2199,8 +2230,16 @@ impl State {
     /// Gaps are legal — a rewrite can invalidate coverage and demand fresh
     /// planning — but a dangling cover, a cover by a block that does not represent
     /// the message, a disposition outside the committed binding, or a contradictory
-    /// entry is never legal. A record that could not have been accepted proves
-    /// damage, and a state refused here is refused on recovery too, because both
+    /// entry is never legal, so a durable record holding one proves damage. What is
+    /// checked is what the record still entails: block-local shape, one consumer per
+    /// block, dependency closure and acyclicity, retirement ownership, the
+    /// invalidation cascade along consumption, and the projection rules. This
+    /// is not a replay of acceptance. Acceptance also proves things about the moment
+    /// a block was allocated — that its children were active then, that a copy lay in
+    /// its target's frontier, that a group was complete in the history that accepted
+    /// it — and a later record need not carry them: those children have legitimately
+    /// retired since, and a rewrite that moved a group has already invalidated the
+    /// block it named. A state refused here is refused on recovery too, because both
     /// paths run this one function.
     pub fn check_recoverable(&self) -> Result<(), Fault> {
         self.validate_provenance().map_err(Fault::Defect)?;
@@ -2352,9 +2391,29 @@ impl State {
 /// The tier rule is enforced here and not only when a fold is planned, so a durable
 /// state that descends in tier fails `validate_provenance` and is refused at recovery
 /// instead of being loaded and re-published.
+///
+/// Two more shapes are checked here because they are properties of the block itself
+/// and of nothing else in the state, so they are exactly as recoverable as the tier
+/// rule: a copy edge stands alone — a block that copies another declares neither
+/// sources nor children — and declared sources are in history order. Both are what
+/// acceptance requires of the same block, and neither can be repaired by a later
+/// rewrite, because provenance is frozen when the block is allocated.
 fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
     if b.sources.is_empty() && b.children.is_empty() && b.copied.is_empty() {
         return Err(Defect::EmptySources { op: 0 });
+    }
+    // A copy stands for exactly one block: it reuses that block's summary and takes
+    // its material, so a copy that also named sources or children of its own would
+    // stand for two things at once and neither the summary nor the invalidation edge
+    // would have a single meaning. `resolve_part` refuses that shape when a proposal
+    // is prepared; a durable block holding it could not have been accepted.
+    if !b.copied.is_empty() && (!b.sources.is_empty() || !b.children.is_empty()) {
+        return Err(Defect::CopyWithSources { op: 0, part: 0 });
+    }
+    // Sources are a span of the history in order. A block whose declared sources run
+    // backwards describes material no fold, range or frontier part could have named.
+    if b.sources.windows(2).any(|pair| pair[0].seq >= pair[1].seq) {
+        return Err(Defect::SourceOrder { op: 0 });
     }
     for c in b.children.iter().chain(b.copied.iter()) {
         if !blocks.contains_key(c) {

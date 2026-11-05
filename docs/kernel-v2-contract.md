@@ -381,7 +381,18 @@ Which party owes which promise:
   keeps its own disposition, so the block is never rendered and never loses
   content. A commit may not *create* a coverless block (`Defect::UncoveredBlock`).
 * **I3** No block is consumed twice; the block graph is acyclic and every
-  dependency resolves (`validate_provenance`, unchanged).
+  dependency resolves (`validate_provenance`, unchanged). Recovery re-checks what
+  the durable record still entails — block-local shape (a copy edge stands alone,
+  declared sources are in history order, tier does not descend), one consumer per
+  block, a child that is never live, dependency closure, retirement ownership and
+  acyclicity — and it does not replay acceptance.
+  Three acceptance-time facts are not re-derived, because a legitimate record need
+  not carry them: a child was live when it was consumed, a copy lay in its target's
+  frontier when the part was allocated, and a group was complete in the history
+  that accepted the fold. Those are attested by the recorded structure instead —
+  `check_retirement_status` for consumption, the copy edge plus invalidation for
+  frontier membership, and reconcile's group-shape rule, which invalidates the
+  block a rewrite moved rather than leaving it to be re-proved at load.
 * **I4** A block's `sources` are its declared direct message provenance; its
   transitive provenance includes those sources and the transitive provenance of
   its children. `check_cover` requires every covered message to belong to that
@@ -1059,7 +1070,9 @@ retired block and a retired copy that each name a tombstone, recovery accepting 
 retired intermediate whose consumer survives (the control), a copy of an
 invalidated block being invalidated while the
 unaffected chain stays live (control and cascade in one case), a copy refusing a
-summary of its own, and a second pass reporting nothing newly invalidated.
+summary of its own, a second pass reporting nothing newly invalidated, and the two
+consumption shapes of I3 — a block consumed by two parents, and a retired parent
+naming a live child.
 `tests/exclusion_state_machine.rs` now samples `Op::Decompose` alongside folds,
 ranges, block actions and rewrites, and carries a copy edge in its provenance walk,
 so the exclusion invariant is enforced through decomposed states too.
