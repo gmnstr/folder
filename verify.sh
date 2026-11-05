@@ -330,10 +330,11 @@ SH
   # that check's own output, instead of running them all and reporting a count at
   # the end.
   in_ct "$STAGE" "$OC2_NAME" "${CHECKS[@]}" <<'SH' || die "oc2 checks"
-cd "$1/$2" || exit 1
+stage="$1"; sibling="$2"
+cd "$stage/$sibling" || exit 1
 shift 2
 for f in "$@"; do
-  if bun "checks/$f.ts" > "$1/check-$f.log" 2>&1; then
+  if bun "checks/$f.ts" > "$stage/check-$f.log" 2>&1; then
     echo "ok   $f"
   else
     echo "FAIL $f" >&2
