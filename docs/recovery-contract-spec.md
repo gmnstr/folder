@@ -324,7 +324,7 @@ source.
 | I7 | A refusal leaves the log and floor untouched and adopts nothing (A5). | half-adopted recovery |
 | I8 | Adopting a new identity never resurrects a capability from an earlier one, including after a self-consistent restore. | the §10 counterexample |
 | I9 | `rollback_floor: None` yields G1 and never G2, with no other behavioural difference (A6). | coupling the axes |
-| I10 | Recovered durable views from an older incarnation remain *loadable* and their refs *fail*. | bricking a legitimate store |
+| I10 | Recovered durable views from an older incarnation remain *loadable* and their refs *fail*. A payload written before the presentation lease existed may hold more views than the kernel now keeps: recovery still loads it and trims the set to the newest `kernel::MAX_RETAINED_VIEWS`, so the store stays readable and only the presentations beyond the lease are gone (their refs fail as any evicted view's do). | bricking a legitimate store |
 | I11 | Identity reuse of the recovered value fails `IdentityReuse` (A2). | silent collision from a stuck source |
 | I12 | A torn tail is discarded and never advances the floor (C5). | detecting a rollback that did not happen |
 | I13 | No API accepts an identity from a previous recovery; continuity is host remapping (§6.3), not adoption (A8). | a mode switch that re-creates the §10 revival |

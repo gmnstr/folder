@@ -169,7 +169,12 @@ predicate after it publishes and restores the clone it took before, so a state t
 refuse never becomes the in-memory truth — the rule holds for the commit that never leaves this
 process, not only for the one that is written to a journal.
 `an_exclusion_that_would_strand_a_block_is_refused_and_publishes_nothing` pins the rollback — the
-refused commit leaves no exclusion, no revision and no block behind. An empty accounting map stays legal —
+refused commit leaves no exclusion, no revision and no block behind. `check_candidate` adds one rule
+of its own that recovery deliberately does not share: a candidate may not retain more presentations
+than `kernel::MAX_RETAINED_VIEWS` (`DurabilityError::OversizedPresentation { retained, cap }`). Every
+payload carries the whole retained set, so the write side must not let a caller-supplied state widen
+it; the read side instead trims an oversized legacy payload on adoption, because refusing it would
+brick a store this build can still read (`docs/kernel-v2-contract.md` §10). An empty accounting map stays legal —
 after an invalidating rewrite the projection is a declared gap, and a re-projection is what fills
 it. Recovery validates every state it reads back, and the journal is the only copy that survives a
 process, so a state refused on the way in must be refused on the way out — otherwise the host

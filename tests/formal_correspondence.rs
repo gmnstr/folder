@@ -1652,17 +1652,17 @@ fn reconciliation_follows_the_consumed_parent_edge() {
 
 // D22 — a consumed child never survives without its parent.
 //
-// The consumed arm of `block_invalidated` (`src/kernel.rs:1318-1339`) tests
-// `dropped.contains(parent) || !state.blocks.contains_key(parent)`. The first half is measured by D21.
-// The second half is a **guard**, not a reachable state: `state.blocks.retain` inside `reconcile`
-// (`src/kernel.rs:1278`) is the only place a block is ever removed, the drop loop iterates to a fixed
-// point (`src/kernel.rs:1254-1268`), and a durable state carrying a consumed child with an absent parent
-// is refused at load by `State::validate_provenance` -> `check_retirement_status`, which returns
-// `Defect::ConflictingBlockOps` when the named parent is missing (`src/kernel.rs:2160-2172`).
+// The consumed arm of `block_invalidated` tests `invalidated.contains(parent) ||
+// !state.blocks.contains_key(parent)`. The first half is measured by D21. The second half is a
+// **guard**, not a reachable state: invalidation retires a block in place
+// (`Retirement::Invalidated`), so reconciliation never removes one, and a durable state carrying a
+// consumed child with an absent parent is refused at load by `State::validate_provenance` ->
+// `check_retirement_status`, which returns `Defect::ConflictingBlockOps` when the named parent is
+// missing.
 //
 // So the honest executable claim is the invariant itself: after every reconciliation, every surviving
 // `Retired(Consumed(parent))` names a block that survives. The model counterpart is
-// `Acp.reconciled_consumed_parent_live` (`AcpFormal/Reconcile.lean`), whose `hp` hypothesis is where that
+// `Acp.reconciled_consumed_parent_valid` (`AcpFormal/Reconcile.lean`), whose premise is where that
 // load-time rule lives.
 fn assert_no_dangling_consumer(fx: &Fx) {
     let state = fx.host.kernel.state();

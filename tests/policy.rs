@@ -9,7 +9,7 @@ use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
 use acp_txn::kernel::{
     AcceptOutcome, Accounted, BlockStatus, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef,
-    RangeError, RangePoint, Rendered, RenderSlot, Retirement,
+    RangeError, RangePoint, Rendered, RenderSlot, Retirement, MAX_RETAINED_VIEWS,
 };
 use acp_txn::selection::{
     rollup, select, select_with, Rollup, RollupPolicy, SelectionError, SelectionPolicy, SelectionStaleness,
@@ -282,6 +282,29 @@ fn a_selection_reports_the_movement_it_cannot_prevent() {
     assert_eq!(
         selection.staleness(&host.kernel, &h),
         SelectionStaleness::HistoryMoved { planned: selection.history_rev, found: h.rev() }
+    );
+}
+
+/// A selection binds the projection it was read from. Once the kernel has evicted
+/// that projection to keep its retained presentations bounded, the span cannot be
+/// replanned or restated: the movement is reported as `ViewDropped`, with the same
+/// answer a swept or never-seen view gets.
+#[test]
+fn a_selection_whose_projection_was_evicted_reports_a_dropped_view() {
+    // Discriminates: eviction is a third way for a view to disappear, beside a
+    // reconcile sweeping it and a view the host never held. A caller that only
+    // knows the first two would treat an evicted selection as fresh.
+    let (h, mut host) = summarized_host();
+    let view = host.kernel.issue_render_view(&h).expect("render view");
+    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    for _ in 0..(MAX_RETAINED_VIEWS + 1) {
+        host.kernel.issue_render_view(&h).expect("a projection is issued");
+    }
+    assert!(host.kernel.render_view(view.id).is_none(), "the selection's view was evicted");
+    assert_eq!(
+        selection.staleness(&host.kernel, &h),
+        SelectionStaleness::ViewDropped(view.id),
+        "an evicted projection is reported as dropped, not as fresh"
     );
 }
 

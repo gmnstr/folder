@@ -36,9 +36,12 @@ OC2 daemon checks) runs through one fail-fast entry point, `./verify.sh`;
 so its result describes those bytes and not a hand-copied digest.
 
 A run on a dirty tree describes the packed working copy, not the commit: it names
-the uncommitted paths and ends with `iteration`, never `evidence`. `--evidence`
-refuses a dirty tree in either repository instead, so a green `evidence:` line
-always means that commit was tested.
+the uncommitted paths and ends with `iteration`, never `evidence`. A clean run
+without the flag says `clean` and is still not a statement about the commit.
+`--evidence` refuses a dirty tree in either repository, so a green `evidence:` line
+always means that commit was tested. The kernel test step compiles with
+`RUSTFLAGS=-Dwarnings`, so "no warnings" is a result of the run rather than
+something remembered from an earlier one.
 
 The suite is the library's unit tests (`src/policy.rs`, `src/budget.rs`, `src/tiers.rs`,
 `src/retrieval.rs`, `src/discovery.rs`, and the `src/store/` and `src/journal.rs` unit
@@ -54,6 +57,40 @@ cargo test --no-run --message-format=json | grep -o '"executable":"[^"]*"'
 <that path> --list
 <that path> --test-threads=1
 ```
+
+## Review loop
+
+A review round ends when its findings are triaged, not when the list is empty.
+
+Every finding gets one label, by what fixing it would change:
+
+- **behaviour** — a demonstrated wrong behaviour: a case that shows the code doing
+  something other than what the contract says. Blocks the round.
+- **contract** — the contract, a spec or an evidence claim describes the code as
+  doing something it does not do. Blocks the round.
+- **documentation** — wording, ordering, a stale count, a reference that no longer
+  resolves, a section that no longer matches its own index. Does not block.
+
+An untested path is a **coverage gap**, not a behaviour finding. Missing coverage
+says nothing about whether the code is wrong, so it is not evidence of a defect and
+does not block on its own: record the gap, label it documentation unless an evidence
+claim rests on it (then the claim is the contract finding), and batch it. A finding
+that cannot be demonstrated yet is reported as suspected, together with what would
+settle it, and stays out of the blocking set until it is demonstrated. A round that
+demonstrates nothing does not need a blocker to justify its end.
+
+Behaviour and contract findings are remediated and re-verified in the round. A
+documentation finding is recorded and batched: the round closes with it still open,
+and the batch is applied at the end of the phase rather than reopening the loop.
+Re-review after the round covers a behaviour or contract fix that landed after it;
+the documentation batch does not earn another round of its own.
+
+Verification is split the same way. `./verify.sh` is run as often as the tree
+changes and says `iteration` while anything is uncommitted. The full evidence
+record — a green `evidence:` run on a clean tree in both repositories, naming the
+commit it tested — is produced once that pair has stayed stable through a whole
+round, not per fix. An earlier green run is a working signal about a tree, not
+evidence about a commit.
 
 ## Mutation check (do the tests discriminate?)
 

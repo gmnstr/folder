@@ -17,7 +17,11 @@
 //! over one span. A block reached through `copy_of` is the exception — it is retired
 //! into the rollup the decomposition replaced and never into the copy — and because a
 //! copy stands in for its target rather than for a summary of it, its edge is read
-//! transparently: one tier up of a copy is one tier up of the block it copies.
+//! transparently: one tier up of a copy is one tier up of the block it copies — the
+//! same material, in the same shape. A copied block is normally retired by the time
+//! the copy exists, and this module refuses retired names, so the equality is with
+//! the material the two names stand for, not with a standalone read of the target
+//! that the API will hand back.
 
 use crate::history::History;
 use crate::kernel::{Kernel, RenderView};
@@ -29,7 +33,10 @@ use crate::{BlockId, MsgId, Seq};
 pub enum Depth {
     /// The block's own material: direct messages verbatim, nested blocks — live or
     /// consumed by this parent — as one summary line each. A `copy_of` edge is
-    /// transparent: the copy's tier is the copied block's tier, read the same way.
+    /// transparent: the copy is read exactly as the block it copies is read, at the
+    /// same depth, and reports the same `tier` — the tier of the block whose
+    /// material it names. A copy stands for that material; it is not a level above
+    /// it.
     OneTierUp,
     /// Every message the block stands for, recursively.
     Full,
@@ -71,7 +78,29 @@ pub fn block(kernel: &Kernel, history: &History, block: BlockId, depth: Depth) -
     // `covers` is a set of messages in sequence order: the block may reach one message
     // by more than one declared edge, and naming it twice would misreport its material.
     covers.dedup();
-    Some(Retrieved { block, tier: b.tier, lines: lines.into_iter().map(|(_, l)| l).collect(), covers })
+    let tier = material_tier(kernel, b);
+    Some(Retrieved { block, tier, lines: lines.into_iter().map(|(_, l)| l).collect(), covers })
+}
+
+/// The tier of the material a block names.
+///
+/// A pure copy (`sources` and `children` empty, one `copied` edge) stands for the
+/// block it copies rather than for a level above it, so a read through it reports
+/// that block's tier. Copies of copies resolve to the same origin, and the walk is
+/// bounded by the block table, which `check_acyclic` keeps acyclic.
+fn material_tier(kernel: &Kernel, block: &Block) -> u8 {
+    let mut current = block;
+    let mut seen: Vec<BlockId> = vec![block.id];
+    while current.sources.is_empty() && current.children.is_empty() && current.copied.len() == 1 {
+        let next = current.copied[0];
+        if seen.contains(&next) {
+            break;
+        }
+        let Some(next_block) = kernel.state().blocks.get(&next) else { break };
+        seen.push(next);
+        current = next_block;
+    }
+    current.tier
 }
 
 /// The block a projection shows at `index`, and its material.

@@ -19,7 +19,17 @@
 //! block actions, rewrites with their reconciliation, and frontier decompositions — a
 //! rollup split into copy parts, each reusing the summary of the block it copies, which
 //! is the frontier shape D11–D12 accept. Rewrites are followed by the repair proposal a
-//! host owes after reconciliation, so the machine keeps stepping in renderable states.
+//! host owes after reconciliation, so the machine keeps stepping in renderable states,
+//! and a committed decomposition always forces a rewrite next, so that pairing is
+//! exercised rather than sampled.
+//!
+//! Rewrites also check the locality law independently of the kernel's own answer: every
+//! block is still in the table afterwards, a block that was live survives exactly when
+//! the material its transitive provenance names is unchanged, and a tombstone is never
+//! revived. Both directions are failures — a live block whose material moved, and a
+//! block invalidated although nothing it stands on changed. The generator never groups
+//! messages, so the kernel's group-shape rule cannot fire here; it is pinned by the
+//! settlement tests in `tests/frontier.rs`.
 //!
 //! Dependency-free (xorshift PRNG). Run
 //! `cargo test --release --test exclusion_state_machine -- --nocapture`.
@@ -30,7 +40,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
 use acp_txn::kernel::{
-    AcceptOutcome, Accounted, Disposition, FoldRange, FrontierPart, OmitReason, Op, ProposalDef, Rendered,
+    AcceptOutcome, Accounted, BlockStatus, Disposition, FoldRange, FrontierPart, OmitReason, Op,
+    ProposalDef, Reconciliation, Rendered, Retirement,
 };
 use acp_txn::{BlockId, MsgId, ProposalId};
 
@@ -57,6 +68,10 @@ struct Sm {
     h: History,
     excluded: BTreeSet<MsgId>,
     next_proposal: u64,
+    /// Set by a committed decomposition, cleared by the rewrite it forces. Keeping it
+    /// here rather than relying on the random draw is what makes the interaction
+    /// between decomposition and reconciliation a guaranteed one.
+    decomposed: Option<Vec<BlockId>>,
     trace: Vec<String>,
     stats: BTreeMap<&'static str, u64>,
 }
@@ -70,6 +85,17 @@ struct Failure {
 
 type Res<T> = Result<T, String>;
 
+/// What a block stood on before a rewrite: the material its transitive provenance names,
+/// the status that retires it into another block, and the edges those names are read
+/// from. Invalidation is a closure over exactly these, so the snapshot has to carry them
+/// or the locality oracle could not tell a cascade from an over-reach.
+struct Material {
+    fingerprint: Vec<(MsgId, Option<(u64, String)>)>,
+    status: BlockStatus,
+    children: Vec<BlockId>,
+    copied: Vec<BlockId>,
+}
+
 impl Sm {
     fn new(n: usize) -> Sm {
         let mut h = History::new();
@@ -77,7 +103,15 @@ impl Sm {
             h.append(format!("message {}", i + 1));
         }
         let host = Host::bootstrap(h.clone()).unwrap();
-        Sm { host, h, excluded: BTreeSet::new(), next_proposal: 1, trace: vec![], stats: BTreeMap::new() }
+        Sm {
+            host,
+            h,
+            excluded: BTreeSet::new(),
+            next_proposal: 1,
+            decomposed: None,
+            trace: vec![],
+            stats: BTreeMap::new(),
+        }
     }
 
     fn bump(&mut self, k: &'static str) {
@@ -112,6 +146,104 @@ impl Sm {
 
     fn active_blocks(&self) -> Vec<BlockId> {
         self.host.kernel.state().blocks.iter().filter(|(_, b)| b.is_active()).map(|(id, _)| *id).collect()
+    }
+
+    /// The material a block names, as a fingerprint: every message in its transitive
+    /// provenance with the identity a rewrite can change. Two fingerprints are equal
+    /// exactly when the rewrite left everything that block stands on untouched.
+    fn fingerprint(&self, b: BlockId) -> Vec<(MsgId, Option<(u64, String)>)> {
+        self.prov(b)
+            .into_iter()
+            .map(|m| (m, self.h.get(m).map(|msg| (msg.seq.0, msg.content.clone()))))
+            .collect()
+    }
+
+    fn snapshot(&self) -> BTreeMap<BlockId, Material> {
+        self.host
+            .kernel
+            .state()
+            .blocks
+            .iter()
+            .map(|(b, block)| {
+                (
+                    *b,
+                    Material {
+                        fingerprint: self.fingerprint(*b),
+                        status: block.status.clone(),
+                        children: block.children.clone(),
+                        copied: block.copied.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The blocks the snapshot says a block depends on: its children, the block it
+    /// copies, the parent it was consumed by and the parts that replaced it.
+    fn dependencies(block: &Material) -> Vec<BlockId> {
+        let mut dependencies: Vec<BlockId> = block.children.iter().chain(block.copied.iter()).copied().collect();
+        match &block.status {
+            BlockStatus::Retired(Retirement::Consumed(parent)) => dependencies.push(*parent),
+            BlockStatus::Retired(Retirement::Decomposed { into }) => dependencies.extend(into.iter().copied()),
+            _ => {}
+        }
+        dependencies
+    }
+
+    /// The locality law, checked independently of the kernel's answer: nothing is
+    /// deleted, a tombstone is never revived, and a block is invalidated exactly when its
+    /// own material moved or something it depends on was invalidated. The expected set is
+    /// computed as the same least closure the contract states, from the pre-rewrite
+    /// snapshot and the post-rewrite material — not from the kernel's verdict. Treating a
+    /// change as no change, and invalidating a block whose own material and dependencies
+    /// both survived, are both failures.
+    /// The generator never groups messages, so the kernel's group-shape rule cannot fire
+    /// here; that rule is pinned by the settlement tests in `tests/frontier.rs`.
+    fn locality(&self, before: &BTreeMap<BlockId, Material>) -> Res<()> {
+        let blocks = &self.host.kernel.state().blocks;
+        for b in before.keys() {
+            if !blocks.contains_key(b) {
+                return Err(format!("locality: block {b:?} vanished; invalidation must retire, not delete"));
+            }
+        }
+        let mut invalid: BTreeSet<BlockId> = before
+            .iter()
+            .filter(|(b, block)| block.status == BlockStatus::Retired(Retirement::Invalidated) || &self.fingerprint(**b) != &block.fingerprint)
+            .map(|(b, _)| *b)
+            .collect();
+        loop {
+            let mut grew = false;
+            for (b, block) in before {
+                if invalid.contains(b) {
+                    continue;
+                }
+                let depends_on_invalid = Self::dependencies(block)
+                    .into_iter()
+                    .any(|dependency| invalid.contains(&dependency) || !blocks.contains_key(&dependency));
+                if depends_on_invalid {
+                    invalid.insert(*b);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for (b, block) in before {
+            let is_tombstone = blocks[b].is_invalidated();
+            if block.status == BlockStatus::Retired(Retirement::Invalidated) && !is_tombstone {
+                return Err(format!("locality: tombstone {b:?} was revived"));
+            }
+            if invalid.contains(b) && !is_tombstone {
+                return Err(format!("locality: block {b:?} lost material or a dependency but survived"));
+            }
+            if !invalid.contains(b) && is_tombstone {
+                return Err(format!(
+                    "locality: block {b:?} kept its material and its dependencies but was invalidated"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn projection(&self) -> Option<(BTreeSet<MsgId>, BTreeSet<BlockId>)> {
@@ -429,36 +561,87 @@ impl Sm {
         // itself, into the part whose provenance contains each message; dispositions
         // that named a part by hand would claim another part's material.
         let label = format!("decompose {target:?} into {} parts", parts.len());
+        let before: BTreeSet<BlockId> = self.host.kernel.state().blocks.keys().copied().collect();
         if self
             .submit(label, vec![Op::Decompose { block: r, parts }], self.carry_except(&BTreeMap::new()))
             .is_ok()
         {
+            // The parts this commit allocated are the provenance cone a follow-up
+            // rewrite has to damage to prove anything.
+            let allocated: Vec<BlockId> = self
+                .host
+                .kernel
+                .state()
+                .blocks
+                .keys()
+                .filter(|id| !before.contains(*id))
+                .copied()
+                .collect();
             self.bump("decompose");
+            if !allocated.is_empty() {
+                self.decomposed = Some(allocated);
+            }
         }
     }
 
-    fn gen_rewrite(&mut self, rng: &mut Rng) -> Res<()> {
+    /// A rewrite, optionally one that must invalidate something.
+    ///
+    /// `must_invalidate` is used for the rewrite a decomposition forces: an
+    /// identity rewrite would prove only that the two transitions can sit next to
+    /// each other, not that a decomposed state is reconciled under real damage. So
+    /// in that mode the rewrite moves a message a block stands on — one with a
+    /// cover, whose identity the block recorded — and producing no invalidated
+    /// block is a failure of the generated case, not a pass.
+    fn gen_rewrite(&mut self, rng: &mut Rng, cone: Option<&[BlockId]>) -> Res<()> {
+        let before = self.snapshot();
         let mut authored: Vec<Authored> = self.h.carry_all();
         if authored.is_empty() {
             return Ok(());
         }
-        match rng.below(4) {
+        // With a cone, only material the new parts stand on is eligible. Damaging
+        // anything else would not have to invalidate them, so asserting that it did
+        // would over-claim the semantics instead of testing it.
+        let cone_msgs: BTreeSet<MsgId> = match cone {
+            Some(parts) => parts.iter().flat_map(|part| self.prov(*part)).collect(),
+            None => BTreeSet::new(),
+        };
+        let eligible: Vec<usize> = (0..authored.len())
+            .filter(|i| match self.h.items().get(*i) {
+                Some(m) => cone.is_none() || cone_msgs.contains(&m.id),
+                None => false,
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Ok(());
+        }
+        let kind = if cone.is_some() { 1 + rng.below(3) } else { rng.below(4) };
+        match kind {
             0 => {} // identity rewrite: everything survives
             1 => {
-                let i = rng.below(authored.len());
+                let i = eligible[rng.below(eligible.len())];
                 authored.remove(i);
             }
             2 => {
-                let i = rng.below(authored.len());
+                let i = eligible[rng.below(eligible.len())];
                 authored[i].content = format!("{} (edited)", authored[i].content);
             }
             _ => {
-                let i = rng.below(authored.len());
-                let j = rng.below(authored.len());
-                authored.swap(i, j);
+                // Two distinct messages, so the swap really moves order tokens; with
+                // a single eligible message an edit is the only rewrite that changes
+                // its fingerprint at all.
+                let i = eligible[rng.below(eligible.len())];
+                if eligible.len() == 1 {
+                    authored[i].content = format!("{} (moved)", authored[i].content);
+                } else {
+                    let mut j = eligible[rng.below(eligible.len())];
+                    while j == i {
+                        j = eligible[rng.below(eligible.len())];
+                    }
+                    authored.swap(i, j);
+                }
             }
         }
-        if rng.chance(30) {
+        if cone.is_none() && rng.chance(30) {
             authored.push(Authored { carry: None, content: "fresh".into(), group: None });
         }
         if self.h.rewrite(&authored).is_err() {
@@ -466,7 +649,21 @@ impl Sm {
         }
         let rec = self.host.kernel.reconcile(&self.h);
         self.trace.push(format!("rewrite+reconcile {rec:?}"));
+        self.locality(&before)?;
         self.bump("rewrite");
+        if cone.is_some() {
+            self.bump("rewrite-after-decompose");
+            match &rec {
+                Reconciliation::Reconciled { invalidated, .. } if !invalidated.is_empty() => {
+                    self.bump("invalidate-after-decompose");
+                }
+                other => {
+                    return Err(format!(
+                        "a rewrite of covered material after a decomposition invalidated nothing: {other:?}"
+                    ))
+                }
+            }
+        }
         // Re-project explicitly: an unaccounted message is restated as retained; an
         // excluded message keeps its omission (reconcile preserves it by identity).
         let mut set = BTreeMap::new();
@@ -552,6 +749,19 @@ fn run(seed: u64, steps: usize) -> Result<BTreeMap<&'static str, u64>, Failure> 
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut sm = Sm::new(4 + rng.below(5));
     for _ in 0..steps {
+        // A committed decomposition is always followed by a rewrite, so the interaction
+        // between splitting a block and reconciling the result is exercised rather than
+        // only sampled.
+        if let Some(parts) = std::mem::replace(&mut sm.decomposed, None) {
+            if let Err(what) = sm.gen_rewrite(&mut rng, Some(&parts)) {
+                return Err(Failure { seed, what: format!("rewrite after decompose: {what}"), trace: sm.trace });
+            }
+            if let Err(what) = sm.check_safe() {
+                return Err(Failure { seed, what: format!("preservation: {what}"), trace: sm.trace });
+            }
+            sm.bump("renderable-steps");
+            continue;
+        }
         match rng.below(100) {
             0..=7 => sm.gen_append(),
             8..=22 => sm.gen_disposition(&mut rng),
@@ -559,7 +769,7 @@ fn run(seed: u64, steps: usize) -> Result<BTreeMap<&'static str, u64>, Failure> 
             43..=58 => sm.gen_range(&mut rng),
             59..=72 => sm.gen_block_action(&mut rng),
             73..=80 => sm.gen_decompose(&mut rng),
-            81..=87 => if let Err(what) = sm.gen_rewrite(&mut rng) {
+            81..=87 => if let Err(what) = sm.gen_rewrite(&mut rng, None) {
                 return Err(Failure { seed, what: format!("rewrite: {what}"), trace: sm.trace });
             },
             _ => {
@@ -606,6 +816,8 @@ fn excludep_is_accepted_and_matches_the_model() {
             "establish-multi-unfold",
             "decompose",
             "rewrite",
+            "rewrite-after-decompose",
+            "invalidate-after-decompose",
         ] {
             assert!(totals.get(key).copied().unwrap_or(0) > 0, "missing generated coverage: {key}");
         }

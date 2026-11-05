@@ -39,11 +39,17 @@ This file models exactly that relation and proves the closure laws that
   Because the decomposed status records the part ids, the kernel's two-ended edge
   ("the retired block names the parts that replaced it, and that name must not
   outlive them") is modelled by the `decomposed` arm.
-* "Missing dependency" (`!contains_key`) coincides with "invalidated" for every
-  block the model allocates: `Bounded` states that no block exists at or beyond
-  `S.next`, and every dependency of an allocated block is an allocated block, so
-  a dependency can only go missing by having been invalidated.  The model
-  therefore treats "invalidated or missing" as "invalidated".
+* "Missing dependency" (`!contains_key`) is a loader-only state, not a reachable
+  one: invalidation retires a block in place, so nothing the kernel can reach
+  removes a block, and the retirement-status check refuses a ledger that names a
+  block it does not hold.  `Invalid` therefore has no "missing" arm: it invalidates
+  a block only through its own material or through a dependency the state holds.
+  For reachable states the two predicates coincide, and for a hand-edited state
+  the model says nothing.
+* The kernel seeds its invalidated set with the blocks that are already
+  tombstones; `Invalid` does not, so the relation describes the first reconcile
+  over a state with no tombstones (`NoTombstones`).  A second reconcile over a
+  state that already holds tombstones is outside the model.
 * The epoch, views and the rendered cache that `reconcile` also rewrites are not
   modelled: this file is about which blocks stop being addressable, not about
   what a caller can address afterwards.
@@ -269,6 +275,13 @@ def tombstone (bl : Block) : Block := { bl with status := .invalidated }
 /-- `Tomb S' b`: in `S'`, block `b` exists and is a tombstone. -/
 def Tomb (S' : State) (b : Nat) : Prop :=
   ∃ bl : Block, S'.blocks b = some bl ∧ bl.status = .invalidated
+
+/-- A state with no tombstone in it yet.  `reconcile` seeds its invalidated set
+with the blocks that are already tombstones, then closes it under the six rules.
+`Invalid` has no such seed, so the locality theorems below describe the first
+reconcile over a state that holds no tombstone; reconciling a state that already
+holds one is outside the model. -/
+def NoTombstones (S : State) : Prop := ∀ b bl, S.blocks b = some bl → bl.status ≠ .invalidated
 
 /-- The state a reconciling kernel produces for a given invalidation decision:
 `D b` marks the blocks `block_invalidated` reached, and each of them is retired
@@ -532,6 +545,15 @@ inductive Depends (S : State) : Nat → Nat → Prop where
   | decomposed {b p : Nat} {bl : Block} (hb : S.blocks b = some bl) {into : List Nat}
       (h : bl.status = .decomposed into) (hp : p ∈ into) : Depends S b p
 
+/-- `DepsExist S`: every edge `Depends S b c` names a block the state holds.
+This is **not** a consequence of allocation: `commit` accepts a proposal whose
+`children`, `copyOf` target or part ids name blocks the state does not hold, as
+long as the proposal stays inside the bounds its lemmas assume.  It is a
+hypothesis about the states this file talks about, and it is the shape the kernel
+accepts — `check_children`, `CopyOutsideFrontier` and the part-child rules all
+refuse a proposal whose edges name a block that does not exist. -/
+def DepsExist (S : State) : Prop := ∀ b c, Depends S b c → ∃ bl : Block, S.blocks c = some bl
+
 /-- Invalidation travels down a dependency edge: if what a block names is
 invalidated, the block is.  So validity travels up. -/
 theorem invalid_of_depends {S : State} {chg : Chg} {b c : Nat}
@@ -680,6 +702,191 @@ theorem survives_iff_cone_unchanged {S S' : State} {chg : Chg} {b : Nat} {bl : B
   ⟨fun hnt => cone_unchanged_of_not_invalid
       (fun hi => hnt ((reconciled_tomb_iff h hb hlive).mpr hi)),
    fun hc hi => not_invalid_of_cone_unchanged hc ((reconciled_tomb_iff h hb hlive).mp hi)⟩
+
+/-! ## The general locality law: the kernel's fixed point is seeded
+
+`Invalid` is the closure of the six local rules **without** the seed the kernel
+starts from: `Kernel::reconcile` begins with the blocks that are already
+tombstones, so a state that has been reconciled once is not covered by
+`NoTombstones`.  The relation below is the seeded closure, and the clean cone is
+the hypothesis the law needs: it asks nothing about the whole state, only about
+the blocks this block's validity reaches. -/
+
+/-- **The kernel's invalidated set, seeded and closed.**  `rule` is one of the
+six local rules firing; `seeded` is the block already being a tombstone, which is
+where `Kernel::reconcile` starts its fixed point; `missing` is a dependency name
+the state does not hold, which the kernel also treats as invalidating
+(`!contains_key`); `dep` is the closure over the four dependency edges.  `Invalid`
+is this relation restricted to states that hold no tombstone and no dangling
+name. -/
+inductive InvalidSeeded (S : State) (chg : Chg) : Nat → Prop where
+  | rule {b : Nat} (h : Invalid S chg b) : InvalidSeeded S chg b
+  | seeded {b : Nat} {bl : Block} (hb : S.blocks b = some bl)
+      (h : bl.status = .invalidated) : InvalidSeeded S chg b
+  | missing {b c : Nat} (hd : Depends S b c) (h : S.blocks c = none) :
+      InvalidSeeded S chg b
+  | dep {b c : Nat} (hd : Depends S b c) (h : InvalidSeeded S chg c) :
+      InvalidSeeded S chg b
+
+/-- **A clean cone.**  Every edge leaving the cone resolves to a block the state
+holds, and every block in the cone has unchanged own material and is not already
+a tombstone.  This is the hypothesis of the general law: it constrains the blocks
+`b` depends on, not the state. -/
+def ConeClean (S : State) (chg : Chg) (b : Nat) : Prop :=
+  (∀ b' : Nat, Reaches S b b' → ∀ c : Nat, Depends S b' c → S.blocks c ≠ none) ∧
+  (∀ d : Nat, Reaches S b d → ∀ bl : Block, S.blocks d = some bl →
+    bl.status ≠ .invalidated ∧ ¬ OwnChanged S chg bl)
+
+/-- A clean cone stays clean one edge further out. -/
+theorem cone_clean_step {S : State} {chg : Chg} {b c : Nat}
+    (hc : ConeClean S chg b) (hd : Depends S b c) : ConeClean S chg c :=
+  ⟨fun b' hr c' hd' => hc.1 b' (Reaches.step hd hr) c' hd',
+   fun d hr bl hbl => hc.2 d (Reaches.step hd hr) bl hbl⟩
+
+/-- Seeded invalidity travels up a dependency path. -/
+theorem invalidSeeded_of_reaches {S : State} {chg : Chg} {b d : Nat}
+    (hr : Reaches S b d) (h : InvalidSeeded S chg d) : InvalidSeeded S chg b := by
+  induction hr with
+  | refl _ => exact h
+  | step hd _ ih => exact InvalidSeeded.dep hd (ih h)
+
+/-- A block that survives the seeded closure has a clean cone. -/
+theorem cone_clean_of_not_invalidSeeded {S : State} {chg : Chg} {b : Nat}
+    (h : ¬ InvalidSeeded S chg b) : ConeClean S chg b := by
+  constructor
+  · intro b' hr c hd hnone
+    exact h (invalidSeeded_of_reaches hr (InvalidSeeded.missing hd hnone))
+  · intro d hr bl hbl
+    constructor
+    · intro hs
+      exact h (invalidSeeded_of_reaches hr (InvalidSeeded.seeded hbl hs))
+    · intro hown
+      exact h (invalidSeeded_of_reaches hr
+        (InvalidSeeded.rule ((invalid_iff_own_or_dep hbl).mpr (Or.inl hown))))
+
+/-- A clean cone excludes every way into the seeded closure. -/
+theorem not_invalidSeeded_of_cone_clean {S : State} {chg : Chg} {b : Nat}
+    (hc : ConeClean S chg b) : ¬ InvalidSeeded S chg b := by
+  suffices H : ∀ e : Nat, InvalidSeeded S chg e → ConeClean S chg e → False from
+    fun h => H b h hc
+  intro e h
+  induction h with
+  | rule hl =>
+      intro hc
+      exact (not_invalid_of_cone_unchanged
+        (fun d hr bl hbl hown => (hc.2 d hr bl hbl).2 hown)) hl
+  | seeded hb hs =>
+      intro hc
+      exact (hc.2 _ (Reaches.refl _) _ hb).1 hs
+  | missing hd hnone =>
+      intro hc
+      exact (hc.1 _ (Reaches.refl _) _ hd) hnone
+  | dep hd _ ih =>
+      intro hc
+      exact ih (cone_clean_step hc hd)
+
+/-- **The general locality law**, stated over the kernel's own seeded fixed
+point: a block is invalidated exactly when its cone is not clean.  No hypothesis
+about tombstones elsewhere in the state, and no first-reconcile restriction. -/
+theorem cone_clean_iff_not_invalidSeeded {S : State} {chg : Chg} {b : Nat} :
+    ConeClean S chg b ↔ ¬ InvalidSeeded S chg b :=
+  ⟨not_invalidSeeded_of_cone_clean, cone_clean_of_not_invalidSeeded⟩
+
+/-- On a state that holds no tombstone and no dangling name the seed and the
+missing-dependency rule never fire, so the general law is the plain one: this is
+why `NoTombstones` together with `DepsExist` makes the two relations agree. -/
+theorem invalidSeeded_iff_invalid_of_no_tombstones {S : State} {chg : Chg} {b : Nat}
+    (hnt : NoTombstones S) (hde : DepsExist S) :
+    InvalidSeeded S chg b ↔ Invalid S chg b := by
+  constructor
+  · intro h
+    induction h with
+    | rule hl => exact hl
+    | seeded hb hs => exact absurd hs (hnt _ _ hb)
+    | missing hd hnone =>
+        have hex := hde _ _ hd
+        rw [hnone] at hex
+        simp at hex
+    | dep hd _ ih => exact invalid_of_depends hd ih
+  · exact InvalidSeeded.rule
+
+/-- …and the clean cone is the unchanged cone there. -/
+theorem cone_clean_iff_cone_unchanged_of_no_tombstones {S : State} {chg : Chg} {b : Nat}
+    (hnt : NoTombstones S) (hde : DepsExist S) :
+    ConeClean S chg b ↔ ConeUnchanged S chg b := by
+  constructor
+  · intro hc d hr bl hbl
+    exact (hc.2 d hr bl hbl).2
+  · intro hc
+    constructor
+    · intro b' hr c hd hnone
+      have hex := hde _ _ hd
+      rw [hnone] at hex
+      simp at hex
+    · intro d hr bl hbl
+      exact ⟨fun hs => hnt _ _ hbl hs, hc d hr bl hbl⟩
+
+/-- **What a seeded reconcile produces.**  Every block the seeded closure marks is
+a tombstone afterwards; every block it does not mark is untouched.  `reconcileWith`
+produces such a state for any decidable set that agrees with `InvalidSeeded`. -/
+structure ReconciledSeeded (S S' : State) (chg : Chg) : Prop where
+  hist : S'.hist = S.hist
+  retain : ∀ m, (S'.acc m).retain = (S.acc m).retain
+  tombs : ∀ b bl, S.blocks b = some bl → InvalidSeeded S chg b →
+    ∃ bl' : Block, S'.blocks b = some bl' ∧ bl'.status = .invalidated
+  keeps : ∀ b, ¬ InvalidSeeded S chg b → S'.blocks b = S.blocks b
+  tomb_only : ∀ b bl', S'.blocks b = some bl' → bl'.status = .invalidated →
+    InvalidSeeded S chg b
+
+theorem reconciledSeeded_of_reconcileWith (S : State) (chg : Chg) (D : Nat → Bool)
+    (hD : ∀ b, D b = true ↔ InvalidSeeded S chg b) :
+    ReconciledSeeded S (reconcileWith S D) chg where
+  hist := rfl
+  retain := fun _ => rfl
+  tombs := by
+    intro b bl hb hi
+    have hd : D b = true := (hD b).mpr hi
+    exact ⟨tombstone bl, by simp [reconcileWith, hd, hb], rfl⟩
+  keeps := by
+    intro b hi
+    have hd : D b ≠ true := fun hh => hi ((hD b).mp hh)
+    cases hdb : D b with
+    | true => exact absurd hdb hd
+    | false => simp [reconcileWith, hdb]
+  tomb_only := by
+    intro b bl' hb' hs'
+    cases hdb : D b with
+    | true => exact (hD b).mp hdb
+    | false =>
+      exact InvalidSeeded.seeded (by simpa [reconcileWith, hdb] using hb') hs'
+
+/-- A tombstone in the reconciled state is exactly a block the seeded closure
+marks. -/
+theorem reconciledSeeded_tomb_iff {S S' : State} {chg : Chg} {b : Nat} {bl : Block}
+    (h : ReconciledSeeded S S' chg) (hb : S.blocks b = some bl) :
+    Tomb S' b ↔ InvalidSeeded S chg b := by
+  constructor
+  · rintro ⟨bl', hb', hs'⟩
+    exact h.tomb_only b bl' hb' hs'
+  · intro hi
+    exact h.tombs b bl hb hi
+
+/-- **The locality law over a seeded reconcile**, with no first-reconcile
+restriction: the block survives exactly when the blocks it reaches are clean. -/
+theorem survives_iff_cone_clean {S S' : State} {chg : Chg} {b : Nat} {bl : Block}
+    (h : ReconciledSeeded S S' chg) (hb : S.blocks b = some bl) :
+    ¬ Tomb S' b ↔ ConeClean S chg b := by
+  rw [reconciledSeeded_tomb_iff h hb, cone_clean_iff_not_invalidSeeded]
+
+/-- The `Invalid`-level corollary: on a state that holds no tombstone and no
+dangling name, survival of a seeded reconcile is the unchanged cone.  Both
+hypotheses are about the states this law is claimed for, not about every state
+`commit` accepts. -/
+theorem survives_iff_cone_unchanged_closed {S S' : State} {chg : Chg} {b : Nat} {bl : Block}
+    (h : ReconciledSeeded S S' chg) (hnt : NoTombstones S) (hde : DepsExist S)
+    (hb : S.blocks b = some bl) : ¬ Tomb S' b ↔ ConeUnchanged S chg b := by
+  rw [survives_iff_cone_clean h hb,
+    cone_clean_iff_cone_unchanged_of_no_tombstones hnt hde]
 
 /-! ## Decomposition parts inherit the member's reconciliation status -/
 

@@ -12,6 +12,17 @@ pub(crate) mod fold;
 
 pub use fold::{FoldRange, RangeError, RangePoint, RenderSlot, RenderView, Rendered};
 
+/// How many presentation views the kernel retains, named and rendered together.
+///
+/// Every view is part of the accepted state and is serialized with every payload, so
+/// the retained set is a durable budget, not a cache: an unbounded set would grow the
+/// state with the number of proposals a host makes rather than with the history it
+/// holds. Beyond this many, the oldest views are dropped and a reference citing one is
+/// refused with [`RefError::UnknownView`]; the caller issues a fresh view. The number
+/// is small on purpose — a host needs the projection it is showing and the base view
+/// its next proposal cites, not a log of every projection it ever displayed.
+pub const MAX_RETAINED_VIEWS: usize = 8;
+
 // ---------------------------------------------------------------------------
 // Presented views and references
 // ---------------------------------------------------------------------------
@@ -330,6 +341,71 @@ pub struct Prepared {
     pub blocks: Vec<PendingBlock>,
     /// Transitions on blocks that already exist, in proposal order.
     pub actions: Vec<BlockAction>,
+    /// The presentation this candidate was validated against. Private: only
+    /// `Kernel::prepare` can record evidence, so a caller cannot hand `accept` a
+    /// witness for references the kernel never checked.
+    presented: Presented,
+}
+
+/// The views that presented a candidate's references, captured while those views
+/// were retained.
+///
+/// Acceptance revalidates a candidate from the state tables, but the kernel's own
+/// view budget may have evicted a view in between without the history or the block
+/// table moving. A commit re-resolves exactly the same ops and fences the epoch,
+/// the history revision and the kernel revision, so a `(view, message)` pair the
+/// kernel verified when the candidate was prepared is still sound evidence when it
+/// is accepted: eviction is the only thing that can have happened in between. The
+/// witness therefore holds the candidate's own references and nothing else — it
+/// cannot present a message the candidate did not cite, and it never outlives the
+/// candidate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Presented {
+    // Deliberately private: a witness is evidence the kernel gathered, so a caller
+    // may hold one and pass it back, but only `Kernel::prepare` can write into it.
+    // `Default` is the empty witness, which vouches for nothing.
+    base: Option<ViewId>,
+    refs: BTreeSet<(ViewId, MsgId)>,
+}
+
+impl Presented {
+    /// A witness for one candidate: its base view and every message it cites.
+    fn of(base: ViewId, ops: &[Op]) -> Presented {
+        let mut presented = Presented { base: Some(base), refs: BTreeSet::new() };
+        for op in ops {
+            match op {
+                Op::Fold { sources, .. } => {
+                    for source in sources {
+                        presented.refs.insert((source.view, source.id));
+                    }
+                }
+                Op::FoldRange { range, .. } => {
+                    for point in [&range.start, &range.end] {
+                        if let RangePoint::Msg(m) = point {
+                            presented.refs.insert((m.view, m.id));
+                        }
+                    }
+                }
+                Op::Exclude { message } => {
+                    presented.refs.insert((message.view, message.id));
+                }
+                Op::Decompose { parts, .. } => {
+                    for part in parts {
+                        for source in &part.sources {
+                            presented.refs.insert((source.view, source.id));
+                        }
+                    }
+                }
+                Op::Restore { .. } | Op::Unfold { .. } | Op::Refold { .. } => {}
+            }
+        }
+        presented
+    }
+
+    /// Whether some view vouched for this message when the candidate was prepared.
+    fn covers(&self, r: &MsgRef) -> bool {
+        self.refs.contains(&(r.view, r.id))
+    }
 }
 
 /// One non-allocating transition the commit performs on an existing block.
@@ -524,6 +600,11 @@ pub enum Defect {
     RefoldLimit { block: BlockId },
     /// Exclusion obligations must agree with the durable accepted receipts.
     ExclusionLedgerMismatch,
+    /// A retained presentation is filed under a `ViewId` its own `id` field does
+    /// not carry. Views and projections are addressed by map key, so such a pair
+    /// would answer a reference with another presentation's material; no kernel
+    /// path writes one, and recovery refuses a durable state that holds it.
+    PresentationKeyMismatch { key: ViewId, embedded: ViewId },
     Cycle(BlockId),
     PlanDrift,
     /// A decomposition part may only stand in for one frontier member.
@@ -699,7 +780,13 @@ impl Kernel {
             .next_view
             .max(state.views.keys().map(|v| v.0 + 1).max().unwrap_or(0))
             .max(state.rendered.keys().map(|v| v.0 + 1).max().unwrap_or(0));
-        Ok(Kernel { store: state.store, incarnation: state.incarnation, state })
+        let mut kernel = Kernel { store: state.store, incarnation: state.incarnation, state };
+        // A state written before the cap existed can carry more presentations than a
+        // live kernel keeps. Recovery trims it the same way an issue would, oldest
+        // first, so a legacy payload stays readable and only loses the ability to cite
+        // views it had already stopped showing.
+        kernel.retain_recent_views();
+        Ok(kernel)
     }
 
     /// Load-time check of the accepted projection: internal consistency *and* the
@@ -835,7 +922,31 @@ impl Kernel {
                 items,
             },
         );
+        self.retain_recent_views();
         Ok(id)
+    }
+
+    /// Drop the oldest presentation views so at most [`MAX_RETAINED_VIEWS`] remain,
+    /// counting named and rendered views together.
+    ///
+    /// A view is a lease on one projection, not durable evidence: it is stored in the
+    /// state and serialized with every payload, so an unbounded set would grow the
+    /// durable footprint with the number of proposals instead of with the history.
+    /// Eviction removes the oldest ids first, which are exactly the ones a host has
+    /// stopped citing; a reference to an evicted view is refused with
+    /// [`RefError::UnknownView`] and the caller issues a fresh one. Nothing else
+    /// changes: ids are burned rather than reused, and every retained view keeps the
+    /// epoch it was written in, so eviction never invents a capability.
+    fn retain_recent_views(&mut self) {
+        let mut ids: Vec<ViewId> = self.state.views.keys().copied().collect();
+        ids.extend(self.state.rendered.keys().copied());
+        ids.sort_by_key(|id| id.0);
+        ids.dedup();
+        let excess = ids.len().saturating_sub(MAX_RETAINED_VIEWS);
+        for id in ids.into_iter().take(excess) {
+            self.state.views.remove(&id);
+            self.state.rendered.remove(&id);
+        }
     }
 
     /// Present the current model-visible projection as one immutable view. Slots
@@ -873,6 +984,7 @@ impl Kernel {
         };
         self.state.next_view += 1;
         self.state.rendered.insert(id, view.clone());
+        self.retain_recent_views();
         Ok(view)
     }
 
@@ -886,11 +998,25 @@ impl Kernel {
     /// Fencing on the first two is what stops a capability from a discarded host
     /// lifetime from being replayed into a restored one.
     pub fn validate_ref(&self, history: &History, r: &MsgRef) -> Result<(), RefError> {
+        self.validate_ref_with(history, r, &Presented::default())
+    }
+
+    /// The same check, with a prepared candidate's witness as the last resort.
+    ///
+    /// A host that cites a reference now has only the retained tables; a candidate
+    /// being accepted may cite a view the budget evicted after it was prepared, and
+    /// the witness stands for exactly the pairs the kernel verified then.
+    fn validate_ref_with(
+        &self,
+        history: &History,
+        r: &MsgRef,
+        presented: &Presented,
+    ) -> Result<(), RefError> {
         self.check_scope(r.store, r.incarnation)?;
         if r.epoch != history.epoch() {
             return Err(RefError::WrongEpoch { expected: history.epoch(), found: r.epoch });
         }
-        self.check_presentation(r)?;
+        self.check_presentation_with(r, presented)?;
         self.check_history_identity(history, r)
     }
 
@@ -898,12 +1024,15 @@ impl Kernel {
     /// rendered projection is a view too: a host cites what the model saw, including
     /// a message that was folded later, so the capability must survive the fold for
     /// as long as the projection is retained.
-    fn check_presentation(&self, r: &MsgRef) -> Result<(), RefError> {
+    fn check_presentation_with(&self, r: &MsgRef, presented: &Presented) -> Result<(), RefError> {
         if let Some(view) = self.state.views.get(&r.view) {
             return check_view_item(view, r);
         }
         match self.state.rendered.get(&r.view) {
             Some(view) => check_render_slot(view, r),
+            // The view was evicted after this candidate was prepared, and the
+            // witness records that it presented exactly this message.
+            None if presented.covers(r) => Ok(()),
             None => Err(RefError::UnknownView(r.view)),
         }
     }
@@ -980,7 +1109,12 @@ impl Kernel {
     /// validate the candidate. Nothing is allocated or mutated.
     pub fn prepare(&self, history: &History, def: ProposalDef) -> Result<Prepared, Fault> {
         self.check_binding(history).map_err(Fault::Bind)?;
-        let plan = self.resolve(history, def.base_view, &def.ops, &def.dispositions)?;
+        // Preparation validates against live views, so it needs no witness; it then
+        // records the ones it validated, because acceptance may run after the budget
+        // has evicted them.
+        let live = Presented::default();
+        let plan = self.resolve(history, def.base_view, &def.ops, &def.dispositions, &live)?;
+        let presented = Presented::of(def.base_view, &def.ops);
         Ok(Prepared {
             proposal: Proposal {
                 id: def.id,
@@ -991,6 +1125,7 @@ impl Kernel {
                 ops: def.ops,
                 dispositions: def.dispositions,
             },
+            presented,
             blocks: plan.blocks,
             actions: plan.actions,
         })
@@ -1012,7 +1147,7 @@ impl Kernel {
         let redistribute = self.redistribute(&prepared.blocks, &Self::splits(&prepared.actions))?;
         self.check_dispositions(history, &p.dispositions, &redistribute)?;
         // Revalidate the candidate against the history as it is *now*.
-        let plan = self.resolve(history, p.base_view, &p.ops, &p.dispositions)?;
+        let plan = self.resolve(history, p.base_view, &p.ops, &p.dispositions, &prepared.presented)?;
         if plan.blocks != prepared.blocks || plan.actions != prepared.actions {
             return Err(Fault::Defect(Defect::PlanDrift));
         }
@@ -1421,11 +1556,13 @@ impl Kernel {
         base: ViewId,
         ops: &[Op],
         dispositions: &[Disposition],
+        presented: &Presented,
     ) -> Result<Plan, Fault> {
-        self.check_base_view(base, history)?;
+        self.check_base_view(base, history, presented)?;
         for (oi, op) in ops.iter().enumerate() {
             if let Op::Exclude { message } = op {
-                self.validate_ref(history, message).map_err(|err| Fault::Ref { op: oi, index: 0, err })?;
+                self.validate_ref_with(history, message, presented)
+                    .map_err(|err| Fault::Ref { op: oi, index: 0, err })?;
             }
         }
         // Blocks this proposal retires, mapped to the index of the block that
@@ -1442,7 +1579,18 @@ impl Kernel {
             match op {
                 Op::Fold { sources, children, summary, tier } => {
                     let index = blocks.len();
-                    blocks.push(self.resolve_fold(history, oi, index, sources, children, None, summary, *tier, &mut consumed)?);
+                    blocks.push(self.resolve_fold(
+                        history,
+                        oi,
+                        index,
+                        sources,
+                        children,
+                        None,
+                        summary,
+                        *tier,
+                        &mut consumed,
+                        presented,
+                    )?);
                 }
                 Op::FoldRange { range, children, summary, tier } => {
                     let index = blocks.len();
@@ -1456,6 +1604,7 @@ impl Kernel {
                         *tier,
                         dispositions,
                         &mut consumed,
+                        presented,
                     )?);
                 }
                 Op::Decompose { block, parts } => {
@@ -1473,7 +1622,16 @@ impl Kernel {
                             }
                         }
                         let index = blocks.len();
-                        blocks.push(self.resolve_part(history, oi, pi, index, target, part, &mut consumed)?);
+                        blocks.push(self.resolve_part(
+                            history,
+                            oi,
+                            pi,
+                            index,
+                            target,
+                            part,
+                            &mut consumed,
+                            presented,
+                        )?);
                         into.push(index);
                     }
                     // An empty frontier replaces the block with nothing, which is what
@@ -1567,6 +1725,7 @@ impl Kernel {
         target: BlockId,
         part: &FrontierPart,
         consumed: &mut BTreeMap<BlockId, usize>,
+        presented: &Presented,
     ) -> Result<PendingBlock, Fault> {
         let source = match part.copy_of {
             Some(source) => source,
@@ -1581,6 +1740,7 @@ impl Kernel {
                     &part.summary,
                     part.tier,
                     consumed,
+                    presented,
                 )
             }
         };
@@ -1655,9 +1815,13 @@ impl Kernel {
 
     /// The view the proposal was prepared against must exist and belong to the
     /// history generation it is being committed into.
-    fn check_base_view(&self, base: ViewId, history: &History) -> Result<(), Fault> {
+    fn check_base_view(&self, base: ViewId, history: &History, presented: &Presented) -> Result<(), Fault> {
         let view = match self.state.views.get(&base) {
             Some(v) => v,
+            // The base view was evicted after the candidate was prepared against it.
+            // The fence already proved the generation did not move, so the candidate
+            // is still prepared against the same epoch it was validated in.
+            None if presented.base == Some(base) => return Ok(()),
             None => return Err(Fault::Defect(Defect::UnknownBaseView(base))),
         };
         if view.epoch != history.epoch() {
@@ -1739,13 +1903,15 @@ impl Kernel {
         summary: &str,
         tier: u8,
         consumed: &mut BTreeMap<BlockId, usize>,
+        presented: &Presented,
     ) -> Result<PendingBlock, Fault> {
         if sources.is_empty() && children.is_empty() {
             return Err(Fault::Defect(Defect::EmptySources { op: oi }));
         }
         let mut items: Vec<ViewItem> = Vec::with_capacity(sources.len());
         for (ri, r) in sources.iter().enumerate() {
-            self.validate_ref(history, r).map_err(|err| Fault::Ref { op: oi, index: ri, err })?;
+            self.validate_ref_with(history, r, presented)
+                .map_err(|err| Fault::Ref { op: oi, index: ri, err })?;
             let m = match history.get(r.id) {
                 Some(m) => m,
                 None => return Err(Fault::Ref { op: oi, index: ri, err: RefError::UnknownIdentity(r.id) }),
@@ -2006,6 +2172,19 @@ impl State {
         }).collect();
         if declared != self.excluded {
             return Err(Defect::ExclusionLedgerMismatch);
+        }
+        // A presentation is addressed by its map key, so a view filed under an id it
+        // does not carry would answer a reference for one id with another view's
+        // material. Nothing in the kernel writes such a pair; only a forged state can.
+        for (key, view) in &self.views {
+            if view.id != *key {
+                return Err(Defect::PresentationKeyMismatch { key: *key, embedded: view.id });
+            }
+        }
+        for (key, view) in &self.rendered {
+            if view.id != *key {
+                return Err(Defect::PresentationKeyMismatch { key: *key, embedded: view.id });
+            }
         }
         for (id, b) in &self.blocks {
             check_block_shape(*id, b, &self.blocks)?;
@@ -2449,4 +2628,147 @@ fn check_disposition_shape(d: &Disposition) -> Result<(), Defect> {
         return Err(Defect::OmittedWithoutReason(d.msg));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::codec::{decode_state, encode_state};
+
+    fn history_of(texts: &[&str]) -> History {
+        let mut h = History::new();
+        for text in texts {
+            h.append((*text).to_string());
+        }
+        h
+    }
+
+    /// Presentation views are a bounded lease. Issuing more than the cap keeps the
+    /// newest ids and drops the rest, so the durable state tracks the projection a
+    /// host can still cite rather than every projection it ever displayed.
+    #[test]
+    fn presentation_views_are_retained_up_to_the_cap() {
+        let h = history_of(&["one", "two", "three"]);
+        let mut k = Kernel::new(&h);
+        let mut ids = Vec::new();
+        for _ in 0..(MAX_RETAINED_VIEWS + 4) {
+            ids.push(k.issue_render_view(&h).expect("a projection is issued").id);
+        }
+        assert_eq!(
+            k.state().rendered.len(),
+            MAX_RETAINED_VIEWS,
+            "the retained render views are bounded"
+        );
+        let oldest = ids.first().copied().expect("at least one view");
+        let newest = ids.last().copied().expect("at least one view");
+        assert!(k.render_view(oldest).is_none(), "the oldest view was evicted");
+        assert!(k.render_view(newest).is_some(), "the newest view is always retained");
+
+        // Named and rendered views draw on the same budget.
+        for _ in 0..(MAX_RETAINED_VIEWS + 4) {
+            k.issue_view(&h).expect("a named view is issued");
+        }
+        assert_eq!(k.state().views.len(), MAX_RETAINED_VIEWS);
+        assert!(k.state().views.keys().all(|id| *id > ids[ids.len() - 1]));
+    }
+
+    /// Eviction withdraws the capability a stale view carried: a message reference
+    /// that cites an evicted view is refused, and the caller issues a fresh one. The
+    /// refusal is `UnknownView` rather than a silent re-resolution, so a slot can
+    /// never drift under a re-used id.
+    #[test]
+    fn a_reference_to_an_evicted_view_is_refused() {
+        let h = history_of(&["one", "two", "three"]);
+        let mut k = Kernel::new(&h);
+        let stale = k.issue_render_view(&h).expect("a projection is issued");
+        let held = match &stale.slots[0] {
+            RenderSlot::Message { msg } => msg.clone(),
+            other => panic!("expected a message slot, got {other:?}"),
+        };
+        assert_eq!(k.validate_ref(&h, &held), Ok(()));
+
+        for _ in 0..MAX_RETAINED_VIEWS {
+            k.issue_render_view(&h).expect("a projection is issued");
+        }
+        assert!(k.render_view(stale.id).is_none(), "the stale view was evicted");
+        assert_eq!(
+            k.validate_ref(&h, &held),
+            Err(RefError::UnknownView(stale.id)),
+            "a reference into an evicted view cannot be honoured"
+        );
+    }
+
+    /// Eviction is part of the accepted state, so it survives the encoder: what a
+    /// restart adopts is exactly the retained set, never a view back from the dead.
+    #[test]
+    fn eviction_survives_the_encoder() {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+        for _ in 0..(MAX_RETAINED_VIEWS + 3) {
+            k.issue_view(&h).expect("a named view is issued");
+        }
+        let state = k.state().clone();
+        let decoded = decode_state(&encode_state(&state)).expect("the state encodes");
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.views.len(), MAX_RETAINED_VIEWS);
+        assert!(
+            Kernel::from_state(decoded).is_ok(),
+            "a bounded view table still passes the recovery predicate"
+        );
+    }
+
+    /// The boundary is exact: the cap counts presentations, so issuing exactly that
+    /// many keeps every one of them and the next issue evicts precisely the oldest.
+    #[test]
+    fn the_boundary_is_exactly_the_cap() {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+        let mut ids = Vec::new();
+        for _ in 0..MAX_RETAINED_VIEWS {
+            ids.push(k.issue_view(&h).expect("a named view is issued"));
+        }
+        assert_eq!(k.state().views.len(), MAX_RETAINED_VIEWS);
+        assert!(k.view(ids[0]).is_some(), "nothing is evicted before the cap");
+
+        let extra = k.issue_view(&h).expect("a named view is issued");
+        assert_eq!(k.state().views.len(), MAX_RETAINED_VIEWS);
+        assert!(k.view(ids[0]).is_none(), "the oldest lease expires");
+        assert!(k.view(ids[1]).is_some(), "the new oldest lease is kept");
+        assert!(k.view(extra).is_some(), "the newest lease is kept");
+    }
+
+    /// A state written before the cap existed can hold more presentations than a live
+    /// kernel keeps. Recovery trims it deterministically, oldest first, instead of
+    /// refusing it: the payload stays readable and only loses the ability to cite
+    /// views it had already stopped showing.
+    #[test]
+    fn recovery_trims_an_oversized_legacy_state() {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+        let mut state = k.state().clone();
+        let template = k.issue_view(&h).expect("a named view is issued");
+        let view = k.view(template).expect("the view is live").clone();
+        let oversized = MAX_RETAINED_VIEWS + 5;
+        for i in 0..oversized {
+            let id = ViewId(state.next_view + i as u64);
+            let mut copy = view.clone();
+            copy.id = id;
+            state.views.insert(id, copy);
+        }
+        state.next_view += oversized as u64;
+        assert!(state.views.len() > MAX_RETAINED_VIEWS);
+        let mut before: Vec<u64> = state.views.keys().map(|v| v.0).collect();
+        before.sort_unstable();
+
+        let recovered = Kernel::from_state(state).expect("an oversized state still loads");
+        let views = &recovered.state().views;
+        assert_eq!(views.len(), MAX_RETAINED_VIEWS, "recovery trims to the cap");
+        let mut after: Vec<u64> = views.keys().map(|v| v.0).collect();
+        after.sort_unstable();
+        assert_eq!(
+            after,
+            before[before.len() - MAX_RETAINED_VIEWS..].to_vec(),
+            "recovery keeps the newest leases and withdraws the oldest"
+        );
+    }
 }

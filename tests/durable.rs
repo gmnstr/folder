@@ -19,7 +19,7 @@ use acp_txn::identity::RecoveryPoint;
 use acp_txn::journal::{DurabilityError, Host, Kind, Log, RecoverError};
 use acp_txn::kernel::{
     AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
-    ProjectionError, ProposalDef, Reconciliation, Retirement, State,
+    ProjectionError, ProposalDef, Reconciliation, Retirement, State, MAX_RETAINED_VIEWS,
 };
 use acp_txn::store::crc::{crc32, crc32_pair};
 use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
@@ -1948,6 +1948,46 @@ fn the_durability_gate_refuses_a_projection_recovery_would_reject() {
     };
     assert!(host.durably_record(&gapped).is_ok(), "an empty accounting map is a legal gap, not damage");
     assert!(host.kernel.state().blocks.contains_key(&block));
+}
+
+#[test]
+fn the_durability_gate_refuses_a_candidate_that_widens_the_presentation_lease() {
+    // Discriminates: the gate applied the provenance and projection checks, but a
+    // candidate could still carry more presentations than a kernel ever keeps.
+    // Every payload carries the whole retained set, so a public `durably_record`
+    // that accepted such a state would let the durable copy grow without bound
+    // even though every issuing kernel stays inside the lease.
+    let s = Scratch::new("oversized-gate");
+    let path = s.path("journal");
+    let h = hist(4);
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+    fold_once(&mut host, &h, 1, 0, 1, "the pair");
+    for _ in 0..=MAX_RETAINED_VIEWS {
+        host.kernel.issue_view(&h).expect("issue a named view");
+    }
+    assert_eq!(host.kernel.state().views.len(), MAX_RETAINED_VIEWS, "an issuing kernel keeps the lease");
+
+    let oversized = {
+        let mut candidate = host.kernel.state().clone();
+        candidate.commit_rev = CommitRev(candidate.commit_rev.0 + 1);
+        let retained = candidate.views.values().next().expect("a retained view").clone();
+        let key = ViewId(candidate.next_view + 1);
+        let mut extra = retained;
+        extra.id = key;
+        candidate.views.insert(key, extra);
+        candidate
+    };
+    let before = fs::read(&path).expect("journal bytes");
+    let refused = host.durably_record(&oversized).expect_err("a state over the lease must not be written");
+    assert_eq!(
+        refused,
+        DurableError::NotDurable(DurabilityError::OversizedPresentation {
+            retained: MAX_RETAINED_VIEWS + 1,
+            cap: MAX_RETAINED_VIEWS
+        }),
+        "the write gate must not let a caller widen the lease"
+    );
+    assert_eq!(fs::read(&path).expect("journal bytes"), before, "a refused state writes nothing");
 }
 
 #[test]

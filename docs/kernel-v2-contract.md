@@ -501,10 +501,11 @@ files and is the durable authority (`docs/durable-store.md` §1).
    policy's promise (`tiers::for_children`, `tiers::deeper`), not a kernel
    guarantee: a host that assigns equal tiers is not corrected, because equality is
    a naming choice.
-8. **`render` is not cached in the authoritative state.** A `RenderView` is stored
-   when the host asks for one (`issue_render_view`) and is immutable; the kernel
-   still renders from history on every call, and it does not reuse a previous
-   render view even when nothing changed.
+8. **`render` is not read back as a cache.** A `RenderView` *is* stored when the
+   host asks for one (`issue_render_view`) and is immutable, but it is a lease, not
+   a cache: the kernel re-renders from history on every call, never reuses an
+   earlier projection because "nothing changed", and keeps at most
+   `MAX_RETAINED_VIEWS` presentations in total (§10).
 9. **One journal diagnostic is coarse** (`src/journal.rs:225`, see §7.1): a
    payload followed by a non-commit record can report `expected == found` when
    the declared revision matches what the position should hold. Fail-closed
@@ -1029,10 +1030,18 @@ its copies and the epoch it was written in, and only its status changes.
   and nothing else, so `Op::Decompose` with `copy_of` requires the part's summary to
   equal the copied block's summary; a different text is refused with
   `Defect::CopySummaryDiffers` rather than silently ignored. Reads follow the copy
-  edge transparently: `retrieval::block(copy, Depth::OneTierUp)` returns exactly
-  what `retrieval::block(target, Depth::OneTierUp)` returns
+  edge transparently: `retrieval::block(copy, Depth::OneTierUp)` returns exactly what
+  a read of the copied block returns at the same depth — the same lines, the same
+  covers, the same nesting and the same `tier` — because the edge is followed at the
+  same depth instead of being flattened to one summary line, and the reported tier is
+  the tier of the material the copy names. A copied block is normally retired into the
+  rollup the decomposition replaced, and `retrieval::block` refuses retired names, so
+  that material has no other readable name in the same epoch: the copy is the readable
+  name for it. The copy part may sit at a higher tier than the block it copies — the
+  kernel refuses only a lower one — and that wrapper tier is not what a read reports
   (`tests/frontier.rs` `a_copy_is_readable_as_the_material_it_names`,
-  `a_copy_must_reuse_the_summary_of_the_block_it_copies`).
+  `a_copy_must_reuse_the_summary_of_the_block_it_copies`,
+  `a_copy_of_a_copy_reads_the_same_material_and_tier`).
 
 ### 9.1 Store format
 
@@ -1054,3 +1063,88 @@ summary of its own, and a second pass reporting nothing newly invalidated.
 `tests/exclusion_state_machine.rs` now samples `Op::Decompose` alongside folds,
 ranges, block actions and rewrites, and carries a copy edge in its provenance walk,
 so the exclusion invariant is enforced through decomposed states too.
+
+## 10. Presentation views are a bounded lease (step 5 record)
+
+A view is the only thing a caller can cite, so it has to outlive the projection that
+produced it — but it is not durable evidence, and it is stored in the accepted state.
+Before this step nothing ever removed one: each `issue_view` or `issue_render_view`
+inserted an entry, `reconcile` cleared both maps, and that was the only release. A host
+that issues a projection per proposal therefore grows the payload by one view per
+proposal, and each view carries the whole history's items, content included, so the
+growth is views × history rather than history. The state is also journaled, so the same
+factor multiplies the journal.
+
+The cap is `kernel::MAX_RETAINED_VIEWS = 8`, counted across named views and rendered
+views together. `Kernel::retain_recent_views` runs at the end of both issue paths, sorts
+the retained ids and drops the oldest until at most eight remain. Eight is a budget, not a
+cache size: a host needs the projection it is currently showing and the base view its
+next proposal cites, and a handful of those in flight for concurrent work; a log of every
+projection it ever displayed is exactly the durable cost this step removes.
+
+What eviction costs is a capability, and that cost is explicit rather than silent. A
+message reference carries the view it was issued from, and validation resolves that
+view's items: a reference citing an evicted view is refused with
+`RefError::UnknownView(view)`, and the caller issues a fresh view. Nothing re-resolves the
+slot against a newer projection, so a position can never drift under a re-used id — the
+refusal is the one a caller already handles for any view it does not hold. Block
+references are unaffected: a `BlockRef` carries a store, incarnation, epoch, block id,
+anchor and summary version, and no view id at all, so no cap can invalidate one.
+
+A prepared candidate is not a lease on the views it was shown. `Kernel::prepare`
+records the base view and every `(view, message)` pair the candidate cited — fold
+sources, both `FoldRange` endpoints, decomposition part sources and exclusions — in a
+`Presented` witness that lives inside `Prepared`. The witness has no public
+constructor: a caller may hold a candidate and hand it back, but only `prepare` can
+write into it, so it cannot vouch for a reference the kernel never checked. `accept`
+still refuses a candidate when the epoch, history revision or kernel revision moved, and
+those fences are exactly what makes the witness sound: issuing a view changes neither,
+so between prepare and accept the only thing that can have happened is our own eviction.
+A candidate whose base view or cited projection was evicted in that interval therefore
+commits, and a candidate holding no witness — one whose reference was never checked, or
+one whose view the caller never had — is still refused with `RefError::UnknownView`.
+
+`Selection` reports the same disappearance as movement rather than quietly replanning:
+`Selection::staleness` answers `SelectionStaleness::ViewDropped(view)` when the kernel
+no longer holds the projection the span was read from, whatever the cause — eviction, a
+reconcile, or a view the host never had.
+
+What eviction does not change:
+
+- Ids are burned, not reused. `next_view` is part of the encoded state and
+  `Kernel::from_state` also lifts it above both retained maps, so a recovery can never
+  hand out an id that an evicted view used to hold.
+- Every retained view keeps the epoch it was written in, and `reconcile` still clears
+  both maps at once, so a cap never spans a rewrite: either every view is pre-rewrite or
+  none is.
+- The store format is unchanged. The payload already carried both maps; this step only
+  bounds their size, so a journal or state written before it decodes unchanged. A state
+  that arrives holding more than the cap — a legacy payload, or a forged one — is
+  trimmed to the newest eight by `Kernel::from_state` before it is accepted, so it stays
+  readable instead of being refused.
+- Eviction is deterministic — oldest ids first, rendered and named counted together — so
+  recovering the same bytes yields the same retained set and the same equality checks.
+
+The lease is enforced in two places, and they are deliberately different. Recovery
+*trims*: `Kernel::from_state` accepts an oversized state and keeps the newest
+`MAX_RETAINED_VIEWS`, so a payload written before this rule stays readable. The write
+gate *refuses*: `DurableHost::durably_record` and `Host::durably_record` run
+`journal::check_candidate`, which answers `DurabilityError::OversizedPresentation {
+retained, cap }` for a candidate over the lease. That asymmetry is the point — the
+write side controls what this build makes durable and has no reason to widen the lease,
+while the read side must not brick a store it can still understand. `check_candidate`
+also refuses a state whose `views` or `rendered` map files a presentation under a
+`ViewId` its own `id` field does not carry (`Defect::PresentationKeyMismatch`): a
+presentation is addressed by its filing key, so such a pair would answer a reference
+with another view's material.
+
+Tests: `src/kernel.rs` keeps the boundary (exactly the cap, one more, both issue paths,
+newest always retained), a reference into an evicted view refused with `UnknownView`, the
+bounded table surviving `encode_state`/`decode_state` and `Kernel::from_state`, and an
+oversized recovered state trimmed to the newest leases. `tests/frontier.rs` shows a
+prepared fold surviving the eviction of its base view, a prepared fold citing an evicted
+projection, a prepared decomposition whose part sources cite an evicted named view, the
+mirror case where the cited view is older than the base and only it is evicted, and a
+candidate citing a view that was already gone being refused with `UnknownView`.
+`tests/policy.rs` shows an evicted projection reported as `ViewDropped` rather than
+fresh.

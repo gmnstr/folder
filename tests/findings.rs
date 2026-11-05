@@ -211,9 +211,9 @@ fn a_restart_names_the_dead_lifetime_before_the_view_it_never_committed() {
     // reference is wrong in more than one way at once. A reference issued before
     // the restart is wrong in exactly two ways — it names the lifetime that died
     // with the writer, and it cites a view that never reached a committed payload.
-    // `issue_view` registers the view in the live kernel only (`src/kernel.rs:724-737`);
+    // `issue_view` registers the view in the live kernel only;
     // it writes no journal record, and recovery rebuilds state from the last
-    // committed payload (`Log::recover`, `src/journal.rs:231-243`), so the restarted
+    // committed payload (`Log::recover`), so the restarted
     // kernel holds no record of that view id at all — it is absent rather than
     // discarded, and recovery never runs reconciliation. The dead lifetime must be
     // the error reported, and correcting only the incarnation must then expose the

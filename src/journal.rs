@@ -70,6 +70,12 @@ pub enum DurabilityError {
     /// process, so a state refused on the way back in must be refused on the way
     /// out — otherwise the host records a journal it can never open again.
     InvalidState(Fault),
+    /// The candidate keeps more presentations than the kernel's lease allows.
+    /// Every payload carries the whole retained set, so a state handed straight
+    /// to the write gate could otherwise make the durable copy grow without
+    /// bound. This is a write-side rule: recovery still *reads* an oversized
+    /// payload written before the lease existed and trims it on adoption.
+    OversizedPresentation { retained: usize, cap: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +93,17 @@ pub enum HostError {
 /// must never become a durable record. Fail-closed: the gate reports the defect
 /// and never repairs the candidate.
 pub(crate) fn check_candidate(candidate: &State) -> Result<(), DurabilityError> {
-    candidate.check_recoverable().map_err(DurabilityError::InvalidState)
+    candidate.check_recoverable().map_err(DurabilityError::InvalidState)?;
+    // Recovery tolerates an oversized payload from before the lease existed and
+    // trims it on adoption, so this cannot be folded into `check_recoverable`
+    // without refusing those journals on the way back in. The write side has no
+    // such excuse: a state this host is about to make durable either keeps the
+    // lease or is refused.
+    let retained = candidate.views.len() + candidate.rendered.len();
+    if retained > crate::kernel::MAX_RETAINED_VIEWS {
+        return Err(DurabilityError::OversizedPresentation { retained, cap: crate::kernel::MAX_RETAINED_VIEWS });
+    }
+    Ok(())
 }
 
 impl From<Fault> for HostError {

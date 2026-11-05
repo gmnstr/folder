@@ -192,9 +192,10 @@ impl Kernel {
         tier: u8,
         dispositions: &[Disposition],
         consumed: &mut BTreeMap<BlockId, usize>,
+        presented: &Presented,
     ) -> Result<PendingBlock, Fault> {
-        let (start, _) = self.range_point(history, oi, 0, &range.start)?;
-        let (_, end) = self.range_point(history, oi, 1, &range.end)?;
+        let (start, _) = self.range_point(history, oi, 0, &range.start, presented)?;
+        let (_, end) = self.range_point(history, oi, 1, &range.end, presented)?;
         if start.0 > end.0 {
             return Err(Fault::Range { op: oi, err: RangeError::Reversed { start, end } });
         }
@@ -229,10 +230,18 @@ impl Kernel {
 
     /// Every endpoint resolves to an order token: a message to its own token, a
     /// block to the span of everything it represents.
-    fn range_point(&self, history: &History, oi: usize, index: usize, p: &RangePoint) -> Result<(Seq, Seq), Fault> {
+    fn range_point(
+        &self,
+        history: &History,
+        oi: usize,
+        index: usize,
+        p: &RangePoint,
+        presented: &Presented,
+    ) -> Result<(Seq, Seq), Fault> {
         match p {
             RangePoint::Msg(r) => {
-                self.validate_ref(history, r).map_err(|err| Fault::Ref { op: oi, index, err })?;
+                self.validate_ref_with(history, r, presented)
+                    .map_err(|err| Fault::Ref { op: oi, index, err })?;
                 Ok((r.seq, r.seq))
             }
             RangePoint::Block(r) => {

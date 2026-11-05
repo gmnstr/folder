@@ -357,7 +357,10 @@ impl Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionStaleness {
     /// The render view is gone — a reconcile swept it when a rewrite opened an
-    /// epoch, or the host never saw this view.
+    /// epoch, the kernel evicted it to keep its retained presentations bounded, or
+    /// the host never saw this view. A selection planned against it cannot be
+    /// replanned or restated: the span would have to be re-read from a projection
+    /// the caller no longer holds.
     ViewDropped(ViewId),
     EpochMoved { planned: Epoch, found: Epoch },
     HistoryMoved { planned: HistoryRev, found: HistoryRev },

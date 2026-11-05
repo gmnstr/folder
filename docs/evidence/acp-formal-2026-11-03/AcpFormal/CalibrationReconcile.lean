@@ -3,7 +3,7 @@ import AcpFormal.Reconcile
 /-!
 # Calibration: copy edges, invalidation and reconciliation
 
-Companion of `rust-probes/probes_decompose.rs`
+Companion of `tests/formal_correspondence.rs`
 (`reconciliation_closes_over_copy_edges` and the `copy_of` cases).  Message `n`
 here is `message (n+1)` in the Rust fixtures, as in `CalibrationDecompose.lean`.
 
@@ -399,6 +399,151 @@ example (chg : Chg) : ConeUnchanged w2 chg 1 := w2_cone chg 1
 /-- …and the law's conclusion follows for a block that exists. -/
 example (chg : Chg) : ¬ Invalid w2 chg 1 :=
   not_invalid_of_cone_unchanged (w2_cone chg 1)
+
+/-- The second hypothesis of the locality law is inhabited by the same witness:
+no block of `w2` is a tombstone. -/
+theorem w2_no_tombstones : NoTombstones w2 := fun _ _ hb => by
+  rw [w2_block hb]; intro h; cases h
+
+/-- …and the third: `w2` has no dependency edge at all, so every edge it has
+resolves trivially. -/
+theorem w2_no_depends {b c : Nat} : ¬ Depends w2 b c := by
+  intro hd
+  cases hd with
+  | child hb hm => rw [w2_block hb] at hm; exact absurd hm (by intro h; cases h)
+  | copied hb hc => rw [w2_block hb] at hc; exact absurd hc (by intro h; cases h)
+  | consumed hb hs => rw [w2_block hb] at hs; exact absurd hs (by intro h; cases h)
+  | decomposed hb hs _ => rw [w2_block hb] at hs; exact absurd hs (by intro h; cases h)
+
+theorem w2_deps_exist : DepsExist w2 := fun _ _ hd => absurd hd w2_no_depends
+
+/-- `w2` has no dependency edge, so every reachable block in it is the starting
+block. -/
+theorem w2_reaches_refl {b d : Nat} (hr : Reaches w2 b d) : d = b := by
+  induction hr with
+  | refl _ => rfl
+  | step hd _ _ => exact absurd hd w2_no_depends
+
+/-- The clean cone of the general law is inhabited by the same witness: no edge
+leaves block 1, and every block it reaches is live with no sources. -/
+theorem w2_cone_clean (chg : Chg) : ConeClean w2 chg 1 := by
+  constructor
+  · intro _ _ _ hd
+    exact absurd hd w2_no_depends
+  · intro d hr bl hbl
+    have hdb : d = 1 := w2_reaches_refl hr
+    subst hdb
+    constructor
+    · intro hs
+      rw [w2_block hbl] at hs
+      exact absurd hs (by decide)
+    · exact own_unchanged_of_no_sources (by rw [w2_block hbl])
+
+/-- A state that already holds a tombstone — the case the kernel's seeding rule
+covers and this model's `Invalid` does not. -/
+def w2tomb : State where
+  hist := [0, 1]
+  groupOf := fun _ => none
+  acc := fun _ => ⟨true, none, false⟩
+  blocks := fun b =>
+    if b = 0 then some ⟨[], [], [], none, Status.invalidated⟩
+    else if b = 1 then some ⟨[], [], [], none, Status.active⟩
+    else none
+  next := 2
+
+example : Tomb w2tomb 0 := ⟨⟨[], [], [], none, Status.invalidated⟩, by decide, rfl⟩
+
+/-- `NoTombstones` is exactly the hypothesis that excludes a pre-existing tombstone,
+so it is not vacuously true of every state. -/
+example : ¬ NoTombstones w2tomb := by
+  intro h
+  have hb : w2tomb.blocks 0 = some ⟨[], [], [], none, Status.invalidated⟩ := by decide
+  exact (h 0 _ hb) rfl
+
+/-- The seed fires on a block that is already a tombstone, whatever the rewrite says. -/
+example : InvalidSeeded w2tomb ccChg 0 :=
+  InvalidSeeded.seeded (b := 0) (bl := ⟨[], [], [], none, Status.invalidated⟩) (by decide) rfl
+
+/-- …so its cone is not clean, and the block does not survive a seeded reconcile —
+the case the tombstone-free law cannot state at all. -/
+example : ¬ ConeClean w2tomb ccChg 0 :=
+  fun hc => not_invalidSeeded_of_cone_clean hc (InvalidSeeded.seeded (b := 0) (bl := ⟨[], [], [], none, Status.invalidated⟩) (by decide) rfl)
+
+/-- A tombstone whose copy is still live: block 1 copies block 0, which is a
+tombstone, so block 1 is seeded-invalid although nothing in it changed and
+`Invalid` — which has no seed — does not hold of it. -/
+def w3 : State where
+  hist := [0, 1]
+  groupOf := fun _ => none
+  acc := fun _ => ⟨true, none, false⟩
+  blocks := fun b =>
+    if b = 0 then some ⟨[], [], [], none, Status.invalidated⟩
+    else if b = 1 then some ⟨[], [], [0], some 0, Status.active⟩
+    else none
+  next := 2
+
+example : ¬ NoTombstones w3 :=
+  fun h => (h 0 ⟨[], [], [], none, Status.invalidated⟩ (by decide)) rfl
+
+example : Depends w3 1 0 :=
+  Depends.copied (b := 1) (c := 0) (bl := ⟨[], [], [0], some 0, Status.active⟩)
+    (by decide) (by decide)
+
+/-- The seeded closure invalidates the copy of a tombstone… -/
+example : InvalidSeeded w3 ccChg 1 :=
+  InvalidSeeded.dep (Depends.copied (b := 1) (c := 0)
+      (bl := ⟨[], [], [0], some 0, Status.active⟩) (by decide) (by decide))
+    (InvalidSeeded.seeded (b := 0) (bl := ⟨[], [], [], none, Status.invalidated⟩)
+      (by decide) rfl)
+
+/-- …so its cone is unclean and it does not survive, which is what the general law
+says and what the `NoTombstones` corollary cannot express. -/
+example : ¬ ConeClean w3 ccChg 1 :=
+  fun hc => not_invalidSeeded_of_cone_clean hc
+    (InvalidSeeded.dep (Depends.copied (b := 1) (c := 0)
+        (bl := ⟨[], [], [0], some 0, Status.active⟩) (by decide) (by decide))
+      (InvalidSeeded.seeded (b := 0) (bl := ⟨[], [], [], none, Status.invalidated⟩)
+        (by decide) rfl))
+
+/-- …and the clean cone is inhabited where the law should apply: `w2`'s seam is
+clean, so the general law's hypothesis is not vacuous. -/
+example (chg : Chg) : ConeClean w2 chg 1 := w2_cone_clean chg
+
+/-- A block whose copy target the state does not hold: the kernel's
+`!contains_key` rule invalidates it, and the general law's edge-resolution
+conjunct is exactly what keeps such a state out of the clean case.  `DepsExist`
+fails here, which is why the corollary carries it. -/
+def w4 : State where
+  hist := [0, 1]
+  groupOf := fun _ => none
+  acc := fun _ => ⟨true, none, false⟩
+  blocks := fun b =>
+    if b = 0 then some ⟨[], [], [0], some 7, Status.active⟩ else none
+  next := 1
+
+example : Depends w4 0 7 :=
+  Depends.copied (b := 0) (c := 7) (bl := ⟨[], [], [0], some 7, Status.active⟩)
+    (by decide) (by decide)
+
+example : InvalidSeeded w4 ccChg 0 :=
+  InvalidSeeded.missing
+    (Depends.copied (b := 0) (c := 7) (bl := ⟨[], [], [0], some 7, Status.active⟩)
+      (by decide) (by decide))
+    (by decide)
+
+example : ¬ ConeClean w4 ccChg 0 :=
+  fun hc => not_invalidSeeded_of_cone_clean hc
+    (InvalidSeeded.missing
+      (Depends.copied (b := 0) (c := 7) (bl := ⟨[], [], [0], some 7, Status.active⟩)
+        (by decide) (by decide))
+      (by decide))
+
+example : ¬ DepsExist w4 := by
+  intro h
+  have hex := h 0 7 (Depends.copied (b := 0) (c := 7)
+    (bl := ⟨[], [], [0], some 7, Status.active⟩) (by decide) (by decide))
+  rw [show w4.blocks 7 = none from by decide] at hex
+  simp at hex
 
 /-- The other direction is inhabited too: in the chain fixture the rewritten
 message is the foot block's source, so the top of the chain is *not* cone
