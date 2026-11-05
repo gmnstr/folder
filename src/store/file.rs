@@ -698,9 +698,106 @@ impl AppendPositions {
 mod tests {
     use super::*;
     use crate::history::History;
-    use crate::kernel::Kernel;
+    use crate::kernel::{
+        AcceptOutcome, Disposition, FrontierPart, Kernel, Op, ProposalDef,
+    };
     use crate::store::frame::payload_frame_v1;
-    use crate::Incarnation;
+    use crate::{Incarnation, ProposalId};
+
+    /// A state that really carries a copy edge: fold the pair, roll the fold up, then
+    /// replace the rollup with a copy of the fold. That is the smallest history whose
+    /// payload needs the current encoding, and using a real one keeps the fixture
+    /// honest — a forged block could not come out of acceptance at all.
+    fn decomposed(rev: u64) -> State {
+        let mut history = History::new();
+        history.append("first");
+        history.append("second");
+        let mut kernel = Kernel::with_identity(StoreId::new(3), Incarnation::new(1), &history);
+
+        let view_id = kernel.issue_view(&history).expect("a view");
+        let (first, second) = {
+            let view = kernel.view(view_id).expect("the view is retained");
+            (
+                view.msg_ref_at(0).expect("a message"),
+                view.msg_ref_at(1).expect("a message"),
+            )
+        };
+        let covered = vec![
+            Disposition::cover(first.id, 0),
+            Disposition::cover(second.id, 0),
+        ];
+        let folded = kernel
+            .prepare(
+                &history,
+                ProposalDef {
+                    id: ProposalId(1),
+                    base_view: view_id,
+                    ops: vec![Op::Fold {
+                        sources: vec![first, second],
+                        children: Vec::new(),
+                        summary: "both messages".to_string(),
+                        tier: 1,
+                    }],
+                    dispositions: covered.clone(),
+                },
+            )
+            .expect("the fold prepares");
+        let left = match kernel.accept(&history, &folded).expect("the fold commits") {
+            AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("expected a commit, got {other:?}"),
+        };
+
+        let view_id = kernel.issue_view(&history).expect("a view");
+        let summary = kernel.state().blocks[&left].summary.clone();
+        let rolled = kernel
+            .prepare(
+                &history,
+                ProposalDef {
+                    id: ProposalId(2),
+                    base_view: view_id,
+                    ops: vec![Op::Fold {
+                        sources: Vec::new(),
+                        children: vec![left],
+                        summary: "both, rolled up".to_string(),
+                        tier: 2,
+                    }],
+                    dispositions: covered.clone(),
+                },
+            )
+            .expect("the rollup prepares");
+        let rollup = match kernel.accept(&history, &rolled).expect("the rollup commits") {
+            AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("expected a commit, got {other:?}"),
+        };
+
+        let view_id = kernel.issue_view(&history).expect("a view");
+        let target = kernel.block_ref(rollup).expect("the rollup is addressable");
+        let split = kernel
+            .prepare(
+                &history,
+                ProposalDef {
+                    id: ProposalId(3),
+                    base_view: view_id,
+                    ops: vec![Op::Decompose {
+                        block: target,
+                        parts: vec![FrontierPart {
+                            sources: Vec::new(),
+                            children: Vec::new(),
+                            copy_of: Some(left),
+                            summary,
+                            tier: 2,
+                        }],
+                    }],
+                    dispositions: covered,
+                },
+            )
+            .expect("the decomposition prepares");
+        kernel.accept(&history, &split).expect("the decomposition commits");
+
+        let mut state = kernel.state().clone();
+        state.commit_rev = CommitRev(rev);
+        state
+    }
 
     fn state(rev: u64) -> State {
         state_of(&["first", "second"], rev)
@@ -795,8 +892,9 @@ mod tests {
         assert_eq!(scan.state.as_ref(), Some(&first), "the older body decodes to the same state");
         assert_eq!(scan.records, 2);
 
-        // Appending writes the current encoding; the file is now mixed on purpose.
-        let second = state(2);
+        // Appending writes the encoding the state needs; this one carries a copy edge,
+        // so the file is now mixed on purpose.
+        let second = decomposed(2);
         let mut journal = Journal::open_for_append(&path, StoreId::new(3)).expect("open");
         assert_eq!(journal.append(&second).expect("append"), CommitRev(2));
         drop(journal);
@@ -821,6 +919,15 @@ mod tests {
         let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read compacted");
         assert_eq!(scan.state.as_ref(), Some(&second));
         assert_eq!(scan.tail, None);
+
+        // A state that uses nothing the first encoding cannot express keeps it, so a
+        // journal written today still opens under a reader from before decomposition.
+        let plain = state_of(&["third"], 3);
+        assert_eq!(
+            kinds(&checkpoint(StoreId::new(3), &plain)),
+            vec![KIND_PAYLOAD, KIND_COMMIT],
+            "a state with no copy and no decomposition is written in the first encoding"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

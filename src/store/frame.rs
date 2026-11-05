@@ -35,7 +35,7 @@
 use std::io::Cursor;
 
 use crate::journal::{Kind, Record};
-use crate::kernel::State;
+use crate::kernel::{BlockStatus, Retirement, State};
 use crate::{CommitRev, StoreId};
 
 use super::codec::{decode_state, decode_state_v1};
@@ -326,16 +326,43 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// The payload half of a commit: the entire state.
+/// The payload half of a commit: the entire state, in the narrowest encoding it fits.
+///
+/// A state that only uses what the first body encoding can express is written in
+/// that encoding, so a journal whose history never copied or decomposed anything
+/// stays byte-identical to what a build before decomposition would have written.
+/// Anything newer needs the second encoding, and the frame's kind is what tells a
+/// reader which body to expect.
 pub(crate) fn payload_frame(state: &State) -> Vec<u8> {
-    frame(KIND_PAYLOAD_V2, &super::codec::encode_state(state))
+    if fits_first_encoding(state) {
+        frame(KIND_PAYLOAD, &super::codec::encode_state_v1(state))
+    } else {
+        frame(KIND_PAYLOAD_V2, &super::codec::encode_state(state))
+    }
 }
 
-/// The payload half of a commit in the previous encoding, for tests only.
+/// Whether every block fits what the first payload encoding can express.
 ///
-/// It exists so a test can build the kind-1 journal a store written before
-/// decomposition actually holds, and then prove the reader still recovers it. It
-/// is not a writer: nothing in the crate appends a kind-1 frame.
+/// The split between the two encodings was the frontier fields, so a `copied` edge
+/// and a block retired by decomposition both need the second one. A tombstone is
+/// included even though today's reader would accept its tag in either encoding:
+/// `Retirement::Invalidated` is a tag that encoding never defined, and a kind-1
+/// frame is a promise about the body that a reader from that era can keep.
+fn fits_first_encoding(state: &State) -> bool {
+    state.blocks.values().all(|block| {
+        block.copied.is_empty()
+            && !matches!(
+                block.status,
+                BlockStatus::Retired(Retirement::Decomposed { .. } | Retirement::Invalidated)
+            )
+    })
+}
+
+/// The payload half of a commit in the first encoding, whatever the state holds.
+///
+/// The frame above already chooses the first encoding whenever it is exact; this
+/// forces it, so a store written before decomposition can be reproduced in the
+/// shape it was actually written in even after the state has moved on.
 #[cfg(test)]
 pub(crate) fn payload_frame_v1(state: &State) -> Vec<u8> {
     frame(KIND_PAYLOAD, &super::codec::encode_state_v1(state))
@@ -469,5 +496,106 @@ mod tests {
             scan(&bytes, StoreId::new(2)),
             Err(StoreError::ForeignStore { expected, found }) if expected == StoreId::new(2) && found == StoreId::new(1)
         ));
+    }
+
+    /// A state with one folded block and nothing newer in it.
+    fn folded() -> State {
+        let mut history = History::new();
+        history.append("first");
+        history.append("second");
+        let mut kernel =
+            Kernel::with_identity(StoreId::new(1), crate::Incarnation::new(1), &history);
+        let view_id = kernel.issue_view(&history).expect("a view");
+        let (first, second) = {
+            let view = kernel.view(view_id).expect("the view is retained");
+            (
+                view.msg_ref_at(0).expect("a message"),
+                view.msg_ref_at(1).expect("a message"),
+            )
+        };
+        let dispositions = vec![
+            crate::kernel::Disposition::cover(first.id, 0),
+            crate::kernel::Disposition::cover(second.id, 0),
+        ];
+        let prepared = kernel
+            .prepare(
+                &history,
+                crate::kernel::ProposalDef {
+                    id: crate::ProposalId(1),
+                    base_view: view_id,
+                    ops: vec![crate::kernel::Op::Fold {
+                        sources: vec![first, second],
+                        children: Vec::new(),
+                        summary: "both messages".to_string(),
+                        tier: 1,
+                    }],
+                    dispositions,
+                },
+            )
+            .expect("the fold prepares");
+        kernel.accept(&history, &prepared).expect("the fold commits");
+        kernel.state().clone()
+    }
+
+    /// The kind byte of a frame, which is what a reader classifies on.
+    fn kind_of(payload: &[u8]) -> u8 {
+        payload[8]
+    }
+
+    #[test]
+    fn a_state_that_fits_the_first_encoding_is_written_in_it() {
+        // Discriminates: the encoding follows the state, not the writer's age. A fold
+        // with no copy and no decomposition is exactly what the build before the
+        // frontier fields wrote, so the frame must claim the older body — and the body
+        // must genuinely be that encoding, not current bytes behind an older tag,
+        // because a kind-1 frame is read with the older reader.
+        let state = folded();
+        let payload = payload_frame(&state);
+        assert_eq!(kind_of(&payload), KIND_PAYLOAD, "a plain fold is written in the first encoding");
+        let body = &payload[FRAME_HEADER_LEN..];
+        assert_eq!(
+            body,
+            crate::store::codec::encode_state_v1(&state).as_slice(),
+            "the body is the first encoding, not the current one"
+        );
+        assert_eq!(decode_state_v1(body).expect("the older body decodes"), state);
+
+        let bytes = committed(StoreId::new(1), &state);
+        let scanned = scan(&bytes, StoreId::new(1)).expect("intact");
+        assert_eq!(
+            scanned.records[0].kind,
+            Kind::Payload { state: state.clone() },
+            "recovery reads the encoding the writer chose"
+        );
+    }
+
+    #[test]
+    fn frontier_state_is_written_in_the_second_encoding() {
+        // Discriminates: each of the three things the first encoding cannot express
+        // forces the current encoding. Without the selection the plain case above
+        // fails; without this one a state carrying a copy edge would be written under
+        // a tag whose reader truncates the block.
+        let plain = folded();
+        let id = *plain.blocks.keys().next().expect("the fold allocated a block");
+
+        let mut copied = plain.clone();
+        copied.blocks.get_mut(&id).expect("the block").copied = vec![id];
+        let payload = payload_frame(&copied);
+        assert_eq!(kind_of(&payload), KIND_PAYLOAD_V2, "a copy edge needs the second encoding");
+        assert_eq!(decode_state(&payload[FRAME_HEADER_LEN..]).expect("the current body decodes"), copied);
+
+        let mut decomposed = plain.clone();
+        decomposed.blocks.get_mut(&id).expect("the block").status =
+            BlockStatus::Retired(Retirement::Decomposed { into: vec![id] });
+        assert_eq!(kind_of(&payload_frame(&decomposed)), KIND_PAYLOAD_V2, "a decomposition does too");
+
+        let mut tombstoned = plain.clone();
+        tombstoned.blocks.get_mut(&id).expect("the block").status =
+            BlockStatus::Retired(Retirement::Invalidated);
+        assert_eq!(
+            kind_of(&payload_frame(&tombstoned)),
+            KIND_PAYLOAD_V2,
+            "invalidation is a tag the first encoding never defined"
+        );
     }
 }

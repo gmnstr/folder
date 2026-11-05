@@ -136,6 +136,12 @@ pub fn decode_state(bytes: &[u8]) -> Result<State, CodecError> {
 /// Decode a state body written by the first payload encoding: blocks carry no
 /// `copied` list, and no block is retired by decomposition. Everything else is
 /// field-for-field the same, which is why one reader serves both.
+///
+/// `Retirement::Invalidated` decodes too, because the retirement tag list is not
+/// format-gated — but no writer ever puts one in this body: the tag did not exist when
+/// this encoding was the only one, so a reader from that era would refuse it. The
+/// writer's rule (`store::frame::payload_frame`) therefore keeps an invalidated or
+/// frontier state in the current encoding.
 pub fn decode_state_v1(bytes: &[u8]) -> Result<State, CodecError> {
     decode_with(bytes, Format::V1)
 }

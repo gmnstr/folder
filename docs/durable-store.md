@@ -65,9 +65,25 @@ store is `ForeignStore`.
   by `codec::decode_state_v1`; a block read this way has no `copied` field and
   gets an empty one.
 * `kind = 3` (payload): body is the encoded `State` in the current encoding, which
-  can carry `Block.copied`, `Retirement::Decomposed` and `Op::Decompose`. Every
-  write appends this kind.
+  can carry `Block.copied`, `Retirement::Decomposed` and `Retirement::Invalidated`.
+  A writer picks it exactly when the state needs it; see the rule below.
 * `kind = 2` (commit): body is the 8-byte `commit_rev`.
+
+**The writer chooses the encoding from the state.** `store::frame::payload_frame`
+writes kind 1 when no block carries a `copied` edge and no block is retired by
+decomposition or invalidation, and kind 3 otherwise. A state that uses nothing the
+first encoding cannot express therefore produces a journal byte-identical to what a
+build before frontier decomposition wrote — the older reader keeps working on it,
+which is the point of keeping the older body at all. The choice is per frame, so one
+file can hold both, and recovery classifies each frame by its own kind.
+
+One exception is worth stating because it is not visible from the word "copy": a
+state holding only `Retirement::Invalidated` tombstones is written in kind 3 even
+though it has no copy edge and no decomposition. `Invalidated` is tag 3 of the
+retirement encoding, and that tag did not exist when kind 1 was the only body — an
+older reader would refuse the frame with `CodecError::InvalidTag`. A kind tag is a
+promise the body is readable by that reader, so invalidation alone forces the current
+encoding.
 
 The envelope format does **not** move: it stays 1.0. A frame names its own body
 encoding, so persisting new content needs no preamble rewrite — and a preamble
