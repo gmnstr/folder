@@ -7,7 +7,7 @@
 //! Why not a dependency: the prototype is std-only on purpose, so that the
 //! reader cannot hide behaviour behind a library's permissive defaults.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::history::History;
 use crate::{GroupId, MsgId};
@@ -516,27 +516,39 @@ fn read_records(text: &str) -> (Vec<Json>, usize) {
 /// A user turn is mirrored as `event_msg {type:"user_message"}`, so the same text
 /// often appears twice. The two copies are one turn, and the survivor is whichever
 /// comes first: the copies are identical, so keeping the later one would move the
-/// turn across whatever was said between them. Copies pair by occurrence — the
-/// k-th mirror with the k-th echo of the same text — not by text anywhere in the
-/// transcript: a transcript may repeat "continue" three times with only one
-/// mirror, and the two unmirrored turns are real turns that must not be dropped.
+/// turn across whatever was said between them.
+///
+/// Copies pair only when they are the same turn, and record order is the evidence:
+/// a turn writes its two copies next to each other, so a mirror pairs with the copy
+/// adjacent to it in the sequence of user-carrying records (either order), and never
+/// across another user turn. Two records of the same text are therefore not enough —
+/// the k-th mirror of a text and the k-th echo of it can belong to turns said far
+/// apart, and pairing them by occurrence rank suppresses a real turn while leaving
+/// the rest of the transcript looking intact. Anything unpaired stays a turn of its
+/// own.
 fn suppressed_echoes(records: &[Json]) -> BTreeSet<usize> {
-    let mut mirrors: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut echoes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // `(index, is_mirror, text)` for every record that carries a user turn, in
+    // record order. Records without user content sit between them only as `index`
+    // gaps, which is what makes "adjacent" mean "nothing else was said".
+    let mut turns: Vec<(usize, bool, String)> = Vec::new();
     for (index, record) in records.iter().enumerate() {
         if let Some(text) = response_user_text(record) {
-            mirrors.entry(text).or_default().push(index);
+            turns.push((index, true, text));
         } else if let Some(text) = event_user_text(record) {
-            echoes.entry(text).or_default().push(index);
+            turns.push((index, false, text));
         }
     }
     let mut suppressed = BTreeSet::new();
-    for (text, events) in &echoes {
-        let Some(responses) = mirrors.get(text) else {
-            continue;
-        };
-        for (&mirror, &echo) in responses.iter().zip(events.iter()) {
-            suppressed.insert(if echo < mirror { mirror } else { echo });
+    let mut i = 0;
+    while i + 1 < turns.len() {
+        let (_, first_mirror, first_text) = &turns[i];
+        let (second, second_mirror, second_text) = &turns[i + 1];
+        if first_mirror != second_mirror && first_text == second_text {
+            // One turn, written twice: keep the earlier copy and drop the later one.
+            suppressed.insert(*second);
+            i += 2;
+        } else {
+            i += 1;
         }
     }
     suppressed
@@ -905,6 +917,31 @@ mod tests {
         );
         let rollout = parse_rollout(text);
         assert_eq!(rollout.items.len(), 1, "the mirrored copy is the same turn");
+    }
+
+    #[test]
+    fn an_echo_is_paired_within_its_turn_not_across_an_intervening_user_turn() {
+        // Record 0 is a mirrored user turn whose event copy is missing; record 1 is
+        // an independent turn said after it; record 2 is a later turn whose response
+        // copy is missing. Pairing by occurrence rank reaches across record 1 and
+        // consumes record 2 as if it were record 0's echo, so a real turn disappears
+        // from the loaded history. Only adjacency in record order is evidence that two
+        // records are the same turn.
+        let text = concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"hold on"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"go"}}"#,
+        );
+        let rollout = parse_rollout(text);
+        let texts: Vec<String> = rollout.items.iter().map(Item::text).collect();
+        assert_eq!(
+            texts,
+            vec!["go".to_string(), "hold on".to_string(), "go".to_string()],
+            "three turns were said; no record may absorb another across an intervening user turn: {:?}",
+            rollout.items
+        );
     }
 
     // -- FR-13: unknown record types are skipped, and counted -------------

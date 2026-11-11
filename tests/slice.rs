@@ -8,7 +8,7 @@ use acp_txn::history::{Authored, History};
 use acp_txn::journal::Host;
 use acp_txn::kernel::{
     AcceptOutcome, Accounted, CommitError, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
-    ProjectionError, ProposalDef, RangeError, Reconciliation, Rendered, State, ViewItem,
+    ProjectionError, ProposalDef, RangeError, Reconciliation, RefError, Rendered, State, ViewItem,
 };
 use acp_txn::rollout::{build, parse_rollout};
 use acp_txn::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
@@ -170,6 +170,88 @@ fn fold_rejects_an_empty_summary() {
     let mut host = Host::bootstrap(h.clone()).unwrap();
     let err = prepare_range(&mut host, &h, 1, 1, 2, "   \n\t ", cover_with(&h, &[MsgId(2), MsgId(3)])).unwrap_err();
     assert_eq!(err, Fault::Range { op: 0, err: RangeError::EmptySummary });
+}
+
+#[test]
+fn a_block_endpoint_folds_the_span_the_block_represents() {
+    // Discriminates: a range endpoint may name an already-folded span by its block,
+    // and that endpoint then stands for the messages the block covers — the outer
+    // fold takes them without the caller re-listing them, and the block it consumes
+    // becomes its child rather than a second claim on the same text.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "inner sum");
+    let start = host.kernel.block_ref(inner).expect("block ref");
+    assert_eq!(start.anchor, Seq(2), "the block stands for messages 2 and 3");
+    let v = host.kernel.issue_view(&h).expect("view");
+    let end = host.kernel.view(v).expect("view").msg_ref(MsgId(5)).expect("end ref");
+    // Messages 2..=5: the block's own two sources plus messages 4 and 5.
+    let covered = [MsgId(2), MsgId(3), MsgId(4), MsgId(5)];
+    let ops = vec![Op::FoldRange {
+        range: FoldRange { start: start.into(), end: end.into() },
+        children: vec![inner],
+        summary: "outer sum".to_string(),
+        tier: 2,
+    }];
+    let p = host.kernel.prepare(&h, def(2, v, ops, cover_with(&h, &covered))).expect("prepared");
+    let AcceptOutcome::Committed { blocks, .. } = host.kernel.accept(&h, &p).expect("accepted") else {
+        panic!("expected a commit");
+    };
+    let outer = &host.kernel.state().blocks[&blocks[0]];
+    assert_eq!(outer.sources.len(), 4, "the block endpoint contributed its own two messages");
+    assert_eq!(outer.children, vec![inner], "the consumed block is a child, not a second claim");
+    assert_eq!(host.kernel.block_ref(inner), None, "the consumed block is no longer addressable");
+}
+
+#[test]
+fn a_dead_block_endpoint_is_refused_by_name_and_not_plan_drift() {
+    // Discriminates: an endpoint naming a block the binding does not hold is refused
+    // at that endpoint with the reason that block is dead — never with "the plan no
+    // longer matches the history", which is what only revalidation may say. Two dead
+    // shapes, one for each arm of the block check: an id nothing ever allocated, and
+    // a real block that a later fold consumed.
+    let h = hist(4);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let inner = commit_range(&mut host, &h, 1, 1, 2, "inner sum");
+    let real = host.kernel.block_ref(inner).expect("block ref");
+    let v = host.kernel.issue_view(&h).expect("view");
+    let end = host.kernel.view(v).expect("view").msg_ref(MsgId(4)).expect("end ref");
+
+    let mut forged = real;
+    forged.block = BlockId(999);
+    let ops = vec![Op::FoldRange {
+        range: FoldRange { start: forged.into(), end: end.into() },
+        children: vec![],
+        summary: "outer sum".to_string(),
+        tier: 2,
+    }];
+    let err = host.kernel.prepare(&h, def(2, v, ops, cover_with(&h, &[MsgId(4)]))).unwrap_err();
+    assert_eq!(err, Fault::Ref { op: 0, index: 0, err: RefError::UnknownBlock(BlockId(999)) });
+
+    // Consume the block, then cite the capability that addressed it before the fold.
+    let v2 = host.kernel.issue_view(&h).expect("view");
+    let end2 = host.kernel.view(v2).expect("view").msg_ref(MsgId(4)).expect("end ref");
+    let ops = vec![Op::FoldRange {
+        range: FoldRange { start: real.into(), end: end2.into() },
+        children: vec![inner],
+        summary: "wider sum".to_string(),
+        tier: 2,
+    }];
+    let covered = [MsgId(2), MsgId(3), MsgId(4)];
+    let p = host.kernel.prepare(&h, def(3, v2, ops, cover_with(&h, &covered))).expect("prepared");
+    host.kernel.accept(&h, &p).expect("accepted");
+    assert_eq!(host.kernel.block_ref(inner), None, "the fold consumed the block");
+
+    let v3 = host.kernel.issue_view(&h).expect("view");
+    let end3 = host.kernel.view(v3).expect("view").msg_ref(MsgId(4)).expect("end ref");
+    let ops = vec![Op::FoldRange {
+        range: FoldRange { start: real.into(), end: end3.into() },
+        children: vec![],
+        summary: "later sum".to_string(),
+        tier: 2,
+    }];
+    let err = host.kernel.prepare(&h, def(4, v3, ops, cover_with(&h, &[MsgId(4)]))).unwrap_err();
+    assert_eq!(err, Fault::Ref { op: 0, index: 0, err: RefError::RetiredBlock(inner) });
 }
 
 // ---------------------------------------------------------------------------

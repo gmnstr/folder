@@ -203,13 +203,20 @@ impl Kernel {
         // reassigns tokens and the range is then simply a different span.
         let span: Vec<&Message> =
             history.items().iter().filter(|m| m.seq.0 >= start.0 && m.seq.0 <= end.0).collect();
-        // An empty span is not reachable: a message endpoint is pinned by
-        // `check_history_identity` to a live message whose `seq` is the one it names, and a
-        // block endpoint's span is the lowest and highest `seq` of that block's own bound
-        // sources, so both endpoints are messages between `start` and `end`. `Reversed`
-        // answered this branch before, and it named a rule that had not fired; nothing in
-        // `RangeError` means "the range holds nothing", so a lost endpoint check is reported
-        // as the plan no longer matching the history rather than as a reversed span.
+        // An empty span is not reachable, and both endpoint shapes carry that
+        // invariant, by different mechanisms. A `RangePoint::Msg` endpoint is pinned by
+        // `check_history_identity` to a message of *this* history whose `seq` it names,
+        // so `start` selects at least that message. A `RangePoint::Block` endpoint takes
+        // its tokens from `block_span`, which reads `state.binding.items`, and every
+        // entry to a fold (`prepare`, `accept`) passes `check_binding` first, which
+        // requires the given history to be epoch-equal to and prefix-identical with that
+        // binding — so the block's lowest token is a message of this history at or after
+        // `start`, and `block_span` answers with its lowest and highest token, never an
+        // empty pair. `Reversed` above answers the remaining ordering mistake, and no
+        // `RangeError` variant means "the range holds nothing" because no range a caller
+        // can write holds nothing. Reaching the branch below therefore means the binding
+        // no longer agrees with the history it is applied to — plan drift — not that a
+        // caller wrote an inverted span.
         debug_assert!(!span.is_empty(), "both range endpoints are messages inside their own span");
         if span.is_empty() {
             return Err(Fault::Defect(Defect::PlanDrift));
