@@ -7,7 +7,7 @@
 //! Why not a dependency: the prototype is std-only on purpose, so that the
 //! reader cannot hide behaviour behind a library's permissive defaults.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::history::History;
 use crate::{GroupId, MsgId};
@@ -361,28 +361,25 @@ impl<'a> Cursor<'a> {
     }
 
     /// `\uXXXX`, including the surrogate rule. A UTF-16 pair becomes one scalar; a
-    /// lone surrogate becomes U+FFFD, because a Rust `String` cannot hold a lone
-    /// surrogate and dropping the escape would change the byte count silently. A
-    /// malformed escape is malformed JSON, not a character to be repaired.
+    /// lone or unpaired surrogate is refused like any other malformed escape, not
+    /// repaired: a U+FFFD substituted here would be a character the producer never
+    /// wrote, and it would make bytes JSON cannot express read as a valid value.
     fn unicode(&mut self) -> Option<char> {
         let first = self.hex4()?;
-        if (0xdc00..=0xdfff).contains(&first) {
-            return Some('\u{FFFD}');
-        }
         if !(0xd800..=0xdbff).contains(&first) {
-            return Some(char::from_u32(first).unwrap_or('\u{FFFD}'));
+            // A lone low surrogate is not a scalar, so `from_u32` refuses it here.
+            return char::from_u32(first);
         }
-        let save = self.i;
-        if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
-            self.i += 2;
-            let second = self.hex4()?;
-            if (0xdc00..=0xdfff).contains(&second) {
-                let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
-                return Some(char::from_u32(scalar).unwrap_or('\u{FFFD}'));
-            }
+        if self.b.get(self.i) != Some(&b'\\') || self.b.get(self.i + 1) != Some(&b'u') {
+            return None;
         }
-        self.i = save;
-        Some('\u{FFFD}')
+        self.i += 2;
+        let second = self.hex4()?;
+        if !(0xdc00..=0xdfff).contains(&second) {
+            return None;
+        }
+        let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+        char::from_u32(scalar)
     }
 
     fn hex4(&mut self) -> Option<u32> {
@@ -480,12 +477,15 @@ pub struct Rollout {
 /// reader that crashes on an unfamiliar record cannot be run over real ones.
 pub fn parse_rollout(text: &str) -> Rollout {
     let (records, mut skipped) = read_records(text);
-    let mut echoed = echoed_user_texts(&records);
+    let suppressed = suppressed_echoes(&records);
     let mut items = Vec::new();
-    for record in &records {
+    for (index, record) in records.iter().enumerate() {
+        if suppressed.contains(&index) {
+            continue;
+        }
         let consumed = match record.get_str("type") {
             Some("response_item") => push_response_item(record, &mut items),
-            Some("event_msg") => push_event_msg(record, &mut items, &mut echoed),
+            Some("event_msg") => push_event_msg(record, &mut items),
             _ => false,
         };
         if !consumed {
@@ -514,18 +514,52 @@ fn read_records(text: &str) -> (Vec<Json>, usize) {
 }
 
 /// A user turn is mirrored as `event_msg {type:"user_message"}`, so the same text
-/// often appears twice. The `response_item` copy wins; the event copy is only used
-/// when nothing else carries the text. Mirrors are counted, not merely remembered:
-/// a transcript may repeat "continue" three times with only one mirror, and the two
-/// unmirrored turns are real turns that must not be dropped.
-fn echoed_user_texts(records: &[Json]) -> BTreeMap<String, usize> {
-    let mut echoed = BTreeMap::new();
-    for record in records {
-        if let Some((Role::User, text)) = response_message(record) {
-            *echoed.entry(text).or_insert(0) += 1;
+/// often appears twice. The two copies are one turn, and the survivor is whichever
+/// comes first: the copies are identical, so keeping the later one would move the
+/// turn across whatever was said between them. Copies pair by occurrence — the
+/// k-th mirror with the k-th echo of the same text — not by text anywhere in the
+/// transcript: a transcript may repeat "continue" three times with only one
+/// mirror, and the two unmirrored turns are real turns that must not be dropped.
+fn suppressed_echoes(records: &[Json]) -> BTreeSet<usize> {
+    let mut mirrors: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut echoes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, record) in records.iter().enumerate() {
+        if let Some(text) = response_user_text(record) {
+            mirrors.entry(text).or_default().push(index);
+        } else if let Some(text) = event_user_text(record) {
+            echoes.entry(text).or_default().push(index);
         }
     }
-    echoed
+    let mut suppressed = BTreeSet::new();
+    for (text, events) in &echoes {
+        let Some(responses) = mirrors.get(text) else {
+            continue;
+        };
+        for (&mirror, &echo) in responses.iter().zip(events.iter()) {
+            suppressed.insert(if echo < mirror { mirror } else { echo });
+        }
+    }
+    suppressed
+}
+
+/// The text a `response_item` carries when it is a user turn.
+fn response_user_text(record: &Json) -> Option<String> {
+    match response_message(record) {
+        Some((Role::User, text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// The text an `event_msg {type:"user_message"}` record carries.
+fn event_user_text(record: &Json) -> Option<String> {
+    if record.get_str("type") != Some("event_msg") {
+        return None;
+    }
+    let payload = payload(record)?;
+    if payload.get_str("type") != Some("user_message") {
+        return None;
+    }
+    payload.get_str("message").map(|text| text.to_string())
 }
 
 fn payload(record: &Json) -> Option<&Json> {
@@ -613,7 +647,7 @@ fn first_text(payload: &Json, keys: &[&str]) -> String {
     String::new()
 }
 
-fn push_event_msg(record: &Json, items: &mut Vec<Item>, echoed: &mut BTreeMap<String, usize>) -> bool {
+fn push_event_msg(record: &Json, items: &mut Vec<Item>) -> bool {
     let payload = match payload(record) {
         Some(p) => p,
         None => return false,
@@ -628,13 +662,6 @@ fn push_event_msg(record: &Json, items: &mut Vec<Item>, echoed: &mut BTreeMap<St
             true
         }
         Some("user_message") => {
-            // One event copy consumes one mirrored `response_item`, in record order.
-            if let Some(remaining) = echoed.get_mut(&text) {
-                if *remaining > 0 {
-                    *remaining -= 1;
-                    return true;
-                }
-            }
             items.push(Item::Message { role: Role::User, text });
             true
         }
@@ -670,7 +697,9 @@ pub fn build(items: &[Item]) -> Built {
         if let Some(group) = pair_at(items, i, next_group) {
             let call = items[i].text();
             let out = items[i + 1].text();
-            let _ = history.append_grouped(vec![(call, Some(group)), (out, Some(group))]);
+            history
+                .append_grouped(vec![(call, Some(group)), (out, Some(group))])
+                .expect("a group id minted from a fresh counter cannot extend an existing group");
             roles.push(Role::ToolCall);
             roles.push(Role::ToolOutput);
             next_group += 1;
@@ -683,13 +712,21 @@ pub fn build(items: &[Item]) -> Built {
         if items[i].role().is_tool() {
             let group = GroupId(next_group);
             next_group += 1;
-            let _ = history.append_grouped(vec![(items[i].text(), Some(group))]);
+            history
+                .append_grouped(vec![(items[i].text(), Some(group))])
+                .expect("a group id minted from a fresh counter cannot extend an existing group");
         } else {
             history.append(items[i].text());
         }
         roles.push(items[i].role());
         i += 1;
     }
+    // The only failure `append_grouped` can report is a reused group id, and every
+    // id here is minted once from `next_group` into a history this function just
+    // created. These counts are the visible trace if that ever stops holding: one
+    // message per item, one role per message.
+    assert_eq!(roles.len(), items.len(), "every rollout item must become one history message");
+    assert_eq!(history.len(), roles.len(), "an append that failed would leave a role with no message");
     Built { history, roles, ungrouped }
 }
 
@@ -793,6 +830,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_lone_surrogate_is_refused_rather_than_repaired() {
+        for bad in [
+            r#""\ud800""#,
+            r#""\udfff""#,
+            r#""a\udc00b""#,
+            r#""\ud800x""#,
+            r#""\ud800\u0041""#,
+        ] {
+            assert_eq!(parse(bad), None, "a lone or unpaired surrogate is malformed JSON: {bad:?}");
+        }
+        assert_eq!(
+            parse(r#""\ud83d\ude00""#),
+            Some(Json::String("\u{1f600}".to_string())),
+            "a real surrogate pair is still one scalar"
+        );
+        assert_eq!(parse(r#""\u00e9""#), Some(Json::String("é".to_string())), "a BMP scalar still decodes");
+    }
+
     // -- FR-09: nesting is bounded ----------------------------------------
 
     #[test]
@@ -819,6 +875,25 @@ mod tests {
         let rollout = parse_rollout(text);
         let users: Vec<&Item> = rollout.items.iter().filter(|i| i.role() == Role::User).collect();
         assert_eq!(users.len(), 3, "one mirrored copy plus two real turns: {users:?}");
+    }
+
+    #[test]
+    fn an_echo_that_precedes_its_mirror_keeps_the_turn_where_it_was_said() {
+        let text = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"go"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"done"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}"#,
+        );
+        let rollout = parse_rollout(text);
+        let roles: Vec<Role> = rollout.items.iter().map(Item::role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant],
+            "the event copy is the earlier copy of the same turn, so the turn must not move after the reply that followed it: {:?}",
+            rollout.items
+        );
     }
 
     #[test]

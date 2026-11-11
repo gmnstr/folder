@@ -203,8 +203,16 @@ impl Kernel {
         // reassigns tokens and the range is then simply a different span.
         let span: Vec<&Message> =
             history.items().iter().filter(|m| m.seq.0 >= start.0 && m.seq.0 <= end.0).collect();
+        // An empty span is not reachable: a message endpoint is pinned by
+        // `check_history_identity` to a live message whose `seq` is the one it names, and a
+        // block endpoint's span is the lowest and highest `seq` of that block's own bound
+        // sources, so both endpoints are messages between `start` and `end`. `Reversed`
+        // answered this branch before, and it named a rule that had not fired; nothing in
+        // `RangeError` means "the range holds nothing", so a lost endpoint check is reported
+        // as the plan no longer matching the history rather than as a reversed span.
+        debug_assert!(!span.is_empty(), "both range endpoints are messages inside their own span");
         if span.is_empty() {
-            return Err(Fault::Range { op: oi, err: RangeError::Reversed { start, end } });
+            return Err(Fault::Defect(Defect::PlanDrift));
         }
         self.check_range_groups(oi, &span, history)?;
         // A summary inside the span is material this op is replacing: it must be

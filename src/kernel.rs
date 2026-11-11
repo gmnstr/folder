@@ -826,13 +826,30 @@ impl Kernel {
     /// A caller that builds a kernel straight from a log skips the fence that makes
     /// a dead lifetime's capabilities dead.
     pub fn from_state(mut state: State) -> Result<Kernel, Fault> {
+        let (next_block, next_view) = Kernel::check_state(&state)?;
+        state.next_block = next_block;
+        state.next_view = next_view;
+        let mut kernel = Kernel { store: state.store, incarnation: state.incarnation, state };
+        // A state written before the cap existed can carry more presentations than a
+        // live kernel keeps. Recovery trims it the same way an issue would, oldest
+        // first, so a legacy payload stays readable and only loses the ability to cite
+        // views it had already stopped showing.
+        kernel.retain_recent_views();
+        Ok(kernel)
+    }
+
+    /// Everything [`Kernel::from_state`] checks before a state becomes a kernel,
+    /// answered without taking ownership, and returning the cursors the caller
+    /// installs. Recovery asks this of every committed payload and keeps only one of
+    /// them, so a check that demanded a copy would make it copy all of them.
+    pub(crate) fn check_state(state: &State) -> Result<(u64, u64), Fault> {
         state.check_recoverable()?;
         // The cursor is lifted above every id the recovered state already holds, so a
         // rollback can never re-hand one that survives in it. The lift itself must not
         // wrap: a state holding the last representable id leaves no id to hand out, and
         // loading it with a wrapped cursor would answer new requests with ids the state
         // is already filed under.
-        state.next_block = state
+        let next_block = state
             .blocks
             .keys()
             .map(|b| b.0)
@@ -841,20 +858,14 @@ impl Kernel {
                 cursor: state.blocks.keys().next_back().map(|b| b.0).unwrap_or(0),
                 count: 1,
             }))?;
-        state.next_view = state
+        let next_view = state
             .views
             .keys()
             .chain(state.rendered.keys())
             .map(|v| v.0)
             .try_fold(state.next_view, |hi, id| id.checked_add(1).map(|next| hi.max(next)))
             .ok_or(Fault::Projection(ProjectionError::Exhausted))?;
-        let mut kernel = Kernel { store: state.store, incarnation: state.incarnation, state };
-        // A state written before the cap existed can carry more presentations than a
-        // live kernel keeps. Recovery trims it the same way an issue would, oldest
-        // first, so a legacy payload stays readable and only loses the ability to cite
-        // views it had already stopped showing.
-        kernel.retain_recent_views();
-        Ok(kernel)
+        Ok((next_block, next_view))
     }
 
     /// Load-time check of the accepted projection: internal consistency *and* the
@@ -1247,7 +1258,10 @@ impl Kernel {
         // check runs in release builds too: `debug_assert!` would let exactly the
         // state this is guarding against reach a durable record.
         let before = self.state.clone();
-        self.publish(history, &plan, &ids, accounting, p);
+        if let Err(error) = self.publish(history, &plan, &ids, accounting, p) {
+            self.state = before;
+            return Err(error);
+        }
         if let Err(error) = self.state.check_recoverable() {
             self.state = before;
             return Err(error);
@@ -1309,8 +1323,8 @@ impl Kernel {
     /// a caller that catches it holds a partially written kernel; the crate never
     /// catches it, and no `accept` returns `Ok` for a commit whose revisions did
     /// not both advance. Reaching the end takes 2^64 commits.
-    fn publish(&mut self, history: &History, plan: &Plan, ids: &[BlockId], accounting: BTreeMap<MsgId, Accounted>, p: &Proposal) {
-        self.apply_actions(&plan.actions, ids);
+    fn publish(&mut self, history: &History, plan: &Plan, ids: &[BlockId], accounting: BTreeMap<MsgId, Accounted>, p: &Proposal) -> Result<(), Fault> {
+        self.apply_actions(&plan.actions, ids)?;
         self.insert_blocks(&plan.blocks, ids);
         self.state.kernel_rev = self.state.kernel_rev.next();
         self.state.commit_rev = self.state.commit_rev.next();
@@ -1328,53 +1342,54 @@ impl Kernel {
             }
         }
         self.state.applied.insert(p.id, Applied { commit_rev: self.state.commit_rev, proposal: p.clone() });
+        Ok(())
     }
 
-    fn apply_actions(&mut self, actions: &[BlockAction], ids: &[BlockId]) {
+    fn apply_actions(&mut self, actions: &[BlockAction], ids: &[BlockId]) -> Result<(), Fault> {
         for action in actions {
-            self.apply_action(action, ids);
+            self.apply_action(action, ids)?;
         }
+        Ok(())
     }
 
-    /// One transition. A block named by an action always exists and is same-epoch
-    /// by the time it gets here: `validate_block_ref` refused everything else.
-    fn apply_action(&mut self, action: &BlockAction, ids: &[BlockId]) {
+    /// One transition. `validate_block_ref` is what keeps a missing block out of a
+    /// plan built by `prepare`/`resolve`: it refuses anything the state does not
+    /// hold, so a plan that reaches here names blocks that exist. The `None` arm
+    /// exists so a future gap in that validation fails the commit instead of
+    /// dropping the transition; `accept` rolls the state back on that error.
+    fn apply_action(&mut self, action: &BlockAction, ids: &[BlockId]) -> Result<(), Fault> {
         match action {
             BlockAction::Restore(block) => {
-                if let Some(b) = self.state.blocks.get_mut(block) {
-                    b.restored = true;
-                }
+                let b = self.state.blocks.get_mut(block).ok_or(Fault::Defect(Defect::PlanDrift))?;
+                b.restored = true;
             }
             BlockAction::Unfold(block) => {
-                if let Some(b) = self.state.blocks.get_mut(block) {
-                    b.status = BlockStatus::Retired(Retirement::Unfolded);
-                    b.restored = false;
-                }
+                let b = self.state.blocks.get_mut(block).ok_or(Fault::Defect(Defect::PlanDrift))?;
+                b.status = BlockStatus::Retired(Retirement::Unfolded);
+                b.restored = false;
             }
             BlockAction::Refold { block, summary, tier } => {
-                if let Some(b) = self.state.blocks.get_mut(block) {
-                    b.summary = summary.clone();
-                    if let Some(t) = tier {
-                        b.tier = *t;
-                    }
-                    b.restored = false;
-                    b.refolds += 1;
+                let b = self.state.blocks.get_mut(block).ok_or(Fault::Defect(Defect::PlanDrift))?;
+                b.summary = summary.clone();
+                if let Some(t) = tier {
+                    b.tier = *t;
                 }
+                b.restored = false;
+                b.refolds += 1;
             }
             BlockAction::Retire { block, by } => {
-                if let Some(b) = self.state.blocks.get_mut(block) {
-                    b.status = BlockStatus::Retired(Retirement::Consumed(ids[*by]));
-                    b.restored = false;
-                }
+                let b = self.state.blocks.get_mut(block).ok_or(Fault::Defect(Defect::PlanDrift))?;
+                b.status = BlockStatus::Retired(Retirement::Consumed(ids[*by]));
+                b.restored = false;
             }
             BlockAction::Decompose { block, into } => {
                 let parts: Vec<BlockId> = into.iter().map(|index| ids[*index]).collect();
-                if let Some(b) = self.state.blocks.get_mut(block) {
-                    b.status = BlockStatus::Retired(Retirement::Decomposed { into: parts });
-                    b.restored = false;
-                }
+                let b = self.state.blocks.get_mut(block).ok_or(Fault::Defect(Defect::PlanDrift))?;
+                b.status = BlockStatus::Retired(Retirement::Decomposed { into: parts });
+                b.restored = false;
             }
         }
+        Ok(())
     }
 
     fn insert_blocks(&mut self, pending: &[PendingBlock], ids: &[BlockId]) {
@@ -3212,13 +3227,70 @@ mod tests {
         };
         let prepared = k.prepare(&h, def).expect("the split itself is sound");
 
-        assert!(
-            matches!(
-                k.accept(&h, &prepared),
-                Err(_)
-            ),
+        assert_eq!(
+            k.accept(&h, &prepared),
+            Err(Fault::Defect(Defect::BlockIdExhausted { cursor: u64::MAX, count: 2 })),
             "a plan that needs ids past the last block id must be refused, not wrapped onto ids \
              that are already in use"
+        );
+    }
+
+    /// L7: the range filter can never come out empty, because an endpoint is
+    /// validated to name a message at exactly the order token it carries. That is what
+    /// this asserts: an endpoint whose token no message holds is refused before a span
+    /// exists to be filtered — here by the presentation check, which reads the token
+    /// against the view the ref cites, and behind it `check_history_identity`, which
+    /// reads it against the message. Both refuse, so nothing can reach the branch that
+    /// used to answer `Reversed` for an empty span.
+    #[test]
+    fn a_range_endpoint_whose_order_token_moved_is_refused_before_the_span_is_built() {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+        let view = k.issue_view(&h).expect("a named view is issued");
+        let first = k.view(view).expect("the view exists").msg_ref_at(0).expect("first slot");
+        let mut second = k.view(view).expect("the view exists").msg_ref_at(1).expect("second slot");
+        second.seq = Seq(99);
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::FoldRange {
+                range: FoldRange {
+                    start: RangePoint::Msg(first.clone()),
+                    end: RangePoint::Msg(second.clone()),
+                },
+                children: Vec::new(),
+                summary: "both rows".to_string(),
+                tier: 1,
+            }],
+            dispositions: vec![
+                Disposition::cover(first.id, 0),
+                Disposition::cover(second.id, 0),
+            ],
+        };
+        assert_eq!(
+            k.prepare(&h, def),
+            Err(Fault::Ref {
+                op: 0,
+                index: 1,
+                err: RefError::ViewOrderMismatch { view, id: second.id },
+            }),
+            "an endpoint must name the order token its message actually holds, not merely a token"
+        );
+    }
+
+    /// L5: a transition for a block the state does not hold must fail, not be
+    /// skipped. `validate_block_ref` is what makes this unreachable through
+    /// `prepare`/`accept`; the branch exists so a future gap in that validation
+    /// fails the commit closed instead of dropping an action silently.
+    #[test]
+    fn an_action_naming_a_missing_block_fails_the_commit() {
+        let h = history_of(&["one"]);
+        let mut k = Kernel::new(&h);
+
+        assert_eq!(
+            k.apply_action(&BlockAction::Unfold(BlockId(999)), &[]),
+            Err(Fault::Defect(Defect::PlanDrift)),
+            "an action naming a block the state does not hold must fail the commit"
         );
     }
 

@@ -172,7 +172,14 @@ impl CommittedChain {
         // Every state the log claims committed must be recoverable, not only the
         // newest one: a payload that cannot be turned back into a kernel is damage
         // inside the committed prefix, never something recovery may skip over.
-        Kernel::from_state(payload.clone()).map_err(RecoverError::InvalidState)?;
+        //
+        // The check reads the payload where it lies and the payload is then moved into
+        // the chain, so a committed state is validated exactly once and never copied to
+        // be asked: the work is O(commits x state), and a copy per commit on top of it
+        // was half of the measured cost at the wide leg (24 commits over a 200 000-message
+        // state, 28 467 192 bytes: 3889.6 ms of recovery against 106.8 ms for one
+        // `from_state`, measured in release).
+        Kernel::check_state(&payload).map_err(RecoverError::InvalidState)?;
         self.last = Some(payload);
         self.next_rev = Some(commit_rev.0 + 1);
         Ok(())
@@ -257,8 +264,10 @@ impl Log {
                 Pair::Committed => i += 2,
             }
         }
+        // Every committed payload was validated as it entered the chain, and the state
+        // returned here is the last of them: re-asking would copy and re-walk the whole
+        // state to learn something already known.
         let state = chain.into_state().ok_or(RecoverError::Empty)?;
-        Kernel::from_state(state.clone()).map_err(RecoverError::InvalidState)?;
         Ok(state)
     }
 
@@ -601,5 +610,83 @@ mod tests {
             .recover()
             .expect_err("a committed state recovery would refuse must not be skipped over");
         assert!(matches!(error, RecoverError::InvalidState(_)), "found {error:?}");
+    }
+
+    /// What recovery costs at the wide leg: `COMMITS` committed payloads of one
+    /// state holding a single block over 200 000 messages. Recovery validates every
+    /// committed payload, so the work is O(commits x state), not O(state).
+    ///
+    /// This is a measurement, not a wall-clock assertion: a timing assertion on a
+    /// shared machine is a flake. Run it in release and read the printed figures:
+    ///
+    ///     cargo test --release --offline --lib -- --ignored --nocapture recovery_cost
+    #[test]
+    #[ignore = "measurement at the wide leg: 24 commits over a 200 000-message state"]
+    fn recovery_cost_at_the_wide_leg() {
+        use crate::kernel::{Disposition, FoldRange, Op, ProposalDef, RangePoint};
+        use crate::store::encode_state;
+        use crate::ProposalId;
+        use std::time::Instant;
+
+        const COMMITS: u64 = 24;
+        const MESSAGES: usize = 200_000;
+
+        let mut h = History::new();
+        for i in 0..MESSAGES {
+            h.append(format!("message {i}"));
+        }
+        let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+        let view = host.kernel.issue_view(&h).expect("view");
+        let (start, end) = {
+            let retained = host.kernel.view(view).expect("retained view");
+            let start: RangePoint = retained.msg_ref_at(0).expect("start").into();
+            let end: RangePoint = retained.msg_ref_at(MESSAGES - 1).expect("end").into();
+            (start, end)
+        };
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::FoldRange {
+                range: FoldRange { start, end },
+                children: Vec::new(),
+                summary: "the whole window".to_string(),
+                tier: 1,
+            }],
+            dispositions: h.items().iter().map(|m| Disposition::cover(m.id, 0)).collect(),
+        };
+        let prepared = host.kernel.prepare(&h, def).expect("prepared");
+        host.accept(&prepared).expect("accepted");
+
+        let wide = host.kernel.state().clone();
+        drop(host);
+        let bytes = encode_state(&wide).len();
+
+        let single = Instant::now();
+        let _ = Kernel::from_state(wide.clone()).expect("the wide state is recoverable");
+        let single = single.elapsed();
+
+        let base = wide.commit_rev.0;
+        let mut log = Log::default();
+        for step in 1..=COMMITS {
+            let rev = CommitRev(base + step);
+            let mut payload = wide.clone();
+            payload.commit_rev = rev;
+            log.records
+                .push(Record { seq: 0, torn: false, kind: Kind::Payload { state: payload } });
+            log.records.push(Record { seq: 0, torn: false, kind: Kind::Commit { commit_rev: rev } });
+        }
+        assert_eq!(log.records.len(), COMMITS as usize * 2, "one payload and one decision per commit");
+
+        let started = Instant::now();
+        let recovered = log.recover().expect("recovery");
+        let recovery = started.elapsed();
+
+        assert_eq!(recovered.commit_rev, CommitRev(base + COMMITS), "recovery lands on the last commit");
+        println!(
+            "commits={COMMITS} state_bytes={bytes} recovery_ms={:.1} single_from_state_ms={:.1} ratio={:.1}",
+            recovery.as_secs_f64() * 1000.0,
+            single.as_secs_f64() * 1000.0,
+            recovery.as_secs_f64() / single.as_secs_f64(),
+        );
     }
 }

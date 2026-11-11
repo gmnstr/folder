@@ -18,8 +18,10 @@
 //! * The durability model is an append-only log of payload/commit record pairs
 //!   with an atomic commit gate. [`journal`] is the in-memory form; [`store`] is the
 //!   file-backed one — journal file, canonical state codec, external rollback
-//!   floor — and models fsync and rename ordering too, but not cross-process
-//!   fencing: one writer, one filesystem.
+//!   floor — and models fsync and rename ordering too. Writers take an advisory
+//!   `flock` sidecar lock: same host and mount only, and it does not fence a writer
+//!   that opens the journal path directly. Outside the lock the one-writer,
+//!   one-filesystem rule still governs.
 
 pub mod budget;
 pub mod discovery;

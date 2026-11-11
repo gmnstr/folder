@@ -385,18 +385,22 @@ fn a_fold_prepared_before_an_append_is_rejected_and_changes_nothing() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rollout_parser_decodes_surrogate_pairs_and_replaces_lone_surrogates() {
+fn rollout_parser_decodes_surrogate_pairs_and_refuses_lone_surrogates() {
     // Discriminates: escapes decode through a real JSON reader — a surrogate pair
-    // becomes one scalar, and a lone surrogate becomes U+FFFD instead of failing
-    // (Rust strings cannot hold a lone surrogate).
+    // becomes one scalar, and a lone surrogate is refused like any other malformed
+    // escape rather than repaired: a U+FFFD substituted here is a character the
+    // producer never wrote, so the record is counted as skipped instead.
     let text = concat!(
-        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pair \uD83D\uDE00 lone \uD83D end"}]}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pair \uD83D\uDE00 only"}]}}"#,
+        "\n",
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"lone \uD83D end"}]}}"#,
         "\n",
         r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"caf\u00e9 \u0041 \"q\" \\ \/"}]}}"#,
     );
     let r = parse_rollout(text);
     assert_eq!(r.items.len(), 2);
-    assert_eq!(r.items[0].text(), "pair 😀 lone \u{FFFD} end");
+    assert_eq!(r.skipped, 1, "the record holding a lone surrogate is not a value");
+    assert_eq!(r.items[0].text(), "pair 😀 only");
     assert_eq!(r.items[1].text(), "café A \"q\" \\ /");
 }
 
