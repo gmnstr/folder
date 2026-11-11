@@ -31,6 +31,7 @@ pub mod policy;
 pub mod retrieval;
 pub mod rollout;
 pub mod selection;
+pub mod settings;
 pub mod store;
 pub mod tiers;
 

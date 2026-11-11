@@ -664,7 +664,8 @@ The kernel is authoritative over accepted state and calls none of these:
   the oldest foldable run, never cutting into the recent tail, never spanning a
   message the projection hides, and never splitting a group.
 - `src/budget.rs` — `estimate_tokens` (chars/4), `view_tokens`, `over_budget`,
-  `nudge_due` with a flat `NUDGE_GROWTH_TOKENS = 50_000`.
+  `nudge_due` with a flat `NUDGE_GROWTH_TOKENS = 50_000`, and
+  `nudge_due_with(threshold, ..)` for a host-configured gate.
 - `src/tiers.rs` — `SUMMARY`/`ROLLUP`/`ARCHIVE`, `deeper`, `for_children`.
 - `src/selection.rs` — `select(kernel, history, render_view, policy)`: one advisory
   span beyond the oldest prefix, with its binding recorded and the kernel's own range
@@ -673,6 +674,52 @@ The kernel is authoritative over accepted state and calls none of these:
   prefix default. See [`docs/advisory-selection.md`](docs/advisory-selection.md).
 - `src/retrieval.rs` — `block(kernel, history, id, Depth::OneTierUp | Full)`: a
   read that expands a summary without mutating the kernel.
+
+### Host compression settings
+
+`src/settings.rs` is the typed form of a subset of the policies `docs/contract.md` §6
+calls host-owned rather than invariants: the growth gate and its floor
+(`max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))`), the per-tier
+mass thresholds, the per-tier share-of-window veto, the pressure band and the
+pressure-benefit floor — plus the existing `SelectionPolicy` a host already threads
+into `selection::select`. It is values and pure predicates: no parser, no file, no
+dependency, and nothing in the kernel reads it.
+
+It is not a mirror of §6. Opening-message pinning, summary-length limits, nested
+compression depth or tier ceilings, refold eligibility and tool-exchange handling stay
+with the host or the structural rules — they are not counters a caller hands in. The
+§6 recency and minimum-benefit policy areas are represented across `Settings` and
+`SelectionPolicy`, and the units matter: `keep_recent` counts recent *render slots*,
+not messages or tokens (token-granular recent protection is not modelled), while
+`SelectionPolicy::min_release` plus `min_pressure_benefit_tokens` / `_ratio` supplies
+the minimum-benefit gates.
+
+This crate defines the input surface, not the values: there is no
+`Settings::default()` and no named profile, so an adapter owns its own defaults and
+its own config loading, and no unexamined regime can drift into a host's loop. A
+caller names every field:
+
+| field | meaning |
+| --- | --- |
+| `nudge_growth_tokens` | flat growth gate, in estimated tokens |
+| `min_growth_floor`, `min_growth_ratio` | floor `max(floor, ceil(ratio × nudge))` |
+| `tier_nudge_tokens` | per-rung pending-mass thresholds, keyed by `tiers` constants |
+| `tier_mass_share` | optional per-rung share-of-window veto; `None` = threshold alone |
+| `max_context_pressure` | usage share at which the pressure band starts |
+| `min_pressure_benefit_tokens`, `.ratio` | benefit floor `max(tokens, round(ratio × window))` |
+| `selection` | the `SelectionPolicy` handed to `selection::select` |
+
+`budget::nudge_due` keeps its flat `NUDGE_GROWTH_TOKENS = 50 000` behaviour. A host
+that sets `nudge_growth_tokens` and `min_growth_floor` to that constant, with a zero
+`min_growth_ratio`, gets the same gate through `Settings::nudge_due`.
+
+Shares are `Ratio` values — a numerator and denominator in lowest terms, compared by
+cross-multiplication in `u128` — so a share boundary is decided exactly instead of
+through a float. Thresholds are inclusive on both sides (`pending >= threshold` and
+`pending / window >= share`), the growth floor rounds up because the growth it gates
+is an integer, and the benefit share rounds half up to the nearest token. Cadence
+state, an emergency threshold, truncation and prompt text are host state or host
+text and are deliberately not modelled.
 
 ## Durability and identity
 
@@ -734,6 +781,7 @@ src/policy.rs     compression policy: which run to fold next (pure)
 src/budget.rs     token estimation, budget headroom, nudge growth (pure)
 src/tiers.rs      summary/rollup/archive tier arithmetic (pure)
 src/selection.rs  advisory span selection beyond the oldest prefix (pure)
+src/settings.rs   typed host settings: input surface only, no defaults (pure)
 src/retrieval.rs  read-only expansion of a summary to one tier up or full
 src/rollout.rs    Codex rollout JSONL reader (JSON values, records, grouping)
 src/bin/acp-fold-demo.rs  end-to-end fold/commit/render/continuation driver

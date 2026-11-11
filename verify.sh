@@ -338,7 +338,7 @@ for f in "$@"; do
     echo "ok   $f"
   else
     echo "FAIL $f" >&2
-    tail -30 "$1/check-$f.log" >&2
+    tail -30 "$stage/check-$f.log" >&2
     exit 1
   fi
 done
