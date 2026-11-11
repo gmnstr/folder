@@ -1206,11 +1206,24 @@ fn torn_tail_is_an_uncommitted_candidate_and_is_discarded() {
         CommitRev(0),
         "materialisation without commit is not a commit"
     );
+}
 
+/// Replaces the old third case of `torn_tail_is_an_uncommitted_candidate_and_is_discarded`,
+/// which expected a torn payload with its commit record behind it to be discarded as an
+/// uncommitted tail. The commit record behind the payload *is* the decision, so a torn
+/// payload under it is committed material, not an uncommitted tail.
+#[test]
+fn a_torn_payload_with_its_commit_decision_behind_it_is_damage() {
+    let host = committed_host(1);
     let mut log = host.log.clone();
-    log.tear_at(2); // the payload itself is only partly written
-    let restarted = restart(host.history.clone(), log).unwrap();
-    assert_eq!(restarted.kernel.state().commit_rev, CommitRev(0));
+    log.tear_at(2); // the payload itself is only partly written, its commit is intact
+    assert!(
+        matches!(
+            restart(host.history.clone(), log),
+            Err(RecoverError::PayloadMismatch { .. })
+        ),
+        "damage under a commit decision must not fall back to an earlier state"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! Why not a dependency: the prototype is std-only on purpose, so that the
 //! reader cannot hide behaviour behind a library's permissive defaults.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::history::History;
 use crate::{GroupId, MsgId};
@@ -16,14 +16,46 @@ use crate::{GroupId, MsgId};
 // JSON values
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Json {
     Null,
     Bool(bool),
-    Number(f64),
+    Number(Number),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
+}
+
+/// A JSON number, held as the source text the reader validated.
+///
+/// A transcript's numbers are as often identifiers as quantities: `9007199254740993`
+/// is a valid JSON integer and an `f64` cannot hold it, so a number keeps the lexeme
+/// and is rendered back exactly. `as_f64` is the explicit, lossy conversion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Number(String);
+
+impl Number {
+    pub fn new(lexeme: &str) -> Number {
+        Number(lexeme.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        self.0.parse().ok()
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        self.0.parse().ok()
+    }
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_str())
+    }
 }
 
 impl Json {
@@ -61,19 +93,31 @@ impl Json {
 
     /// A structured field rendered back as JSON text. Codex allows `arguments` and
     /// `output` to be either a string or a value; the kernel sees text either way.
+    ///
+    /// A top-level `String` is the document itself and comes back verbatim; a string
+    /// *inside* a value is a JSON string, so it is quoted and escaped and the
+    /// rendering parses back to the value it came from.
     pub fn to_json_text(&self) -> String {
+        match self {
+            Json::String(s) => s.clone(),
+            other => other.json(),
+        }
+    }
+
+    /// The strict JSON rendering: strings are quoted wherever they sit.
+    fn json(&self) -> String {
         match self {
             Json::Null => "null".to_string(),
             Json::Bool(b) => b.to_string(),
             Json::Number(n) => n.to_string(),
-            Json::String(s) => s.clone(),
+            Json::String(s) => quote(s),
             Json::Array(items) => {
-                let parts: Vec<String> = items.iter().map(Json::to_json_text).collect();
+                let parts: Vec<String> = items.iter().map(Json::json).collect();
                 format!("[{}]", parts.join(","))
             }
             Json::Object(fields) => {
                 let parts: Vec<String> =
-                    fields.iter().map(|(k, v)| format!("{}:{}", quote(k), v.to_json_text())).collect();
+                    fields.iter().map(|(k, v)| format!("{}:{}", quote(k), v.json())).collect();
                 format!("{{{}}}", parts.join(","))
             }
         }
@@ -86,7 +130,12 @@ fn quote(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             _ => out.push(c),
         }
     }
@@ -97,12 +146,18 @@ fn quote(s: &str) -> String {
 struct Cursor<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
+
+/// Nesting budget. A transcript is host data, and a reader that recursed without a
+/// bound would turn one hostile line into stack exhaustion — a crash the
+/// skip-and-continue contract does not cover.
+const MAX_DEPTH: usize = 128;
 
 /// Parse one complete JSON value. Trailing whitespace is allowed; trailing junk is
 /// not, so a caller can tell a whole record from a truncated line.
 pub fn parse(text: &str) -> Option<Json> {
-    let mut c = Cursor { b: text.as_bytes(), i: 0 };
+    let mut c = Cursor { b: text.as_bytes(), i: 0, depth: 0 };
     let v = c.value()?;
     c.ws();
     if c.i == c.b.len() {
@@ -141,46 +196,96 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn enter(&mut self) -> Option<()> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
     fn number(&mut self) -> Option<Json> {
         let start = self.i;
-        while matches!(self.b.get(self.i), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+        if self.b.get(self.i) == Some(&b'-') {
             self.i += 1;
         }
+        // integer part: `0` or a nonzero digit followed by digits
+        match self.b.get(self.i)? {
+            b'0' => self.i += 1,
+            b'1'..=b'9' => {
+                self.i += 1;
+                while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
         let token = std::str::from_utf8(&self.b[start..self.i]).ok()?;
-        token.parse::<f64>().ok().map(Json::Number)
+        Some(Json::Number(Number::new(token)))
     }
 
     fn array(&mut self) -> Option<Json> {
         self.i += 1;
+        self.enter()?;
         let mut items = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return Some(Json::Array(items));
+        }
         loop {
-            self.ws();
-            if self.b.get(self.i) == Some(&b']') {
-                self.i += 1;
-                return Some(Json::Array(items));
-            }
             items.push(self.value()?);
             self.ws();
             match self.b.get(self.i)? {
-                b',' => self.i += 1,
+                b',' => {
+                    self.i += 1;
+                    self.ws();
+                }
                 b']' => {
                     self.i += 1;
-                    return Some(Json::Array(items));
+                    break;
                 }
                 _ => return None,
             }
         }
+        self.depth -= 1;
+        Some(Json::Array(items))
     }
 
     fn object(&mut self) -> Option<Json> {
         self.i += 1;
+        self.enter()?;
         let mut fields = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return Some(Json::Object(fields));
+        }
         loop {
             self.ws();
-            if self.b.get(self.i) == Some(&b'}') {
-                self.i += 1;
-                return Some(Json::Object(fields));
-            }
             let key = self.string()?;
             self.ws();
             if self.b.get(self.i)? != &b':' {
@@ -190,14 +295,18 @@ impl<'a> Cursor<'a> {
             fields.push((key, self.value()?));
             self.ws();
             match self.b.get(self.i)? {
-                b',' => self.i += 1,
+                b',' => {
+                    self.i += 1;
+                }
                 b'}' => {
                     self.i += 1;
-                    return Some(Json::Object(fields));
+                    break;
                 }
                 _ => return None,
             }
         }
+        self.depth -= 1;
+        Some(Json::Object(fields))
     }
 
     fn string(&mut self) -> Option<String> {
@@ -243,7 +352,7 @@ impl<'a> Cursor<'a> {
         let byte = *self.b.get(self.i)?;
         if byte == b'u' {
             self.i += 1;
-            out.push(self.unicode());
+            out.push(self.unicode()?);
             return Some(());
         }
         out.push(simple_escape(byte)?);
@@ -253,34 +362,34 @@ impl<'a> Cursor<'a> {
 
     /// `\uXXXX`, including the surrogate rule. A UTF-16 pair becomes one scalar; a
     /// lone surrogate becomes U+FFFD, because a Rust `String` cannot hold a lone
-    /// surrogate and dropping the escape would change the byte count silently.
-    fn unicode(&mut self) -> char {
-        let first = match self.hex4() {
-            Some(v) => v,
-            None => return '\u{FFFD}',
-        };
+    /// surrogate and dropping the escape would change the byte count silently. A
+    /// malformed escape is malformed JSON, not a character to be repaired.
+    fn unicode(&mut self) -> Option<char> {
+        let first = self.hex4()?;
         if (0xdc00..=0xdfff).contains(&first) {
-            return '\u{FFFD}';
+            return Some('\u{FFFD}');
         }
         if !(0xd800..=0xdbff).contains(&first) {
-            return char::from_u32(first).unwrap_or('\u{FFFD}');
+            return Some(char::from_u32(first).unwrap_or('\u{FFFD}'));
         }
         let save = self.i;
         if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
             self.i += 2;
-            if let Some(second) = self.hex4() {
-                if (0xdc00..=0xdfff).contains(&second) {
-                    let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
-                    return char::from_u32(scalar).unwrap_or('\u{FFFD}');
-                }
+            let second = self.hex4()?;
+            if (0xdc00..=0xdfff).contains(&second) {
+                let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                return Some(char::from_u32(scalar).unwrap_or('\u{FFFD}'));
             }
         }
         self.i = save;
-        '\u{FFFD}'
+        Some('\u{FFFD}')
     }
 
     fn hex4(&mut self) -> Option<u32> {
         let chunk = self.b.get(self.i..self.i + 4)?;
+        if !chunk.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let text = std::str::from_utf8(chunk).ok()?;
         let value = u32::from_str_radix(text, 16).ok()?;
         self.i += 4;
@@ -371,13 +480,13 @@ pub struct Rollout {
 /// reader that crashes on an unfamiliar record cannot be run over real ones.
 pub fn parse_rollout(text: &str) -> Rollout {
     let (records, mut skipped) = read_records(text);
-    let echoed = echoed_user_texts(&records);
+    let mut echoed = echoed_user_texts(&records);
     let mut items = Vec::new();
     for record in &records {
         let consumed = match record.get_str("type") {
             Some("response_item") => push_response_item(record, &mut items),
-            Some("event_msg") => push_event_msg(record, &mut items, &echoed),
-            _ => true,
+            Some("event_msg") => push_event_msg(record, &mut items, &mut echoed),
+            _ => false,
         };
         if !consumed {
             skipped += 1;
@@ -406,12 +515,14 @@ fn read_records(text: &str) -> (Vec<Json>, usize) {
 
 /// A user turn is mirrored as `event_msg {type:"user_message"}`, so the same text
 /// often appears twice. The `response_item` copy wins; the event copy is only used
-/// when nothing else carries the text.
-fn echoed_user_texts(records: &[Json]) -> BTreeSet<String> {
-    let mut echoed = BTreeSet::new();
+/// when nothing else carries the text. Mirrors are counted, not merely remembered:
+/// a transcript may repeat "continue" three times with only one mirror, and the two
+/// unmirrored turns are real turns that must not be dropped.
+fn echoed_user_texts(records: &[Json]) -> BTreeMap<String, usize> {
+    let mut echoed = BTreeMap::new();
     for record in records {
         if let Some((Role::User, text)) = response_message(record) {
-            echoed.insert(text);
+            *echoed.entry(text).or_insert(0) += 1;
         }
     }
     echoed
@@ -502,7 +613,7 @@ fn first_text(payload: &Json, keys: &[&str]) -> String {
     String::new()
 }
 
-fn push_event_msg(record: &Json, items: &mut Vec<Item>, echoed: &BTreeSet<String>) -> bool {
+fn push_event_msg(record: &Json, items: &mut Vec<Item>, echoed: &mut BTreeMap<String, usize>) -> bool {
     let payload = match payload(record) {
         Some(p) => p,
         None => return false,
@@ -517,8 +628,12 @@ fn push_event_msg(record: &Json, items: &mut Vec<Item>, echoed: &BTreeSet<String
             true
         }
         Some("user_message") => {
-            if echoed.contains(&text) {
-                return true;
+            // One event copy consumes one mirrored `response_item`, in record order.
+            if let Some(remaining) = echoed.get_mut(&text) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return true;
+                }
             }
             items.push(Item::Message { role: Role::User, text });
             true
@@ -594,4 +709,143 @@ fn pair_at(items: &[Item], i: usize, next_group: u64) -> Option<GroupId> {
 /// The ids of a history in order, for callers that need `MsgRef`s.
 pub fn ids(history: &History) -> Vec<MsgId> {
     history.items().iter().map(|m| m.id).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- FR-06: a nested string is a string, not bare text -----------------
+
+    #[test]
+    fn a_nested_string_stays_a_string() {
+        let text = r#"{"answer":"false","text":"hello"}"#;
+        let value = parse(text).expect("valid JSON parses");
+        assert_eq!(value.to_json_text(), text, "nested strings keep their quotes");
+    }
+
+    #[test]
+    fn a_reserialised_value_escapes_every_control_character() {
+        let value = Json::Array(vec![Json::String("a\tb\nc\rd\u{1}\u{1f}".to_string())]);
+        let rendered = value.to_json_text();
+        assert_eq!(rendered, r#"["a\tb\nc\rd\u0001\u001f"]"#);
+        assert_eq!(parse(&rendered), Some(value), "the rendering parses back to the same value");
+    }
+
+    #[test]
+    fn a_top_level_string_renders_as_the_document_itself() {
+        assert_eq!(Json::String(r#"{"a":1}"#.to_string()).to_json_text(), r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn first_text_keeps_a_top_level_string_verbatim_and_renders_other_values() {
+        let payload = parse(r#"{"arguments":"{\"path\":\"a\"}","input":{"patch":"p"}}"#)
+            .expect("valid JSON parses");
+        assert_eq!(first_text(&payload, &["arguments", "input"]), r#"{"path":"a"}"#);
+        assert_eq!(first_text(&payload, &["input"]), r#"{"patch":"p"}"#);
+        assert_eq!(first_text(&payload, &["missing"]), "");
+    }
+
+    // -- FR-07: numbers are text, not f64 ---------------------------------
+
+    #[test]
+    fn an_integer_does_not_round_trip_through_f64() {
+        let text = r#"{"id":9007199254740993,"n":-0.5e-3}"#;
+        let value = parse(text).expect("valid JSON parses");
+        assert_eq!(value.to_json_text(), text);
+    }
+
+    // -- FR-08: refusal, not repair ---------------------------------------
+
+    #[test]
+    fn malformed_json_is_refused_rather_than_repaired() {
+        for bad in [
+            "[1,]",
+            r#"{"a":1,}"#,
+            "01",
+            "+1",
+            "1.",
+            ".5",
+            "1e",
+            "1e+",
+            "--1",
+            r#""\uZZZZ""#,
+            r#""\u12""#,
+            r#""\q""#,
+            "[1 2]",
+            "",
+        ] {
+            assert!(parse(bad).is_none(), "accepted malformed input {bad:?}");
+        }
+        for good in [
+            "0",
+            "-1",
+            "1.5",
+            "1e10",
+            "1E+10",
+            "-0.5e-3",
+            "[]",
+            "{}",
+            r#"{"a":[1,{"b":null}]}"#,
+            r#""\u00e9\uD83D\uDE00""#,
+        ] {
+            assert!(parse(good).is_some(), "refused well-formed input {good:?}");
+        }
+    }
+
+    // -- FR-09: nesting is bounded ----------------------------------------
+
+    #[test]
+    fn nesting_is_bounded() {
+        let deep = format!("{}{}", "[".repeat(512), "]".repeat(512));
+        assert!(parse(&deep).is_none(), "512 levels exceed the depth budget");
+        let shallow = format!("{}{}", "[".repeat(32), "]".repeat(32));
+        assert!(parse(&shallow).is_some(), "32 levels are ordinary");
+    }
+
+    // -- FR-10: echo suppression is occurrence-aware ----------------------
+
+    #[test]
+    fn echo_suppression_is_occurrence_aware() {
+        let text = concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+        );
+        let rollout = parse_rollout(text);
+        let users: Vec<&Item> = rollout.items.iter().filter(|i| i.role() == Role::User).collect();
+        assert_eq!(users.len(), 3, "one mirrored copy plus two real turns: {users:?}");
+    }
+
+    #[test]
+    fn an_echoed_user_turn_is_still_dropped() {
+        let text = concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}"#,
+        );
+        let rollout = parse_rollout(text);
+        assert_eq!(rollout.items.len(), 1, "the mirrored copy is the same turn");
+    }
+
+    // -- FR-13: unknown record types are skipped, and counted -------------
+
+    #[test]
+    fn unknown_record_types_are_counted_as_skipped() {
+        let text = concat!(
+            r#"{"type":"session_meta","payload":{"id":"x"}}"#,
+            "\n",
+            r#"{"type":"world_state","payload":{"full":true}}"#,
+            "\n",
+            r#"{"payload":{"type":"message"}}"#,
+            "\n",
+        );
+        let rollout = parse_rollout(text);
+        assert!(rollout.items.is_empty());
+        assert_eq!(rollout.skipped, 3, "unrecognised records are skipped, not consumed");
+    }
 }

@@ -728,7 +728,17 @@ fn candidate(ctx: &Ctx<'_>, index: &RunIndex<'_>, run: &[&RenderSlot], start: us
     // compared against is a floor on gross release only. The comparison is strict:
     // a span at exactly `min_release` is proposed. A shortfall refuses this window
     // the same way a structural rule does, and the search moves on.
-    let estimated_release: u64 = span_of.iter().map(|m| ctx.estimator.tokens(&m.content)).sum();
+    // The estimator is the caller's, so nothing bounds what a single message reads: the
+    // sum is the first place two large readings meet. A sum that panicked or wrapped
+    // would make a span a candidate — or a crash — on the strength of a number that
+    // cannot be represented, and neither reading is a release. An overflow therefore
+    // refuses this window exactly like a shortfall: the release is not knowable here,
+    // so it is not claimed.
+    let Some(estimated_release) =
+        span_of.iter().try_fold(0u64, |sum, m| sum.checked_add(ctx.estimator.tokens(&m.content)))
+    else {
+        return None;
+    };
     if estimated_release < ctx.policy.min_release {
         return None;
     }
@@ -815,13 +825,30 @@ impl Rollup {
     /// Turn the rollup into the one-op proposal that consumes its children.
     ///
     /// The kernel is the authority; what this checks is that the rollup still
-    /// describes the state it was picked from. A child that was consumed, folded
-    /// away, carried into a new epoch or that no longer covers the same messages is
-    /// refused here rather than planned against — the kernel would refuse most of
-    /// those too, but it cannot see that a child now covers *different* material
-    /// when the proposal carries instead of restating. A child whose summary was
-    /// rewritten is the same story from the other side: the block, its epoch and its
-    /// material are all unchanged, so only [`Rollup::versions`] can tell.
+    /// describes the state it was picked from. What a `Rollup` records is exactly
+    /// `children`, `covered` and `versions` — the blocks, the messages they covered
+    /// and their refold counts. It does not record the epoch, the history revision
+    /// or the kernel revision it was picked in, so none of those is among the things
+    /// this can tell apart.
+    ///
+    /// Every recorded field is re-checked against the live kernel and history: a
+    /// child that was consumed, folded away, retired or invalidated is refused, as
+    /// is one that no longer covers the recorded messages (or no longer covers them
+    /// contiguously) — the kernel would refuse most of those too, but it cannot see
+    /// that a child now covers *different* material when the proposal carries
+    /// instead of restating. A child whose summary was rewritten is the same story
+    /// from the other side: the block, its epoch and its material are all unchanged,
+    /// so only [`Rollup::versions`] can tell.
+    ///
+    /// A reconciliation that re-stamps a surviving child into a new epoch is not by
+    /// itself a reason to refuse: the child, its material and its summary are all
+    /// unchanged, and the epoch is not part of what the rollup describes. The epoch
+    /// clause below can only fire for a block that is active while stamped with an
+    /// epoch other than the state's, which no kernel transition produces —
+    /// `Kernel::reconcile` either re-stamps a survivor into the new epoch or retires
+    /// it. A rollup carried across a rewrite is therefore accepted when its children
+    /// survived it whole. To bind a plan to one accepted state, pass that state's
+    /// `base_view`: `prepare` refuses a view from another epoch.
     ///
     /// The tier is recomputed from the live children and never taken from
     /// `self.tier`: a hand-built `Rollup` cannot skip a level, and running out of
@@ -1020,5 +1047,156 @@ fn covered_extent(kernel: &Kernel, history: &History, block: BlockId) -> Option<
         Some((first, last))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Estimator;
+
+    /// An estimator whose per-message reading is already at the top of `u64`:
+    /// any span of two messages overflows the release sum.
+    struct Astronomical;
+
+    impl Estimator for Astronomical {
+        fn tokens(&self, _text: &str) -> u64 {
+            u64::MAX
+        }
+    }
+
+    #[test]
+    fn an_estimate_that_overflows_the_sum_is_not_a_release() {
+        let mut history = History::new();
+        history.append("one");
+        history.append("two");
+        history.append("three");
+        let mut kernel = Kernel::new(&history);
+        let view = kernel.issue_render_view(&history).expect("a projection is issued");
+        let policy = SelectionPolicy { keep_recent: 1, min_covered: 2, min_release: 0 };
+
+        let selection = select_with(&kernel, &history, &view, &policy, &Astronomical)
+            .expect("an unrepresentable estimate is a refusal, not an error");
+
+        assert!(
+            selection.span.is_none(),
+            "a release sum that overflowed is not a release: the window must not be proposed \
+             on the strength of a number that cannot be represented"
+        );
+    }
+
+    /// Fold one contiguous stretch of the history into a block, the way a host would:
+    /// a view of the whole projection, the refs for the span, and `cover` for the
+    /// messages inside it, `carry` for everything else.
+    fn fold_span(
+        kernel: &mut Kernel,
+        history: &History,
+        id: u64,
+        span: (usize, usize),
+        summary: &str,
+    ) -> BlockId {
+        let view = kernel.issue_view(history).expect("a projection is issued");
+        let sources: Vec<MsgRef> = (span.0..=span.1)
+            .map(|at| {
+                kernel
+                    .view(view)
+                    .expect("the view is live")
+                    .msg_ref_at(at)
+                    .expect("the span is inside the projection")
+            })
+            .collect();
+        let dispositions = history
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(at, message)| {
+                if at >= span.0 && at <= span.1 {
+                    Disposition::cover(message.id, 0)
+                } else {
+                    Disposition::carry(message.id)
+                }
+            })
+            .collect();
+        let def = ProposalDef {
+            id: ProposalId(id),
+            base_view: view,
+            ops: vec![Op::Fold {
+                sources,
+                children: Vec::new(),
+                summary: summary.to_string(),
+                tier: 1,
+            }],
+            dispositions,
+        };
+        let prepared = kernel.prepare(history, def).expect("the fold is plannable");
+        match kernel.accept(history, &prepared).expect("the fold commits") {
+            crate::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("a fold commits: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_rollup_does_not_record_the_epoch_it_was_picked_in() {
+        let mut history = History::new();
+        for text in ["alpha", "beta", "gamma", "delta"] {
+            history.append(text);
+        }
+        let mut kernel = Kernel::new(&history);
+        let first = fold_span(&mut kernel, &history, 1, (0, 1), "first pair");
+        let second = fold_span(&mut kernel, &history, 2, (2, 3), "second pair");
+
+        let policy = RollupPolicy { max_children: 4 };
+        let picked = rollup(&kernel, &history, &policy).expect("the two children are adjacent");
+        assert_eq!(
+            picked.children,
+            vec![first, second],
+            "the rollup names the live children in history order"
+        );
+
+        // A rewrite that keeps every identity and content: a new epoch, and every
+        // surviving block re-stamped into it. The rollup records no epoch, so this
+        // is not something it can notice — and not something it needs to, because
+        // the children, their material and their summaries are unchanged.
+        let authored = history.carry_all();
+        history.rewrite(&authored).expect("a rewrite of the same messages");
+        let reconciliation = kernel.reconcile(&history);
+        assert_eq!(
+            reconciliation,
+            crate::kernel::Reconciliation::Reconciled {
+                from: Epoch(1),
+                to: Epoch(2),
+                kept: vec![first, second],
+                invalidated: Vec::new(),
+                commit_rev: kernel.state().commit_rev,
+            },
+            "an unchanged rewrite re-stamps both children and invalidates neither"
+        );
+        assert_eq!(kernel.state().blocks[&first].epoch, Epoch(2), "the child survives into the new epoch");
+
+        let view = kernel.issue_view(&history).expect("a projection is issued");
+        let planned = picked
+            .proposal(&kernel, &history, ProposalId(3), view, "both pairs at once")
+            .expect("a child that survived the rewrite whole still describes the same material");
+        assert!(
+            matches!(&planned.ops[0], Op::Fold { children, .. } if children == &vec![first, second]),
+            "the plan consumes exactly the recorded children: {:?}",
+            planned.ops
+        );
+
+        // The other half of the narrowed claim: a rewrite that changes material a
+        // child stands on invalidates that child, and a rollup still naming it is
+        // refused rather than planned against.
+        let mut changed = history.carry_all();
+        changed[0].content = "alpha, reworded".to_string();
+        history.rewrite(&changed).expect("a rewrite of one message");
+        kernel.reconcile(&history);
+        assert!(!kernel.state().blocks[&first].is_active(), "the child whose material moved is retired");
+        assert!(kernel.state().blocks[&second].is_active(), "the untouched child survives");
+        let view = kernel.issue_view(&history).expect("a projection is issued");
+        assert_eq!(
+            picked.proposal(&kernel, &history, ProposalId(4), view, "both pairs at once"),
+            Err(SelectionError::RollupMoved { block: first }),
+            "a rollup naming a retired child is refused, not planned against"
+        );
     }
 }

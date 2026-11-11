@@ -106,9 +106,17 @@ fn material_tier(kernel: &Kernel, block: &Block) -> u8 {
 }
 
 /// The block a projection shows at `index`, and its material.
+///
+/// The slot carries a [`BlockRef`] — a capability naming a store, a lifetime, an
+/// epoch, an anchor and a summary generation — not a bare block id. Resolving the
+/// numeric id alone would let a projection shown by one kernel read whatever the
+/// kernel passed in happens to hold at that id, which is a read of someone else's
+/// material. The reference is therefore validated against this kernel first, and a
+/// projection that does not belong to it resolves to nothing.
 pub fn at_slot(kernel: &Kernel, history: &History, view: &RenderView, index: usize, depth: Depth) -> Option<Retrieved> {
     let block = view.slot_block(index)?;
-    self::block(kernel, history, block.block, depth)
+    let id = kernel.validate_block_ref(block).ok()?;
+    self::block(kernel, history, id, depth)
 }
 
 /// A child of `parent` that still belongs to its material: either a live block, or
@@ -191,7 +199,7 @@ fn collect(
 mod tests {
     use super::*;
     use crate::history::History;
-    use crate::kernel::{AcceptOutcome, Binding, Disposition, FoldRange, Kernel, Op, ProposalDef};
+    use crate::kernel::{AcceptOutcome, Binding, Disposition, FoldRange, Kernel, Op, ProposalDef, RenderSlot};
     use crate::ProposalId;
 
     fn folded() -> (History, Kernel, BlockId) {
@@ -282,5 +290,29 @@ mod tests {
         let got = block(&orphaned, &h, parent, Depth::OneTierUp).expect("summary still renders");
         assert!(got.lines.last().expect("a line").ends_with(": the opening pair"), "lines: {:?}", got.lines);
         assert_eq!(got.covers, vec![MsgId(1), MsgId(2)], "the child's material is still reported");
+    }
+
+    #[test]
+    fn a_slot_reference_from_another_store_does_not_resolve() {
+        // A summary slot carries a capability, not a bare id: store, lifetime, epoch,
+        // anchor and summary generation. Reading by id alone lets a projection shown
+        // by one kernel read whatever the supplied kernel happens to hold at that id.
+        let (h, mut k, id) = folded();
+        let rendered = k.issue_render_view(&h).unwrap();
+        let mut foreign = rendered.clone();
+        match &mut foreign.slots[0] {
+            RenderSlot::Summary { block, .. } => block.store = crate::StoreId::new(999),
+            other => panic!("expected a summary slot, got {other:?}"),
+        }
+        assert_eq!(
+            at_slot(&k, &h, &rendered, 0, Depth::OneTierUp).map(|r| r.block),
+            Some(id),
+            "the reference this kernel issued still resolves"
+        );
+        assert_eq!(
+            at_slot(&k, &h, &foreign, 0, Depth::OneTierUp),
+            None,
+            "a reference issued by another store is not a capability here"
+        );
     }
 }

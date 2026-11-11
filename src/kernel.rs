@@ -195,8 +195,13 @@ pub struct Block {
     /// across many generations.
     pub copied: Vec<BlockId>,
     pub status: BlockStatus,
-    /// Its text is rendered inline while the block is still active and still owns
-    /// its coverage. Restoring is a view transition, not a new block.
+    /// Set by `Op::Restore`, cleared by unfold, refold, retire, decompose and by
+    /// reconciliation of an invalidated block. It records that the *host* asserted
+    /// this block's text was shown inline: the kernel does not observe the
+    /// projection or the model, and no render path reads the flag, so it is an
+    /// assertion and not evidence of exposure. Its only effects are that a refold
+    /// becomes permitted and a second restore is refused. Restoring is a view
+    /// transition, not a new block.
     pub restored: bool,
     /// How many times the summary was replaced in place.
     pub refolds: u32,
@@ -508,10 +513,19 @@ pub enum ProjectionError {
     /// projection, so a rewrite has not been reconciled yet. Rendering it would
     /// print a summary for text the kernel has not re-examined.
     StaleEpoch { expected: Epoch, found: Epoch },
+    /// The supplied history diverges from the accepted binding, so what would
+    /// render is not the accepted projection. The binding is the accepted bytes,
+    /// not the identities: a same-epoch change behind an unchanged id diverges
+    /// exactly like a truncated or grown one, and is refused rather than repaired.
+    Bind(BindError),
     /// A permanent exclusion obligation would be violated.
     ExcludedMessage(MsgId),
     /// A rendered block declares an excluded identity in its transitive provenance.
     ExcludedProvenance { block: BlockId, msg: MsgId },
+    /// No view id is left to allocate, so the projection cannot be published under
+    /// a name of its own. Reusing the last id would make two projections answer to
+    /// one name, which is refused instead.
+    Exhausted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,6 +619,13 @@ pub enum Defect {
     /// would answer a reference with another presentation's material; no kernel
     /// path writes one, and recovery refuses a durable state that holds it.
     PresentationKeyMismatch { key: ViewId, embedded: ViewId },
+    /// A block is filed under a `BlockId` its own `id` field does not carry. The key
+    /// is what every reference, disposition, retirement edge and reprojection names,
+    /// so the two cannot disagree: accepting a durable state that holds such a pair
+    /// would let the same block be found under two names and never under one of them,
+    /// depending on which side the reader trusts. No kernel path writes one, and
+    /// recovery refuses it rather than choosing a side.
+    BlockKeyMismatch { key: BlockId, embedded: BlockId },
     /// Two blocks name the same block as a child, so it would have been consumed
     /// twice. Acceptance refuses a second consumption — within one proposal through
     /// `DuplicateChild`, across proposals because the first commit retires the child
@@ -618,6 +639,10 @@ pub enum Defect {
     LiveChild { block: BlockId, parent: BlockId },
     Cycle(BlockId),
     PlanDrift,
+    /// A plan needs more block ids than the cursor has left, so allocating them
+    /// would run past the last representable id and wrap onto ids already in use.
+    /// The commit is refused before anything is published; no ids are burnt.
+    BlockIdExhausted { cursor: u64, count: u64 },
     /// A decomposition part may only stand in for one frontier member.
     DuplicateCopy { op: usize, block: BlockId },
     /// A decomposition part may not copy the block it is replacing.
@@ -685,6 +710,10 @@ pub enum ViewError {
     Bind(BindError),
     UnknownMessage(MsgId),
     NotAscending { previous: MsgId, found: MsgId },
+    /// No view id is left to allocate. The cursor cannot advance past the last
+    /// representable id, and handing the last one out again would make two views
+    /// answer to one name, so the request is refused instead.
+    Exhausted,
 }
 
 impl From<BindError> for ViewError {
@@ -775,8 +804,20 @@ impl Kernel {
         (self.store, self.incarnation)
     }
 
-    /// Load accepted state (after journal recovery). Provenance is re-proved and
-    /// allocation counters are lifted above anything the recovered state holds,
+    /// Load accepted state (after journal recovery). What load proves is structural:
+    /// every block reference resolves to a block that exists, the block graph is
+    /// acyclic, at most one parent consumes a block and a retired parent's children
+    /// are retired too, the incarnation is recorded as spent, the exclusion ledger
+    /// equals the `Exclude` ops the applied proposals wrote, presentation map keys
+    /// match the ids they carry, and every covered message is one its block
+    /// transitively stands for *by identity* — the same coverage predicate
+    /// acceptance applies. It does not prove the provenance is true: no summary is
+    /// compared against the material it claims to compress, and coverage is
+    /// membership by message id, not by content. Whether the state's material still
+    /// agrees with the host's history is the binding check's question, asked when the
+    /// state is used, not here.
+    ///
+    /// Allocation counters are lifted above anything the recovered state holds,
     /// so a rollback cannot re-hand out an id that survives in that state.
     ///
     /// This is the low-level constructor: it adopts the state's own incarnation
@@ -786,11 +827,27 @@ impl Kernel {
     /// a dead lifetime's capabilities dead.
     pub fn from_state(mut state: State) -> Result<Kernel, Fault> {
         state.check_recoverable()?;
-        state.next_block = state.next_block.max(state.blocks.keys().map(|b| b.0 + 1).max().unwrap_or(1));
+        // The cursor is lifted above every id the recovered state already holds, so a
+        // rollback can never re-hand one that survives in it. The lift itself must not
+        // wrap: a state holding the last representable id leaves no id to hand out, and
+        // loading it with a wrapped cursor would answer new requests with ids the state
+        // is already filed under.
+        state.next_block = state
+            .blocks
+            .keys()
+            .map(|b| b.0)
+            .try_fold(state.next_block.max(1), |hi, id| id.checked_add(1).map(|next| hi.max(next)))
+            .ok_or(Fault::Defect(Defect::BlockIdExhausted {
+                cursor: state.blocks.keys().next_back().map(|b| b.0).unwrap_or(0),
+                count: 1,
+            }))?;
         state.next_view = state
-            .next_view
-            .max(state.views.keys().map(|v| v.0 + 1).max().unwrap_or(0))
-            .max(state.rendered.keys().map(|v| v.0 + 1).max().unwrap_or(0));
+            .views
+            .keys()
+            .chain(state.rendered.keys())
+            .map(|v| v.0)
+            .try_fold(state.next_view, |hi, id| id.checked_add(1).map(|next| hi.max(next)))
+            .ok_or(Fault::Projection(ProjectionError::Exhausted))?;
         let mut kernel = Kernel { store: state.store, incarnation: state.incarnation, state };
         // A state written before the cap existed can carry more presentations than a
         // live kernel keeps. Recovery trims it the same way an issue would, oldest
@@ -924,7 +981,8 @@ impl Kernel {
             items.push(ViewItem::of(m));
         }
         let id = ViewId(self.state.next_view);
-        self.state.next_view += 1;
+        self.state.next_view =
+            self.state.next_view.checked_add(1).ok_or(ViewError::Exhausted)?;
         self.state.views.insert(
             id,
             View {
@@ -969,6 +1027,11 @@ impl Kernel {
     /// projection cannot be mistaken for the earlier one.
     pub fn issue_render_view(&mut self, history: &History) -> Result<RenderView, ProjectionError> {
         let items = self.render(history)?;
+        // The id is checked before anything is built from it: an exhausted cursor must
+        // refuse the projection, not publish one under the last id and then wrap.
+        let Some(next_view) = self.state.next_view.checked_add(1) else {
+            return Err(ProjectionError::Exhausted);
+        };
         let id = ViewId(self.state.next_view);
         let epoch = self.state.epoch;
         let mut slots: Vec<RenderSlot> = Vec::with_capacity(items.len());
@@ -996,7 +1059,7 @@ impl Kernel {
             history_rev: history.rev(),
             slots,
         };
-        self.state.next_view += 1;
+        self.state.next_view = next_view;
         self.state.rendered.insert(id, view.clone());
         self.retain_recent_views();
         Ok(view)
@@ -1165,7 +1228,7 @@ impl Kernel {
         if plan.blocks != prepared.blocks || plan.actions != prepared.actions {
             return Err(Fault::Defect(Defect::PlanDrift));
         }
-        let ids = self.allocate(&plan);
+        let ids = self.allocate(&plan)?;
         // Build the accounting the commit will record *before* touching state, so a
         // rejection here cannot leave a half-applied commit behind.
         let accounting = self.account_commit(&plan, &ids);
@@ -1223,14 +1286,29 @@ impl Kernel {
 
     /// Ids for the blocks this commit creates, allocated contiguously from the
     /// cursor only once the whole plan has been accepted, so a refused commit burns
-    /// no ids.
-    fn allocate(&self, plan: &Plan) -> Vec<BlockId> {
+    /// no ids. A plan that would run past the last representable id is refused:
+    /// wrapping there would file new blocks under ids the state already answers to.
+    fn allocate(&self, plan: &Plan) -> Result<Vec<BlockId>, Fault> {
         let next = self.state.next_block;
-        (0..plan.blocks.len() as u64).map(|i| BlockId(next + i)).collect()
+        let needed = plan.blocks.len() as u64;
+        let Some(after) = next.checked_add(needed) else {
+            return Err(Fault::Defect(Defect::BlockIdExhausted { cursor: next, count: needed }));
+        };
+        debug_assert!(after > next || needed == 0);
+        Ok((0..needed).map(|i| BlockId(next + i)).collect())
     }
 
     /// Write the accepted commit. Transitions run before inserts, so a consumed
     /// child is retired before its parent exists.
+    ///
+    /// The two revision counters advance through `KernelRev::next` and
+    /// `CommitRev::next`, which panic (`identifier space exhausted`) at the end of
+    /// the space instead of wrapping: a wrapped revision would name a commit the
+    /// state has already answered to, so exhaustion fails closed rather than
+    /// reissuing a name. The panic lands after the transitions and the inserts, so
+    /// a caller that catches it holds a partially written kernel; the crate never
+    /// catches it, and no `accept` returns `Ok` for a commit whose revisions did
+    /// not both advance. Reaching the end takes 2^64 commits.
     fn publish(&mut self, history: &History, plan: &Plan, ids: &[BlockId], accounting: BTreeMap<MsgId, Accounted>, p: &Proposal) {
         self.apply_actions(&plan.actions, ids);
         self.insert_blocks(&plan.blocks, ids);
@@ -1366,8 +1444,15 @@ impl Kernel {
         let mut accounting: BTreeMap<MsgId, Accounted> = BTreeMap::new();
         // Redistribution is the default the kernel authors itself, so it is written
         // first and any explicit disposition for the same message overwrites it.
+        // The default relocates the accounting the accepted state already holds; it
+        // is not a decision about the message, so it must not clear a retain the
+        // caller pinned — a split that does not name a pinned message keeps the pin.
         for (msg, index) in &plan.redistribute {
-            accounting.insert(*msg, Accounted { retain: false, cover: Some(ids[*index]), omit: None });
+            let accepted = self.accepted(*msg);
+            accounting.insert(
+                *msg,
+                Accounted { retain: accepted.retain, cover: Some(ids[*index]), omit: None },
+            );
         }
         for d in &plan.dispositions {
             accounting.insert(d.msg, self.account_entry(d, ids, &fate, &plan.redistribute));
@@ -1424,6 +1509,10 @@ impl Kernel {
     /// deleted, so a name that points at it stays resolvable. Invalidity is
     /// durable — a tombstone is never revived, and a second pass reports it as
     /// already invalidated rather than as newly so.
+    ///
+    /// Its bookkeeping advances `KernelRev` and `CommitRev` through `next`, which
+    /// panics (`identifier space exhausted`) at the end of the space instead of
+    /// wrapping; the panic lands after the reconciled state has been written.
     pub fn reconcile(&mut self, history: &History) -> Reconciliation {
         let from = self.state.epoch;
         if history.epoch() <= from {
@@ -1714,7 +1803,13 @@ impl Kernel {
                 .map(|(msg, _)| *msg)
                 .collect();
             for index in into {
-                let coverage = self.pending_coverage(&pending[*index]);
+                // `pending` and the actions that index it come back from the caller,
+                // so an index that the prepared plan never had is plan drift, not an
+                // index to follow. Refuse it here, before anything is dereferenced.
+                let Some(part) = pending.get(*index) else {
+                    return Err(Fault::Defect(Defect::PlanDrift));
+                };
+                let coverage = self.pending_coverage(part);
                 for msg in current.intersection(&coverage) {
                     if let Some(first) = default.insert(*msg, *index) {
                         return Err(Fault::Defect(Defect::FrontierOverlap { msg: *msg, first, second: *index }));
@@ -1863,9 +1958,13 @@ impl Kernel {
         Ok(BlockAction::Unfold(block))
     }
 
-    /// Refolding is only meaningful once the block has been read: the summary is
-    /// replaced from material the host has actually seen inline. Identity, sources
-    /// and children are untouched, so nothing downstream of the block moves.
+    /// Refolding is only meaningful once the host has declared the block restored
+    /// inline: the kernel refuses unless that block's `restored` flag is set, and
+    /// the flag records the host's own `Op::Restore` — the kernel does not observe
+    /// that the text reached a model, so the flag is an assertion, not exposure
+    /// evidence. The block reference itself is checked for scope, epoch, anchor and
+    /// history identity only; no presentation is required. Identity, sources and
+    /// children are untouched, so nothing downstream of the block moves.
     fn resolve_refold(
         &self,
         history: &History,
@@ -1980,7 +2079,27 @@ impl Kernel {
     ) -> Result<(), Fault> {
         let ids: Vec<MsgId> = items.iter().map(|i| i.id).collect();
         self.check_overlap(oi, &ids[..], children, supersedes)?;
-        let joined: Vec<&str> = items.iter().map(|i| i.content.as_str()).collect();
+        // A child-only fold names no sources of its own: what it compresses is reached
+        // through the children, so their material counts as covered here too. Checking
+        // only the direct sources let a summary that is nothing but a child's text
+        // copied through pass, which is the one thing this check exists to refuse.
+        let mut covered: BTreeSet<MsgId> = ids.iter().copied().collect();
+        for child in children {
+            covered.extend(self.transitive_sources(*child));
+        }
+        let direct: BTreeSet<MsgId> = ids.iter().copied().collect();
+        let joined: Vec<&str> = items
+            .iter()
+            .map(|i| i.content.as_str())
+            .chain(
+                self.state
+                    .binding
+                    .items
+                    .iter()
+                    .filter(|m| covered.contains(&m.id) && !direct.contains(&m.id))
+                    .map(|m| m.content.as_str()),
+            )
+            .collect();
         fold::check_summary(oi, summary, &joined.join("\n"))?;
         Ok(())
     }
@@ -2399,6 +2518,12 @@ impl State {
 /// acceptance requires of the same block, and neither can be repaired by a later
 /// rewrite, because provenance is frozen when the block is allocated.
 fn check_block_shape(id: BlockId, b: &Block, blocks: &BTreeMap<BlockId, Block>) -> Result<(), Defect> {
+    // A block is addressed by its map key everywhere: refs, covers, children, copies
+    // and retirement edges all name the key. A block carrying a different `id` would
+    // have two identities, so it is refused here against either reading of it.
+    if b.id != id {
+        return Err(Defect::BlockKeyMismatch { key: id, embedded: b.id });
+    }
     if b.sources.is_empty() && b.children.is_empty() && b.copied.is_empty() {
         return Err(Defect::EmptySources { op: 0 });
     }
@@ -2829,5 +2954,419 @@ mod tests {
             before[before.len() - MAX_RETAINED_VIEWS..].to_vec(),
             "recovery keeps the newest leases and withdraws the oldest"
         );
+    }
+
+    /// The binding is the accepted *bytes*, not just the identities: a host that
+    /// changes a bound message's content behind an unchanged id (and without
+    /// declaring a rewrite) would otherwise have the kernel project text it never
+    /// accepted. Same epoch is not the same history.
+    #[test]
+    fn render_refuses_content_that_diverges_from_the_binding() {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+
+        let mut deviated = h.clone();
+        assert!(deviated.inject_host_content_deviation(MsgId(1), "forged"));
+
+        let rows = k.render(&deviated);
+        assert!(
+            rows.is_err(),
+            "a bound message whose content changed must not be projected"
+        );
+        assert!(
+            k.issue_render_view(&deviated).is_err(),
+            "a render view over a deviated history must be refused too"
+        );
+    }
+
+    /// Commits a two-message block over `["one", "two"]` in which the second
+    /// message is *pinned*, so the accounting carries an explicit retain.
+    fn pinned_block() -> (History, Kernel, ViewId, MsgRef, MsgRef, BlockId) {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+        let view = k.issue_view(&h).expect("a named view is issued");
+        let first = k.view(view).expect("the view exists").msg_ref_at(0).expect("first slot");
+        let second = k.view(view).expect("the view exists").msg_ref_at(1).expect("second slot");
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::Fold {
+                sources: vec![first.clone(), second.clone()],
+                children: Vec::new(),
+                summary: "both rows".to_string(),
+                tier: 1,
+            }],
+            dispositions: vec![
+                Disposition::cover(first.id, 0),
+                Disposition::pinned_cover(second.id, 0),
+            ],
+        };
+        let prepared = k.prepare(&h, def).expect("the fold is planned");
+        let outcome = k.accept(&h, &prepared).expect("the fold commits");
+        let block = match outcome {
+            AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("the fold must commit, got {other:?}"),
+        };
+        assert!(
+            k.state().accounting[&second.id].retain,
+            "the accepted accounting carries the pin"
+        );
+        (h, k, view, first, second, block)
+    }
+
+    /// The implicit redistribution that a split performs is not a decision about
+    /// the messages it moves: it relocates the accounting the accepted state
+    /// already holds. A message the caller pinned stays pinned even though the
+    /// split did not name it — otherwise decomposing a block would silently
+    /// unpin (and so hide) a message that was explicitly retained.
+    #[test]
+    fn a_split_keeps_a_pin_it_did_not_name() {
+        let (h, mut k, view, first, second, block) = pinned_block();
+        let target = k.block_ref(block).expect("the block exists");
+
+        let def = ProposalDef {
+            id: ProposalId(2),
+            base_view: view,
+            ops: vec![Op::Decompose {
+                block: target,
+                parts: vec![FrontierPart {
+                    sources: vec![first.clone(), second.clone()],
+                    children: Vec::new(),
+                    copy_of: None,
+                    summary: "both rows again".to_string(),
+                    tier: 1,
+                }],
+            }],
+            // Only the covered message is named; the pinned one is left to the
+            // redistribution default.
+            dispositions: vec![Disposition::cover(first.id, 0)],
+        };
+        let prepared = k.prepare(&h, def).expect("the split is planned");
+        k.accept(&h, &prepared).expect("the split commits");
+
+        assert!(
+            k.state().accounting[&second.id].retain,
+            "the default redistribution must not clear an existing pin"
+        );
+    }
+
+    /// The adapter names every message explicitly with a carry, so the fix above
+    /// must leave that path untouched: a carried accounting entry is inserted
+    /// after the redistribution default and wins, pin included.
+    #[test]
+    fn an_explicit_carry_across_a_split_keeps_the_pin() {
+        let (h, mut k, view, first, second, block) = pinned_block();
+        let target = k.block_ref(block).expect("the block exists");
+
+        let def = ProposalDef {
+            id: ProposalId(2),
+            base_view: view,
+            ops: vec![Op::Decompose {
+                block: target,
+                parts: vec![FrontierPart {
+                    sources: vec![first.clone(), second.clone()],
+                    children: Vec::new(),
+                    copy_of: None,
+                    summary: "both rows again".to_string(),
+                    tier: 1,
+                }],
+            }],
+            dispositions: vec![Disposition::carry(first.id), Disposition::carry(second.id)],
+        };
+        let prepared = k.prepare(&h, def).expect("the split is planned");
+        k.accept(&h, &prepared).expect("the split commits");
+
+        assert!(k.state().accounting[&second.id].retain, "the carry keeps the pin");
+        assert!(
+            !k.state().accounting[&first.id].retain,
+            "the carry keeps the covered message covered"
+        );
+    }
+
+    /// `Prepared` goes back to `accept`, and its plan fields are public: a caller
+    /// can put an index in an action that the prepared plan never contained. Such
+    /// an index is a drifted plan, not an index to follow — it must be refused as
+    /// plan drift *before* anything is dereferenced, never panic.
+    #[test]
+    fn an_action_index_the_caller_invented_is_refused_before_indexing() {
+        let h = history_of(&["one", "two"]);
+        let mut k = Kernel::new(&h);
+        let view = k.issue_view(&h).expect("a named view is issued");
+        let first = k.view(view).expect("the view exists").msg_ref_at(0).expect("first slot");
+        let second = k.view(view).expect("the view exists").msg_ref_at(1).expect("second slot");
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::Fold {
+                sources: vec![first.clone(), second.clone()],
+                children: Vec::new(),
+                summary: "both rows".to_string(),
+                tier: 1,
+            }],
+            dispositions: vec![
+                Disposition::cover(first.id, 0),
+                Disposition::cover(second.id, 0),
+            ],
+        };
+        let mut prepared = k.prepare(&h, def).expect("the fold is planned");
+        prepared.actions.push(BlockAction::Decompose { block: BlockId(0), into: vec![42] });
+
+        assert!(
+            matches!(k.accept(&h, &prepared), Err(Fault::Defect(Defect::PlanDrift))),
+            "an index outside the prepared plan is a drifted plan"
+        );
+    }
+
+    #[test]
+    fn a_block_whose_embedded_id_disagrees_with_its_key_is_not_loadable() {
+        let (_, k, _, _, _, target) = pinned_block();
+        let mut state = k.state().clone();
+        let forged = BlockId(target.0 + 100);
+        state.blocks.get_mut(&target).expect("the block exists").id = forged;
+
+        assert!(
+            matches!(
+                Kernel::from_state(state),
+                Err(Fault::Defect(Defect::BlockKeyMismatch { key, embedded }))
+                    if key == target && embedded == forged
+            ),
+            "a block filed under one id but naming another has no honest address: the key is \
+             what every ref, disposition and retirement edge points at, so the disagreement must \
+             be refused at load rather than resolved in favour of either side"
+        );
+    }
+
+    #[test]
+    fn a_child_only_fold_summary_is_checked_against_what_the_children_cover() {
+        let (h, k, view, first, second, child) = pinned_block();
+        let def = ProposalDef {
+            id: ProposalId(2),
+            base_view: view,
+            ops: vec![Op::Fold {
+                sources: Vec::new(),
+                children: vec![child],
+                summary: format!("{}\n{}", first.content, second.content),
+                tier: 2,
+            }],
+            dispositions: vec![Disposition::carry(first.id), Disposition::carry(second.id)],
+        };
+
+        assert!(
+            matches!(
+                k.prepare(&h, def),
+                Err(Fault::Range { err: RangeError::SummaryIsSourceText, .. })
+            ),
+            "a fold that names only children still covers the children's material, so copying \
+             that text through as the summary is not a summary"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_view_cursor_is_refused_not_wrapped() {
+        let h = history_of(&["one"]);
+        let k = Kernel::new(&h);
+        let mut state = k.state().clone();
+        state.next_view = u64::MAX;
+        let mut k = Kernel::from_state(state).expect("a cursor at the last id still loads");
+
+        assert!(
+            matches!(k.issue_view(&h), Err(ViewError::Exhausted)),
+            "a view cursor with no id left must refuse, not hand out an id it then wraps past"
+        );
+        assert!(
+            matches!(k.issue_render_view(&h), Err(ProjectionError::Exhausted)),
+            "a render cursor with no id left must refuse for the same reason"
+        );
+    }
+
+    #[test]
+    fn a_block_cursor_without_room_for_the_plan_is_refused() {
+        let (h, k, view, first, second, target) = pinned_block();
+        let mut state = k.state().clone();
+        state.next_block = u64::MAX;
+        let mut k = Kernel::from_state(state).expect("a cursor at the last id still loads");
+
+        let def = ProposalDef {
+            id: ProposalId(9),
+            base_view: view,
+            ops: vec![Op::Decompose {
+                block: k.block_ref(target).expect("the block exists"),
+                parts: vec![
+                    FrontierPart {
+                        sources: vec![first.clone()],
+                        children: Vec::new(),
+                        copy_of: None,
+                        summary: "the first half".to_string(),
+                        tier: 1,
+                    },
+                    FrontierPart {
+                        sources: vec![second.clone()],
+                        children: Vec::new(),
+                        copy_of: None,
+                        summary: "the second half".to_string(),
+                        tier: 1,
+                    },
+                ],
+            }],
+            dispositions: vec![Disposition::cover(first.id, 0), Disposition::cover(second.id, 1)],
+        };
+        let prepared = k.prepare(&h, def).expect("the split itself is sound");
+
+        assert!(
+            matches!(
+                k.accept(&h, &prepared),
+                Err(_)
+            ),
+            "a plan that needs ids past the last block id must be refused, not wrapped onto ids \
+             that are already in use"
+        );
+    }
+
+    /// G-01: `Block::restored` is the host's assertion, not evidence that a model was
+    /// ever shown the text. Nothing is rendered and no presentation is cited here: the
+    /// first refold is refused because the flag is unset, a bare `Op::Restore` commits
+    /// (it passes only scope, epoch, anchor and history identity), and only then does
+    /// the refold commit. This pins the narrowed claim — the kernel gates refolding on
+    /// a flag the caller sets and does not check for exposure.
+    #[test]
+    fn a_restore_is_the_hosts_assertion_not_evidence_of_exposure() {
+        let (h, mut k, view, first, second, block) = pinned_block();
+
+        assert!(
+            !k.state().blocks[&block].restored,
+            "committing a fold does not set the restored flag"
+        );
+
+        let unread = ProposalDef {
+            id: ProposalId(2),
+            base_view: view,
+            ops: vec![Op::Refold {
+                block: k.block_ref(block).expect("the block exists"),
+                summary: "re-read".to_string(),
+                tier: None,
+            }],
+            dispositions: vec![Disposition::carry(first.id), Disposition::carry(second.id)],
+        };
+        assert!(
+            matches!(
+                k.prepare(&h, unread),
+                Err(Fault::Ref { op: 0, index: 0, err: RefError::NotRestored(b) }) if b == block
+            ),
+            "an unset flag must refuse the refold, and the refusal must name the block"
+        );
+
+        let restore = ProposalDef {
+            id: ProposalId(3),
+            base_view: view,
+            ops: vec![Op::Restore { block: k.block_ref(block).expect("the block exists") }],
+            dispositions: vec![Disposition::carry(first.id), Disposition::carry(second.id)],
+        };
+        let prepared = k.prepare(&h, restore).expect("the restore needs no presentation");
+        k.accept(&h, &prepared).expect("the restore commits");
+        assert!(
+            k.state().blocks[&block].restored,
+            "the commit records the host's assertion and nothing more"
+        );
+
+        let refold = ProposalDef {
+            id: ProposalId(4),
+            base_view: view,
+            ops: vec![Op::Refold {
+                block: k.block_ref(block).expect("the block exists"),
+                summary: "re-read".to_string(),
+                tier: None,
+            }],
+            dispositions: vec![Disposition::carry(first.id), Disposition::carry(second.id)],
+        };
+        let prepared = k.prepare(&h, refold).expect("the refold is planned");
+        k.accept(&h, &prepared).expect("a declared-restored block refolds");
+        assert_eq!(k.state().blocks[&block].refolds, 1, "the summary was replaced in place");
+    }
+
+    /// G-03. Load proves structure, not the truth of a provenance: a summary is
+    /// never compared with the material it claims to compress, so a durable record
+    /// carrying a false summary still loads. What load *does* refuse is a coverage
+    /// claim the block's own transitive sources do not support — membership is by
+    /// message id, and here it is checked. Both halves are asserted so the narrowed
+    /// claim ("structural only; no content comparison") cannot drift back.
+    #[test]
+    fn load_proves_structure_not_the_truth_of_a_summary() {
+        let h = history_of(&["one", "two", "three"]);
+        let mut k = Kernel::new(&h);
+        let view = k.issue_view(&h).expect("a named view is issued");
+        let first = k.view(view).expect("the view exists").msg_ref_at(0).expect("first slot");
+        let second = k.view(view).expect("the view exists").msg_ref_at(1).expect("second slot");
+        let third = k.view(view).expect("the view exists").msg_ref_at(2).expect("third slot");
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::Fold {
+                sources: vec![first.clone(), second.clone()],
+                children: Vec::new(),
+                summary: "both rows".to_string(),
+                tier: 1,
+            }],
+            dispositions: vec![Disposition::cover(first.id, 0), Disposition::cover(second.id, 0), Disposition::retain(third.id)],
+        };
+        let prepared = k.prepare(&h, def).expect("the fold is planned");
+        let outcome = k.accept(&h, &prepared).expect("the fold commits");
+        let block = match outcome {
+            AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("the fold must commit, got {other:?}"),
+        };
+
+        // A summary that stands for nothing still loads: load never compares text.
+        let mut lie = k.state().clone();
+        lie.blocks.get_mut(&block).expect("the block is filed").summary = "a summary of nothing".to_string();
+        let reloaded = Kernel::from_state(lie).expect("load does not compare a summary with its sources");
+        assert_eq!(
+            reloaded.state().blocks[&block].summary, "a summary of nothing",
+            "the reopened kernel carries the record's summary verbatim"
+        );
+
+        // A cover the block's own sources do not support is damage, and is refused.
+        let mut forged = k.state().clone();
+        assert!(forged.accounting[&third.id].cover.is_none(), "the third message was not covered");
+        forged.accounting.get_mut(&third.id).expect("the message is accounted").cover = Some(block);
+        let refused = Kernel::from_state(forged).expect_err("a cover outside the block's own material is refused");
+        assert_eq!(
+            refused,
+            Fault::Projection(ProjectionError::CoverNotInBlock { msg: third.id, block }),
+            "the refusal names the message and the block whose provenance does not reach it"
+        );
+    }
+
+    /// The revision counters are names, not numbers: at the end of the space the
+    /// kernel panics instead of wrapping, so no commit is ever filed under a
+    /// revision the state has already answered to. This drives a real `accept` with
+    /// `kernel_rev` already spent, which is the call-site behaviour `publish`
+    /// documents — not merely the id type's own test.
+    #[test]
+    #[should_panic(expected = "identifier space exhausted")]
+    fn a_spent_revision_counter_panics_rather_than_reissuing_a_name() {
+        let h = history_of(&["one", "two"]);
+        let kernel = Kernel::new(&h);
+        let mut spent = kernel.state().clone();
+        spent.kernel_rev = KernelRev(u64::MAX);
+        let mut kernel = Kernel::from_state(spent).expect("the state is structurally sound");
+
+        let view = kernel.issue_view(&h).expect("a projection is issued");
+        let first = kernel.view(view).expect("the view is live").msg_ref_at(0).expect("the first item");
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::Fold {
+                sources: vec![first],
+                children: Vec::new(),
+                summary: "one note".to_string(),
+                tier: 1,
+            }],
+            dispositions: vec![
+                Disposition::cover(h.items()[0].id, 0),
+                Disposition::carry(h.items()[1].id),
+            ],
+        };
+        let prepared = kernel.prepare(&h, def).expect("the fold is plannable");
+        let _ = kernel.accept(&h, &prepared);
     }
 }

@@ -84,6 +84,10 @@ pub fn estimate_tokens(text: &str) -> u64 {
 /// them. A summary slot costs its summary text only: the material behind it is
 /// exactly what the summary replaced, so counting both would double-bill the same
 /// context.
+///
+/// The total saturates. A sum that wrapped would turn a projection larger than any
+/// representable budget into a small number, and every caller here compares against
+/// a limit — so overflow has exactly one honest reading, "more than any limit".
 pub fn view_tokens(view: &RenderView, estimator: &dyn Estimator) -> u64 {
     view.slots
         .iter()
@@ -91,7 +95,7 @@ pub fn view_tokens(view: &RenderView, estimator: &dyn Estimator) -> u64 {
             crate::kernel::RenderSlot::Message { msg } => estimator.tokens(&msg.content),
             crate::kernel::RenderSlot::Summary { summary, .. } => estimator.tokens(summary),
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Tokens still available under `limit`, measured with `estimator`. Saturates at zero:
@@ -239,6 +243,27 @@ mod tests {
         // The deficit itself saturates to 0 in `headroom` and is reported as a
         // boolean in `over_budget`, so no figure here can underflow or wrap.
         assert_eq!(headroom(&view, u64::MAX - used, &CharsPerToken), u64::MAX - used - used);
+    }
+
+    #[test]
+    fn an_overflowing_estimate_is_over_budget_not_headroom() {
+        // Discriminates: unsigned summation. Two slots at 1<<63 sum to 0 modulo 2^64,
+        // so a wrapping total reports a projection that costs more than any limit as
+        // free — the host then reads a full budget where there is none. Overflow can
+        // only mean "over", so the total saturates instead.
+        struct Astronomical;
+
+        impl Estimator for Astronomical {
+            fn tokens(&self, _text: &str) -> u64 {
+                1 << 63
+            }
+        }
+
+        let (h, mut k, _) = view_of(&["abcd", "efgh"]);
+        let view = k.issue_render_view(&h).unwrap();
+        assert_eq!(view_tokens(&view, &Astronomical), u64::MAX, "the total saturates, never wraps");
+        assert!(over_budget(&view, 1, &Astronomical));
+        assert_eq!(headroom(&view, 1, &Astronomical), 0, "no headroom, not a wrapped surplus");
     }
 
     #[test]

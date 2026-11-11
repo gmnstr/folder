@@ -210,6 +210,8 @@ fn bootstrap_then_read_recovers_the_bootstrap_state() {
     assert_eq!(scanned.valid_len, scanned.file_len);
     assert_eq!(scanned.committed_len, scanned.file_len);
 
+    // The previous writer exited, so the OS dropped its lock.
+    drop(boot);
     let recovered = open(&path, &h, 2).expect("recover");
     assert!(same_payload(recovered.kernel.state(), &boot_state));
     assert_eq!(recovered.kernel.state().incarnation, Incarnation::new(2));
@@ -236,6 +238,8 @@ fn accept_is_visible_to_an_independent_reader_after_it_returns() {
     assert_eq!(scanned.records.len(), 4, "two commits, two payloads");
     assert_eq!(scanned.tail, None);
 
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert!(same_payload(recovered.kernel.state(), &committed));
     assert!(recovered.kernel.state().blocks.contains_key(&block));
@@ -719,10 +723,13 @@ fn injected_payload_sync_failure_commits_nothing() {
 }
 
 #[test]
-fn injected_commit_write_failure_leaves_only_an_uncommitted_candidate() {
+fn an_uncommitted_candidate_is_not_read_while_the_writer_is_alive() {
     // Discriminates: stopping inside the commit frame may leave its bytes on disk
-    // and must never leave a commit that a reader would believe. Recovery yields
-    // the previous revision, and the retry reaches the same revision once.
+    // and must never leave a commit that a reader would believe. A reader that
+    // opens the file while the writer is still alive sees the previous revision,
+    // and the retry reaches the same revision once. This test does not cover a
+    // takeover: the crate refuses a second live writer, so the recover-after-exit
+    // half has its own test below.
     let s = Scratch::new("commit-write");
     let h = hist(3);
     let path = s.path("journal");
@@ -742,9 +749,51 @@ fn injected_commit_write_failure_leaves_only_an_uncommitted_candidate() {
     assert_eq!(host.journal.armed(), 0);
     assert_eq!(host.kernel.state(), &before);
 
-    let recovered = open(&path, &h, 2).expect("recover");
-    assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
+    // A reader that is not a writer sees the committed prefix while the writer is
+    // still alive; the one-writer precondition is about writers, not readers.
+    let latest = Journal::read_latest(&path, store()).expect("read");
+    assert_eq!(latest.state.expect("a committed state").commit_rev, before.commit_rev);
 
+    let (_, rev) = host.accept(&prepared).expect("the retry succeeds");
+    assert_eq!(rev, Some(CommitRev(before.commit_rev.0 + 1)));
+    let scanned = Journal::read(&path, store()).expect("read");
+    assert_eq!(scanned.tail, None);
+    assert_eq!(scanned.records.len(), 4);
+}
+
+#[test]
+fn a_recovered_writer_retries_a_failed_commit() {
+    // Discriminates: the writer that stopped inside the commit frame does not come
+    // back — a recovery takes the journal after it exits and the retry reaches the
+    // next revision exactly once, with no leftover candidate in the file.
+    let s = Scratch::new("commit-write-recovered");
+    let h = hist(3);
+    let path = s.path("journal");
+    let mut host = DurableHost::bootstrap(&path, store(), h.clone(), Incarnation::new(1)).expect("bootstrap");
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), 0, 0, "one message");
+    let covered: Vec<MsgId> = h.items()[0..=0].iter().map(|m| m.id).collect();
+    let prepared = host.kernel.prepare(&h, def(1, view, vec![op], cover_with(&h, &covered))).expect("prepared");
+    let before = host.kernel.state().clone();
+
+    host.journal.inject(FaultPoint::CommitWrite);
+    assert!(matches!(
+        host.accept(&prepared),
+        Err(DurableError::Store(StoreError::Injected { at: FaultPoint::CommitWrite }))
+    ));
+    assert_eq!(host.journal.armed(), 0);
+    assert_eq!(host.kernel.state(), &before);
+
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
+    let mut host = open(&path, &h, 2).expect("recover");
+    assert_eq!(host.kernel.state().commit_rev, before.commit_rev);
+
+    let view = host.kernel.issue_view(&h).expect("view");
+    let op = range_op(host.kernel.view(view).expect("view"), 0, 0, "one message");
+    let covered: Vec<MsgId> = h.items()[0..=0].iter().map(|m| m.id).collect();
+    let prepared = host.kernel.prepare(&h, def(1, view, vec![op], cover_with(&h, &covered))).expect("prepared");
     let (_, rev) = host.accept(&prepared).expect("the retry succeeds");
     assert_eq!(rev, Some(CommitRev(before.commit_rev.0 + 1)));
     let scanned = Journal::read(&path, store()).expect("read");
@@ -788,6 +837,8 @@ fn a_journal_that_cannot_roll_back_refuses_all_further_writes() {
     );
     assert_eq!(host.kernel.state(), &before);
 
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
 }
@@ -861,6 +912,8 @@ fn durable_host_matches_the_in_memory_host_commit_for_commit() {
     let unfold = Op::Unfold { block: mem.kernel.block_ref(block).expect("live block") };
     both_accept(&mut mem, &mut dur, &h, view5, 5, unfold, carry_all(&h));
 
+    // The previous writer exited, so the OS dropped its lock.
+    drop(dur);
     let recovered = open(&path, &h, 2).expect("recover");
     assert!(same_payload(recovered.kernel.state(), mem.kernel.state()));
 }
@@ -1101,12 +1154,25 @@ fn an_interrupted_floor_update_keeps_the_previous_floor() {
     let floor = FloorFile::new(&path, store());
     floor.advance(RollbackSeq(1)).expect("advance");
 
-    for point in [FaultPoint::FloorWrite, FaultPoint::FloorSync, FaultPoint::FloorRename, FaultPoint::FloorDirSync] {
+    for point in [FaultPoint::FloorWrite, FaultPoint::FloorSync, FaultPoint::FloorRename] {
         floor.inject(point);
         assert!(matches!(floor.advance(RollbackSeq(2)), Err(FloorError::Injected { at }) if at == point));
         assert_eq!(floor.armed(), 0, "the armed fault must be the one that fired");
         assert_eq!(floor.read(), Ok(Some(RollbackSeq(1))), "{point:?} keeps the previous floor readable");
     }
+
+    // The rename succeeded and only the parent-directory sync was lost, so this
+    // process reads the new floor. After a power loss in this window the directory
+    // entry may still be the old one; that ambiguity is the filesystem's, and the
+    // next advance below re-establishes whichever value survived.
+    floor.inject(FaultPoint::FloorDirSync);
+    assert!(matches!(floor.advance(RollbackSeq(2)), Err(FloorError::Injected { at }) if at == FaultPoint::FloorDirSync));
+    assert_eq!(floor.armed(), 0, "the armed fault must be the one that fired");
+    assert_eq!(
+        floor.read(),
+        Ok(Some(RollbackSeq(2))),
+        "FloorDirSync means the rename landed and only its durability was lost: this process reads the new floor, and after a power loss in this window the directory entry may still be the old one"
+    );
 
     floor.advance(RollbackSeq(2)).expect("the next advance overwrites any leftover temp");
     assert_eq!(floor.read(), Ok(Some(RollbackSeq(2))));
@@ -1131,9 +1197,11 @@ fn the_floor_is_advanced_only_after_the_commit_is_durable() {
     assert_ne!(after, boot_floor, "the commit advanced the position");
     // Not yet persisted: the journal is already durable on its own.
     assert_eq!(floor.read(), Ok(Some(boot_floor)));
-    let fresh = open(&path, &h, 2).expect("a fresh reader sees the commit before any floor write");
-    assert_eq!(fresh.kernel.state().commit_rev.0, after.0);
-    drop(fresh);
+    // The previous writer exited, so the OS dropped its lock; recovery takes over
+    // the same position without the floor having been written.
+    drop(host);
+    let mut host = open(&path, &h, 2).expect("a recovery sees the commit before any floor write");
+    assert_eq!(host.kernel.state().commit_rev.0, after.0);
 
     let seq = host.persist_floor(&floor).expect("persist after the commit");
     assert_eq!(seq, after);
@@ -1349,6 +1417,8 @@ fn a_payload_sync_failure_never_leaves_a_commit_behind() {
     assert_eq!(scanned.records.len(), 2, "the bootstrap pair only");
     assert_eq!(scanned.tail, None);
     assert_eq!(scanned.tail_kind(), TailKind::Clean);
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
 }
@@ -1382,6 +1452,8 @@ fn injected_commit_sync_failure_reports_and_never_publishes() {
     let scanned = Journal::read(&path, store()).expect("read");
     assert_eq!(scanned.records.len(), 2, "only the bootstrap pair survives");
     assert_eq!(scanned.tail, None);
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, before.commit_rev);
 }
@@ -1422,6 +1494,8 @@ fn compaction_replaces_the_journal_with_the_committed_state() {
     assert_eq!(scanned.valid_len, compacted.bytes_after);
     assert_eq!(scanned.committed_len, compacted.bytes_after);
 
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert!(same_payload(recovered.kernel.state(), &tip));
 }
@@ -1510,6 +1584,8 @@ fn a_replacement_whose_directory_sync_failed_is_reported_and_still_valid() {
     );
     assert_eq!(host.journal.armed(), 0);
     assert_eq!(Journal::read(&path, store()).expect("read").records.len(), 2, "the checkpoint is in place");
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 3).expect("recover");
     assert!(same_payload(recovered.kernel.state(), &tip));
 }
@@ -1529,6 +1605,8 @@ fn an_append_after_compaction_lands_in_the_replaced_file() {
 
     let scanned = Journal::read(&path, store()).expect("read");
     assert_eq!(scanned.records.len(), 4, "the checkpoint pair plus the append");
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
 }
@@ -1731,6 +1809,8 @@ fn a_checkpoint_of_a_different_state_at_the_same_revision_is_refused() {
     assert_eq!(std::fs::read(&path).expect("read"), before, "the journal is untouched");
     assert_eq!(host.journal.last_commit_rev(), Some(tip.commit_rev));
     // A fresh incarnation, because the tip has spent the one that wrote it.
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert!(same_payload(recovered.kernel.state(), &tip));
 }
@@ -1771,6 +1851,8 @@ fn an_append_after_a_failed_directory_sync_completes_it_before_writing() {
     // Once the sync succeeds, the next commit lands and recovery sees it.
     fold_once(&mut host, &h, 2, 1, 1, "two");
     assert_eq!(Journal::read(&path, store()).expect("read").records.len(), 4);
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 2).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
 }
@@ -1880,6 +1962,8 @@ fn an_invalidating_rewrite_of_a_consumer_drops_the_retired_child_and_recovers() 
 
     // And normal work continues on top of the repaired accounting.
     let again = fold_once(&mut host, &h, 4, 0, 1, "the corrected span");
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 3).expect("recover after re-projection");
     assert_eq!(recovered.kernel.state().blocks.len(), 3, "two tombstones and the new block");
     assert!(recovered.kernel.state().blocks[&again].is_active());
@@ -2059,6 +2143,8 @@ fn a_reopened_journal_discharges_the_directory_sync_before_it_acknowledges() {
         records_after_open + 2,
         "the payload and its commit were appended"
     );
+    // The previous writer exited, so the OS dropped its lock.
+    drop(host);
     let recovered = open(&path, &h, 3).expect("recover");
     assert_eq!(recovered.kernel.state().commit_rev, CommitRev(2));
 }

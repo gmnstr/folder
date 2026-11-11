@@ -378,7 +378,7 @@ fn find_valid_frame<R: Read + Seek>(reader: &mut R, from: usize, file_len: usize
         if fill(reader, &mut header).map_err(|error| io_error("read", &error))? < FRAME_HEADER_LEN {
             return Ok(None);
         }
-        if header[..4] != FRAME_MAGIC || header[9] != 0 || header[10] != 0 || header[11] != 0 {
+        if header[..4] != FRAME_MAGIC {
             at += 1;
             continue;
         }
@@ -429,4 +429,49 @@ fn fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
         }
     }
     Ok(filled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::crc::crc32_pair;
+    use crate::store::frame::{commit_frame, frame, preamble, KIND_COMMIT};
+    use crate::store::scan;
+    use crate::{CommitRev, StoreId};
+
+    /// A complete, checksum-valid frame whose reserved header bytes are not zero.
+    ///
+    /// The envelope is exactly what the writer would produce; only the three bytes
+    /// this format reserves are set, and the checksum is recomputed over them so the
+    /// frame is genuine evidence of a writer that this reader does not understand.
+    fn reserved_frame() -> Vec<u8> {
+        let genuine = commit_frame(CommitRev(1)).expect("a revision encodes");
+        let mut bytes = frame(KIND_COMMIT, &genuine[FRAME_HEADER_LEN..]).expect("a small body encodes");
+        bytes[9] = 1;
+        let checksum = crc32_pair(&bytes[..FRAME_HEADER_FIELDS], &bytes[FRAME_HEADER_LEN..]);
+        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// A damaged byte followed by a checksum-valid frame is damage inside the
+    /// prefix, whatever that frame's reserved bits say.
+    ///
+    /// The look-ahead that tells a torn tail from a damaged prefix only has to
+    /// answer "is there more frame-shaped data after the damage". A frame that is
+    /// checksum-valid answers yes; if the search ignores it because of a header
+    /// field this reader does not interpret, the damage is written off as a
+    /// discardable tail and the next append truncates the file past it.
+    #[test]
+    fn a_checksum_valid_frame_with_reserved_bits_is_not_a_tail() {
+        let store = StoreId::new(11);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&preamble(store));
+        bytes.push(0x7f);
+        bytes.extend_from_slice(&reserved_frame());
+
+        match scan(&bytes, store) {
+            Err(StoreError::DamagedPrefix { at }) => assert_eq!(at, PREAMBLE_LEN),
+            other => panic!("a valid frame after damage must be refused as prefix damage, got {other:?}"),
+        }
+    }
 }

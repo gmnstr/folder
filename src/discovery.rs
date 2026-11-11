@@ -11,13 +11,21 @@
 //! That is a statement about what *asking* does, not an access-control boundary.
 //! A caller holding `&Kernel` can already obtain a `BlockRef` for any live block
 //! through [`Kernel::block_ref`], and a block hit's [`Target::Block`] carries the
-//! same fields, so assembling one from a hit validates while the block is live and
-//! dies with it. Discovery grants nothing there that the kernel had not already
+//! fields a block ref needs — with one difference. Its `anchor` is the position the
+//! projection emitted the summary at, the token a reader actually saw, not the
+//! provenance anchor `Kernel::block_ref` reports. The two coincide while the
+//! summary stands at the first message the block covers and diverge as soon as a
+//! withdrawn cover moves it, so a ref assembled from a hit is honoured only while
+//! the projection still emits the summary where the hit quoted it, and meets
+//! `RefError::AnchorMoved` once it moves. A caller that needs a reference takes
+//! `Kernel::block_ref`, which always reports the provenance anchor; a hit stays a
+//! description. Discovery grants nothing there that the kernel had not already
 //! given. A message hit is different in kind: it carries no view, so a `MsgRef`
 //! fabricated from one names a view that was never recorded and fails
-//! [`RefError::UnknownView`]. The tests `a_hit_does_not_validate_as_a_capability`
-//! and `a_block_hit_is_a_description_of_a_capability_not_a_sandbox` pin both
-//! halves of that difference.
+//! [`RefError::UnknownView`]. The tests `a_hit_does_not_validate_as_a_capability`,
+//! `a_block_hit_is_a_description_of_a_capability_not_a_sandbox` and
+//! `a_block_hit_anchor_is_an_emission_slot_not_a_provenance_anchor` pin that
+//! difference, including the case where the two anchors disagree.
 //!
 //! Reads go through [`Kernel::render`], a pure function of accepted state, and
 //! through [`retrieval::block`]. They deliberately avoid `issue_view` /
@@ -130,6 +138,26 @@ pub enum Error {
     Unanchored { block: BlockId },
 }
 
+/// `render` refuses a history that diverges from the accepted binding with
+/// `ProjectionError::Bind`. Discovery already names that case `Unbound` when its
+/// own binding fence notices it, so the divergence keeps one meaning whichever
+/// layer caught it instead of surfacing as two different refusals.
+fn unbound_or_unrenderable(error: ProjectionError) -> Error {
+    match error {
+        ProjectionError::Bind(error) => Error::Unbound(error),
+        other => Error::Unrenderable(other),
+    }
+}
+
+/// The freshness counterpart of [`unbound_or_unrenderable`]: a divergence is
+/// `Unbound`, and only a genuine render failure is `Unverifiable`.
+fn freshness_of_unrenderable(error: ProjectionError) -> Freshness {
+    match error {
+        ProjectionError::Bind(error) => Freshness::Unbound(error),
+        other => Freshness::Unverifiable(other),
+    }
+}
+
 /// How a hit relates to the current projection at the moment it was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -145,7 +173,16 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Message { id: MsgId, seq: Seq },
-    Block { id: BlockId, anchor: Seq, summary_version: u32 },
+    Block {
+        id: BlockId,
+        /// The order token the projection emitted this block's summary at: the
+        /// position a reader saw. It is not the block's provenance anchor — the
+        /// number [`Kernel::block_ref`] reports — and the two diverge once a
+        /// withdrawn cover moves the summary off the first message the block covers.
+        anchor: Seq,
+        /// The block's `refolds` count when the hit was taken.
+        summary_version: u32,
+    },
 }
 
 /// Where a hit was taken from. A description, not a capability: it names no view,
@@ -364,7 +401,7 @@ pub fn search(kernel: &Kernel, history: &History, query: &Query) -> Result<Hits,
     // One rendered projection answers both scopes: what `Visible` discloses, and
     // whether the block a `BehindSummary` query names is the summary the
     // projection actually shows.
-    let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
+    let rendered = kernel.render(history).map_err(unbound_or_unrenderable)?;
     let needle = query.text.to_lowercase();
     let matches = |text: &str| text.to_lowercase().contains(&needle);
     let mut found: Vec<Found> = Vec::new();
@@ -436,7 +473,7 @@ pub fn inspect(kernel: &Kernel, history: &History, block: BlockId) -> Result<Ins
     if let BlockStatus::Retired(retirement) = &named.status {
         return Err(Error::Unavailable { block, retirement: retirement.clone() });
     }
-    let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
+    let rendered = kernel.render(history).map_err(unbound_or_unrenderable)?;
     kernel.check_binding(history).map_err(Error::Unbound)?;
     let shown = summary_slot(&rendered, block);
     // The projection emitted a position only if it shows the summary, and that
@@ -484,7 +521,7 @@ pub fn inspect(kernel: &Kernel, history: &History, block: BlockId) -> Result<Ins
 /// kernel has not re-examined; a history that still renders but no longer binds is
 /// `Unbound`. Neither refusal carries a count.
 pub fn status(kernel: &Kernel, history: &History) -> Result<StructuralStatus, Error> {
-    let rendered = kernel.render(history).map_err(Error::Unrenderable)?;
+    let rendered = kernel.render(history).map_err(unbound_or_unrenderable)?;
     kernel.check_binding(history).map_err(Error::Unbound)?;
     let state = kernel.state();
     let mut blocks = BlockCounts::default();
@@ -594,7 +631,7 @@ pub fn recheck(kernel: &Kernel, history: &History, hit: &Found) -> Freshness {
             // own verdict instead of collapsing into "not shown".
             let rendered = match kernel.render(history) {
                 Ok(rendered) => rendered,
-                Err(error) => return Freshness::Unverifiable(error),
+                Err(error) => return freshness_of_unrenderable(error),
             };
             // A block hit quotes material the kernel kept when it accepted the
             // fold, not bytes it re-read from the history. That makes it current
@@ -1163,6 +1200,48 @@ mod tests {
         // Retirement is what makes the assembly inert, and the hit says so first.
         assert_eq!(k.validate_block_ref(&assembled), Err(RefError::RetiredBlock(named)));
         assert_eq!(recheck(&k, &h, &hit), Freshness::Invalidated(Invalidation::Retired { block: named, retirement: Retirement::Unfolded }));
+    }
+
+    #[test]
+    fn a_block_hit_anchor_is_an_emission_slot_not_a_provenance_anchor() {
+        // A hit quotes where the projection emitted the summary, not where the block
+        // starts. The test above only meets the two anchors agreeing; withdrawing the
+        // first covered message's cover moves the summary slot, and the same assembly
+        // is then refused rather than silently re-pointed at the provenance anchor.
+        // This is the narrowed claim: a hit is a description whose anchor is a
+        // disclosure position, and only `Kernel::block_ref` reports provenance.
+        let (h, mut k, block) = folded();
+        let mut dispositions = carry_all(&h);
+        dispositions[0] = Disposition::retain(h.items()[0].id);
+        let view = k.issue_view(&h).expect("view");
+        // No ops: the only change is that alpha's cover is withdrawn by the retain.
+        commit(&mut k, &h, 2, view, Vec::new(), dispositions);
+
+        let hit = search(&k, &h, &Query::visible("pair of notes")).expect("search").found.remove(0);
+        let Target::Block { anchor, summary_version, .. } = hit.address.target else {
+            panic!("block hit")
+        };
+        let provenance = k.block_ref(block).expect("the block is still live");
+        assert_ne!(
+            anchor, provenance.anchor,
+            "withdrawing the first message's cover moves the summary slot off the provenance anchor"
+        );
+        assert_eq!(anchor, h.items()[1].seq, "the summary now stands at the next covered message");
+
+        let assembled = BlockRef {
+            store: hit.address.store,
+            incarnation: hit.address.incarnation,
+            epoch: hit.address.epoch,
+            block,
+            anchor,
+            summary_version,
+        };
+        assert_eq!(
+            k.validate_block_ref(&assembled),
+            Err(RefError::AnchorMoved { block, expected: anchor, found: provenance.anchor }),
+            "a ref assembled from a moved hit is refused, not re-pointed"
+        );
+        assert_eq!(k.validate_block_ref(&provenance), Ok(block), "block_ref keeps the block reachable");
     }
 
     #[test]

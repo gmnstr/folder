@@ -10,8 +10,9 @@ use std::process::ExitCode;
 
 use acp_txn::history::{History, Message};
 use acp_txn::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef, Rendered};
+use acp_txn::retrieval::{self, Depth};
 use acp_txn::rollout::{self, Built, Role};
-use acp_txn::{GroupId, MsgId, ProposalId, ViewId};
+use acp_txn::{BlockId, GroupId, MsgId, ProposalId, ViewId};
 
 struct Args {
     transcript: Option<String>,
@@ -102,7 +103,13 @@ fn run(args: &Args, text: &str) -> Result<usize, String> {
     }
     let (from, to) = match (args.from, args.to) {
         (Some(f), Some(t)) => (f, t),
-        _ => {
+        (Some(_), None) | (None, Some(_)) => {
+            // Half a range is not a smaller request, it is an under-specified one:
+            // falling back to the default range would fold a span the caller never
+            // named while reporting the range it did name.
+            return Err("--from and --to name one range and must be given together".to_string());
+        }
+        (None, None) => {
             let (start, end) = default_range(&built).map_err(|why| format!("no range selected: {why}"))?;
             (start + 1, end + 1)
         }
@@ -157,11 +164,11 @@ fn run_fold(
     let mut failures = 0;
     failures += check("surviving_refs", surviving_refs(&kernel, &history, view));
     failures += check("accounting_complete", accounting_complete(&kernel, &history));
-    failures += check("no_content_lost", no_content_lost(&history, &rendered, folded));
+    failures += check("no_content_lost", no_content_lost(&kernel, &history, &rendered, block, folded));
     failures += check("compression", compression(chars(&history), after_chars));
 
     if let Some(turn) = append {
-        failures += continuation(&mut history, &kernel, view, turn, folded);
+        failures += continuation(&mut history, &kernel, view, block, turn, folded);
     }
     Ok(failures)
 }
@@ -169,7 +176,14 @@ fn run_fold(
 /// The continuation check: append the next user turn on top of the committed
 /// state and re-render. The surviving tail must be untouched and nothing that was
 /// folded may come back as text or disappear.
-fn continuation(history: &mut History, kernel: &Kernel, view: ViewId, turn: &str, folded: &FoldCheck) -> usize {
+fn continuation(
+    history: &mut History,
+    kernel: &Kernel,
+    view: ViewId,
+    block: BlockId,
+    turn: &str,
+    folded: &FoldCheck,
+) -> usize {
     history.append(turn);
     println!("appended: chars={}", turn.chars().count());
     let after = match kernel.render(history) {
@@ -184,7 +198,7 @@ fn continuation(history: &mut History, kernel: &Kernel, view: ViewId, turn: &str
     let mut failures = 0;
     failures += check("continuation_refs", surviving_refs(kernel, history, view));
     failures += check("continuation_tail", continuation_tail(&after, turn));
-    failures += check("continuation_no_loss", no_content_lost(history, &after, folded));
+    failures += check("continuation_no_loss", no_content_lost(kernel, history, &after, block, folded));
     failures
 }
 
@@ -312,8 +326,22 @@ fn accounting_complete(kernel: &Kernel, history: &History) -> Result<(), String>
 }
 
 /// Nothing disappeared except the span the caller folded: every other message is
-/// still in the projection, verbatim.
-fn no_content_lost(history: &History, rendered: &[Rendered], folded: &FoldCheck) -> Result<(), String> {
+/// still in the projection, verbatim, and every folded original is still readable
+/// through the committed block.
+///
+/// The second half compares the retrieved originals, not the summary's claim:
+/// `covers` is the block's own assertion about what it stands for, so accepting
+/// membership in it would pass for an archive whose sources no longer hold the
+/// text. What this proves is that the folded text is retrievable verbatim from
+/// the committed block after the fold; it says nothing about whether the journal
+/// holding that block survives a crash, which is the store's own guarantee.
+fn no_content_lost(
+    kernel: &Kernel,
+    history: &History,
+    rendered: &[Rendered],
+    block: BlockId,
+    folded: &FoldCheck,
+) -> Result<(), String> {
     let covered = summarised(rendered);
     for m in history.items() {
         if folded.folded.contains(&m.id) {
@@ -323,12 +351,19 @@ fn no_content_lost(history: &History, rendered: &[Rendered], folded: &FoldCheck)
             return Err(format!("message {} vanished from the projection", m.id.0));
         }
     }
+    let archived = retrieval::block(kernel, history, block, Depth::Full)
+        .ok_or_else(|| format!("block {} is not retrievable", block.0))?;
     for (id, content) in &folded.content {
         if !covered.contains(id) {
             return Err(format!("folded message {} is not represented by any summary", id.0));
         }
         if content.is_empty() {
-            return Err(format!("folded message {} was empty", id.0));
+            // An original with no text has nothing to lose; the check is about the
+            // bytes the caller asked to fold away.
+            continue;
+        }
+        if !archived.lines.iter().any(|line| line == content) {
+            return Err(format!("folded message {} is not archived verbatim", id.0));
         }
     }
     Ok(())
@@ -413,4 +448,96 @@ fn group_complete(built: &Built, g: GroupId) -> bool {
 
 fn group_ends_before(built: &Built, g: GroupId, limit: usize) -> bool {
     built.history.items().iter().enumerate().all(|(i, m)| m.group != Some(g) || i < limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A rollout with one complete tool exchange and a closing user turn, so the
+    // default-range path has something to select: that is the path a half-specified
+    // range used to fall into.
+    fn transcript() -> &'static str {
+        concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":{"patch":"p"}}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"a long tool output that gives the fold something to compress away, repeated so the projection shrinks by more than the summary costs"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}}"#,
+            "\n",
+        )
+    }
+
+    fn args(from: Option<u64>, to: Option<u64>) -> Args {
+        Args { transcript: Some("inline".to_string()), from, to, summary: None, append: None }
+    }
+
+    #[test]
+    fn a_half_specified_range_is_refused() {
+        // Discriminates: `--from` alone used to fall into the default-range arm and
+        // fold a span the caller never named.
+        for (from, to) in [(Some(1), None), (None, Some(3))] {
+            let refused = run(&args(from, to), transcript()).expect_err("half a range is not a range");
+            assert!(refused.contains("together"), "unexpected refusal: {refused}");
+        }
+    }
+
+    /// A kernel with indices 1..=2 folded, plus the check the demo runs against it.
+    fn folded() -> (Kernel, History, BlockId, FoldCheck) {
+        let parsed = rollout::parse_rollout(transcript());
+        let built = rollout::build(&parsed.items);
+        let history = built.history.clone();
+        let mut kernel = Kernel::new(&history);
+        let view = kernel.issue_view(&history).expect("view");
+        let start = kernel.view(view).and_then(|v| v.msg_ref_at(1)).expect("start");
+        let end = kernel.view(view).and_then(|v| v.msg_ref_at(2)).expect("end");
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::FoldRange {
+                range: FoldRange { start: start.into(), end: end.into() },
+                children: Vec::new(),
+                summary: "the tool exchange".to_string(),
+                tier: 0,
+            }],
+            dispositions: layout_dispositions(&history, 1, 2),
+        };
+        let prepared = kernel.prepare(&history, def).expect("prepare");
+        let outcome = kernel.accept(&history, &prepared).expect("accept");
+        let block = match outcome {
+            acp_txn::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            other => panic!("accept did not commit: {other:?}"),
+        };
+        (kernel, history, block, fold_layout(&built, 1, 2))
+    }
+
+    #[test]
+    fn a_folded_original_that_is_not_archived_is_refused() {
+        // Discriminates: membership in `covers` is the block's own claim, so a check
+        // that trusts it passes even when the archived sources no longer hold the
+        // text. Comparing the retrieved originals is what makes the claim testable.
+        let (kernel, history, block, folded) = folded();
+        let rendered = kernel.render(&history).expect("render");
+        let mut tampered = FoldCheck { folded: folded.folded.clone(), content: folded.content.clone() };
+        assert!(!tampered.content.is_empty(), "the fold covers the tool exchange");
+        tampered.content[0].1 = "text that is nowhere in the archive".to_string();
+        let refused = no_content_lost(&kernel, &history, &rendered, block, &tampered)
+            .expect_err("an original the block does not hold must not pass");
+        assert!(refused.contains("not archived verbatim"), "unexpected refusal: {refused}");
+    }
+
+    #[test]
+    fn an_empty_original_is_not_a_loss() {
+        // Discriminates: an original with no text has nothing to lose; failing it
+        // turned a legitimate fold into a demo failure.
+        let (kernel, history, block, folded) = folded();
+        let rendered = kernel.render(&history).expect("render");
+        let mut empty = FoldCheck { folded: folded.folded.clone(), content: folded.content.clone() };
+        empty.content[0].1 = String::new();
+        assert!(no_content_lost(&kernel, &history, &rendered, block, &empty).is_ok());
+    }
 }

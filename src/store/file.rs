@@ -57,6 +57,55 @@ use super::{io_error, sync_parent_dir, FaultPoint, LatestScan, OpenError, StoreE
 /// its candidate against the committed payload.
 const COMPARE_CHUNK: usize = 64 * 1024;
 
+/// The sidecar a journal's writer lock lives on.
+///
+/// The lock is not taken on the journal file itself because compaction renames a
+/// new inode over that name: a lock held on the old inode would be a lock on a
+/// file nobody can reach, while a competitor's fresh open of the same path would
+/// lock the new one. The sidecar's name never changes, so its lock is the name's.
+fn writer_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+/// Take the journal's writer lock, or refuse.
+///
+/// The crate's durability model is one writer, one filesystem, and this is where
+/// that precondition is enforced instead of assumed. Two live handles each cache
+/// `valid_len` and append at the offset they read, so a second writer seeks to a
+/// stale position and overwrites the pair the first one already acknowledged —
+/// both then report a commit, and only one of them exists afterwards. The refusal
+/// is typed and non-blocking: a caller that loses the race learns it cannot write
+/// here, rather than being queued behind a writer it cannot see.
+fn lock_writer(path: &Path) -> Result<File, StoreError> {
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    /// `LOCK_EX`: one exclusive holder of the open file description.
+    const LOCK_EX: i32 = 2;
+    /// `LOCK_NB`: report the conflict instead of waiting for the holder to finish.
+    const LOCK_NB: i32 = 4;
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(writer_lock_path(path))
+        .map_err(|error| io_error("lock", &error))?;
+    // SAFETY: `lock` owns the descriptor for the whole call, and `flock` neither
+    // reads the file nor keeps the number: it locks the open description, which
+    // `lock` releases when it is dropped.
+    if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        return Err(StoreError::WriterBusy { path: path.to_path_buf() });
+    }
+    Ok(lock)
+}
+
 /// One commit frame: a header and the `u64` revision it makes durable.
 const COMMIT_FRAME_LEN: usize = FRAME_HEADER_LEN + 8;
 
@@ -70,6 +119,9 @@ pub struct Journal {
     path: PathBuf,
     store: StoreId,
     file: File,
+    /// The writer lock, held for as long as this handle exists. `None` only while a
+    /// compaction moves it onto the replacement handle.
+    lock: Option<File>,
     /// The end of the last complete committed pair: the only offset an append may
     /// start at. Everything after it is an uncommitted candidate and is discarded
     /// before the next append.
@@ -100,6 +152,9 @@ impl Journal {
     /// as well as the file, because a file's own sync does not promise its *name*
     /// survives a crash.
     pub fn create(path: &Path, store: StoreId) -> Result<Journal, StoreError> {
+        // The lock is taken before the preamble is written, so a second creator is
+        // refused before it can touch a file that is already being written.
+        let lock = lock_writer(path)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -112,6 +167,7 @@ impl Journal {
             path: path.to_path_buf(),
             store,
             file,
+            lock: Some(lock),
             valid_len: PREAMBLE_LEN,
             records: 0,
             last_commit_rev: None,
@@ -184,6 +240,9 @@ impl Journal {
     /// before syncing the directory — so the first append re-establishes the entry
     /// before it acknowledges anything. One sync per open, not per write.
     pub fn open_for_append(path: &Path, expected: StoreId) -> Result<Journal, StoreError> {
+        // A second writer is refused here, before the scan: the scan's positions are
+        // only trustworthy while no other handle is appending to the same file.
+        let lock = lock_writer(path)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -201,6 +260,7 @@ impl Journal {
             path: path.to_path_buf(),
             store: expected,
             file,
+            lock: Some(lock),
             valid_len: positions.valid_len,
             records: scanned.records,
             last_commit_rev: sink.last_commit_rev,
@@ -222,9 +282,11 @@ impl Journal {
         if state.store != self.store {
             return Err(StoreError::MixedStore { at: self.valid_len, expected: self.store, found: state.store });
         }
+        // Encode before touching the file: a body this format cannot describe is
+        // refused here, with the tail still in place and nothing acknowledged.
+        let payload = payload_frame(state)?;
+        let commit = commit_frame(state.commit_rev)?;
         self.discard_tail()?;
-        let payload = payload_frame(state);
-        let commit = commit_frame(state.commit_rev);
         match self.write_pair(&payload, &commit) {
             Ok(()) => {
                 self.valid_len += payload.len() + commit.len();
@@ -288,7 +350,7 @@ impl Journal {
         // checkpoint of the wrong one over the journal would replace acknowledged
         // state with state the journal never held, so the candidate is compared
         // with the bytes that are actually in the committed payload.
-        let payload = payload_frame(tip);
+        let payload = payload_frame(tip)?;
         if !self.committed_payload_is(&payload)? {
             return Err(StoreError::TipMismatch { commit_rev: tip.commit_rev });
         }
@@ -319,21 +381,35 @@ impl Journal {
             return Err(StoreError::Injected { at: FaultPoint::CompactRename });
         }
         fs::rename(&temp, &self.path).map_err(|error| io_error("rename", &error))?;
-        // The replacement is a different inode. Reopening now, before the next
-        // append, is what keeps appends landing in the file readers open.
-        let mut fresh = match Journal::open_for_append(&self.path, self.store) {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                self.poisoned = Some("compaction replaced the journal but reopening it failed");
-                return Err(error);
-            }
-        };
-        fresh.armed = std::mem::take(&mut self.armed);
-        // The rename is visible but its directory entry is not yet known to survive
-        // a crash. Nothing may be acknowledged into this name until it does, so the
-        // handle carries the obligation and the next append discharges it.
-        fresh.dir_sync_pending = true;
+        // The replacement is a different inode, so the handle is reopened before the
+        // next append — but not relocked, and not re-scanned: the lock lives on the
+        // sidecar, so carrying the same lock across the swap is what keeps a second
+        // process from opening the journal in the gap, and `verify_checkpoint` has
+        // already established that this file is exactly one payload and one commit
+        // at the tip.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|error| io_error("open", &error))?;
         let records_removed = self.records.saturating_sub(2);
+        let fresh = Journal {
+            path: self.path.clone(),
+            store: self.store,
+            file,
+            lock: self.lock.take(),
+            valid_len: bytes_after,
+            records: 2,
+            last_commit_rev: Some(tip.commit_rev),
+            tail: None,
+            poisoned: None,
+            // The rename is visible but its directory entry is not yet known to
+            // survive a crash. Nothing may be acknowledged into this name until it
+            // does, so the handle carries the obligation and the next append
+            // discharges it.
+            dir_sync_pending: true,
+            armed: std::mem::take(&mut self.armed),
+        };
         *self = fresh;
         // Failing to sync the directory is reported, not hidden. The journal holds
         // the same state either way and stays usable, but it stays gated: the next
@@ -451,7 +527,7 @@ impl Journal {
             .create_new(true)
             .open(temp)
             .map_err(|error| io_error("temp", &error))?;
-        let commit = commit_frame(tip.commit_rev);
+        let commit = commit_frame(tip.commit_rev)?;
         if self.take_fault(FaultPoint::CompactWrite) {
             // Half a payload: the temporary file is real, torn, and must never be
             // renamed over the journal.
@@ -815,8 +891,8 @@ mod tests {
 
     fn checkpoint(store: StoreId, state: &State) -> Vec<u8> {
         let mut bytes = preamble(store).to_vec();
-        bytes.extend_from_slice(&payload_frame(state));
-        bytes.extend_from_slice(&commit_frame(state.commit_rev));
+        bytes.extend_from_slice(&payload_frame(state).expect("a state encodes"));
+        bytes.extend_from_slice(&commit_frame(state.commit_rev).expect("a revision encodes"));
         bytes
     }
 
@@ -854,8 +930,8 @@ mod tests {
         assert_eq!(Journal::verify_checkpoint(&path, &tip), Err(StoreError::CompactionUnverified));
 
         let mut wrong_commit = preamble(StoreId::new(3)).to_vec();
-        wrong_commit.extend_from_slice(&payload_frame(&tip));
-        wrong_commit.extend_from_slice(&commit_frame(CommitRev(9)));
+        wrong_commit.extend_from_slice(&payload_frame(&tip).expect("a state encodes"));
+        wrong_commit.extend_from_slice(&commit_frame(CommitRev(9)).expect("a revision encodes"));
         fs::write(&path, &wrong_commit).expect("write");
         assert_eq!(Journal::verify_checkpoint(&path, &tip), Err(StoreError::CompactionUnverified));
 
@@ -883,8 +959,8 @@ mod tests {
 
         let first = state(1);
         let mut older = preamble(StoreId::new(3)).to_vec();
-        older.extend_from_slice(&payload_frame_v1(&first));
-        older.extend_from_slice(&commit_frame(first.commit_rev));
+        older.extend_from_slice(&payload_frame_v1(&first).expect("the older body encodes"));
+        older.extend_from_slice(&commit_frame(first.commit_rev).expect("a revision encodes"));
         fs::write(&path, &older).expect("write");
         assert_eq!(kinds(&older), vec![KIND_PAYLOAD, KIND_COMMIT], "the fixture is the older encoding");
 
@@ -942,5 +1018,77 @@ mod tests {
             at += crate::store::frame::FRAME_HEADER_LEN + len;
         }
         out
+    }
+
+    /// The environment variable that turns the re-invoked binary into the second
+    /// writer. The child is this same test binary, so the case needs no helper crate
+    /// and no mock: two processes, one journal, both live.
+    const SECOND_WRITER: &str = "ACP_SECOND_WRITER_JOURNAL";
+
+    #[test]
+    fn a_second_process_is_refused_the_writer_lock() {
+        // Discriminates: the only thing standing between the child and a silent
+        // overwrite is the lock on the sidecar. Without it `open_for_append` succeeds,
+        // the child caches a `valid_len` from before the parent's next append, and the
+        // two writers each seek to the position they read — one acknowledged pair is
+        // overwritten and both callers are told they committed.
+        if let Some(journal) = std::env::var_os(SECOND_WRITER) {
+            let path = PathBuf::from(journal);
+            match Journal::open_for_append(&path, StoreId::new(3)) {
+                Err(StoreError::WriterBusy { .. }) => {
+                    println!("refused: another handle holds the writer lock");
+                    return;
+                }
+                Ok(_) => panic!("a second live process opened the journal for writing"),
+                Err(other) => panic!("expected the typed refusal, got {other:?}"),
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("acp-writer-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("journal.acp");
+
+        // The first writer. Its handle stays open across the child's run, which is what
+        // makes the child's attempt a second *live* handle rather than a stale one.
+        let mut writer = Journal::create(&path, StoreId::new(3)).expect("the journal is created");
+        writer.append(&state(1)).expect("the first writer commits");
+
+        let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "store::file::tests::a_second_process_is_refused_the_writer_lock",
+                "--nocapture",
+            ])
+            .env(SECOND_WRITER, &path)
+            .output()
+            .expect("the child runs");
+        assert!(
+            child.status.success(),
+            "the second process was not refused: {}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        // The refusal left the acknowledged pair exactly as the first writer left it.
+        let scanned = Journal::read_latest(&path, StoreId::new(3)).expect("the journal reads");
+        assert_eq!(
+            scanned.state.expect("one committed state").commit_rev,
+            CommitRev(1),
+            "the refused writer must not have touched the file"
+        );
+
+        // And the lock is still the first writer's: it appends, and the append lands.
+        writer.append(&state(2)).expect("the holder keeps writing");
+        let scanned = Journal::read_latest(&path, StoreId::new(3)).expect("the journal reads");
+        assert_eq!(scanned.state.expect("one committed state").commit_rev, CommitRev(2));
+
+        // Dropping the handle releases the name, so the next process can take it.
+        drop(writer);
+        let reopened = Journal::open_for_append(&path, StoreId::new(3));
+        assert!(reopened.is_ok(), "a released lock is open to the next writer");
+        drop(reopened);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -62,6 +62,10 @@ pub enum FloorError {
     Regression { durable: RollbackSeq, candidate: RollbackSeq },
     /// A simulated failure fired at `at` (see the module docs on simulated faults).
     Injected { at: FaultPoint },
+    /// Another live handle already holds this floor's writer lock. Refused rather
+    /// than queued: the caller that queued would write a position it decided from a
+    /// read that the other writer has since moved.
+    Busy { path: PathBuf },
 }
 
 impl std::fmt::Display for FloorError {
@@ -84,20 +88,29 @@ impl std::fmt::Display for FloorError {
                 write!(f, "floor candidate {} is behind durable {}", candidate.0, durable.0)
             }
             FloorError::Injected { at } => write!(f, "simulated failure at {:?}", at),
+            FloorError::Busy { path } => {
+                write!(f, "{} is already open for writing by another handle", path.display())
+            }
         }
     }
 }
 
 impl std::error::Error for FloorError {}
 
-/// A handle to one floor record. Cheap: it holds a path and a namespace, never an
-/// open file descriptor, because the file must be replaced by rename and a handle
-/// to the old inode would keep writing to the unlinked one.
-#[derive(Clone, Debug)]
+/// A handle to one floor record. Cheap: it holds a path, a namespace and a lock
+/// file, never a descriptor on the record itself, because the record must be
+/// replaced by rename and a handle to the old inode would keep writing to the
+/// unlinked one.
+#[derive(Debug)]
 pub struct FloorFile {
     path: PathBuf,
     store: StoreId,
     armed: RefCell<Vec<FaultPoint>>,
+    /// The writer lock, taken on the first advance and held until this handle is
+    /// dropped. `None` before the first write, because a handle that only reads
+    /// needs no exclusion; `RefCell` because acquiring it is what `advance(&self)`
+    /// does and the handle is not `Sync`.
+    lock: RefCell<Option<File>>,
 }
 
 impl FloorFile {
@@ -108,7 +121,12 @@ impl FloorFile {
     /// thing it is read for. Every read and write therefore checks the namespace,
     /// and a record for another store is refused instead of adopted.
     pub fn new(path: &Path, store: StoreId) -> FloorFile {
-        FloorFile { path: path.to_path_buf(), store, armed: RefCell::new(Vec::new()) }
+        FloorFile {
+            path: path.to_path_buf(),
+            store,
+            armed: RefCell::new(Vec::new()),
+            lock: RefCell::new(None),
+        }
     }
 
     /// The durable floor, or `None` when no record exists yet.
@@ -145,7 +163,18 @@ impl FloorFile {
     /// is allowed (a retry after a crash must be able to confirm what is already
     /// there), while a lower value is refused with the durable one in the error so
     /// the caller sees what it is trying to undo.
+    ///
+    /// The read, the comparison and the replacement happen under one writer lock
+    /// taken on the first advance. Without it two live handles each read the same
+    /// durable value and each write their own successor, so the later write can be
+    /// the lower one and "never regressive" holds per handle while failing across
+    /// handles. A second handle is refused with [`FloorError::Busy`], not queued:
+    /// its comparison was made against a value the holder may already have moved.
     pub fn advance(&self, seq: RollbackSeq) -> Result<(), FloorError> {
+        let mut lock = self.lock.borrow_mut();
+        if lock.is_none() {
+            *lock = Some(lock_floor(&self.path)?);
+        }
         if let Some(durable) = self.read()? {
             if seq.0 < durable.0 {
                 return Err(FloorError::Regression { durable, candidate: seq });
@@ -156,14 +185,14 @@ impl FloorFile {
 
     /// Arm a simulated failure at `point`.
     ///
-    /// [`FaultPoint::FloorDirSync`] fires *before* the rename rather than after it.
-    /// The two halves of a directory sync — the rename becoming visible and the
-    /// rename becoming durable — cannot be separated inside one process: doing the
-    /// rename and then reporting that it did not become durable would leave
-    /// [`FloorFile::read`] returning a value the caller was just told had not
-    /// landed. The simulated fault therefore stops the update at the durability
-    /// boundary, and what it proves is the invariant the caller relies on: the
-    /// previous floor is still the one that reads back.
+    /// The two directory-related points model the two distinct failures at the
+    /// rename: [`FaultPoint::FloorRename`] stops before `std::fs::rename`, so nothing
+    /// becomes visible and the previous floor still reads back; [`FaultPoint::FloorDirSync`]
+    /// stops after the rename succeeded and before the parent directory is synced, so
+    /// this process reads the *new* floor while its durability across a power cut is
+    /// unknown. The second one is deliberately the awkward case: a caller told the
+    /// advance failed must not assume the durable value did not move, and the test in
+    /// `tests/durable.rs` records both halves of that split.
     #[doc(hidden)]
     pub fn inject(&self, point: FaultPoint) {
         self.armed.borrow_mut().push(point);
@@ -243,12 +272,19 @@ impl FloorFile {
         }
         file.sync_all().map_err(|error| io_error("sync", &error))?;
         drop(file);
-        for point in [FaultPoint::FloorRename, FaultPoint::FloorDirSync] {
-            if self.take_fault(point) {
-                return Err(FloorError::Injected { at: point });
-            }
+        // The rename fails: nothing becomes visible, the temporary file is all that
+        // is left, and the previous floor is still the one that reads back.
+        if self.take_fault(FaultPoint::FloorRename) {
+            return Err(FloorError::Injected { at: FaultPoint::FloorRename });
         }
         std::fs::rename(&temp, &self.path).map_err(|error| io_error("rename", &error))?;
+        // The rename succeeded and only the durability of the directory entry was
+        // lost. This process sees the new floor, which is the state a real power cut
+        // in this window leaves behind: the record is at the new name, and whether
+        // that name survives the cut is the filesystem's decision, not ours.
+        if self.take_fault(FaultPoint::FloorDirSync) {
+            return Err(FloorError::Injected { at: FaultPoint::FloorDirSync });
+        }
         sync_parent_dir(&self.path).map_err(|error| io_error("sync_dir", &error))?;
         Ok(())
     }
@@ -269,6 +305,42 @@ impl FloorFile {
             None => false,
         }
     }
+}
+
+/// The lock file beside the record.
+///
+/// The record itself is replaced by rename, so its inode changes and a lock taken
+/// on it would guard a file the next writer never opens. The sidecar's name never
+/// moves, so it is the name that is locked.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.to_path_buf().into_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+/// Take the one-writer lock for `path`, or refuse with [`FloorError::Busy`].
+///
+/// Non-blocking on purpose: a caller that queued here would compare its candidate
+/// against a value read before it queued, and losing that comparison silently is
+/// the same defect as having no lock at all.
+fn lock_floor(path: &Path) -> Result<File, FloorError> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path(path))
+        .map_err(|error| io_error("lock", &error))?;
+    if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        return Err(FloorError::Busy { path: path.to_path_buf() });
+    }
+    Ok(lock)
 }
 
 /// One record: magic, version, store, sequence, checksum over all of it.
@@ -322,6 +394,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dir_sync_fault_models_the_rename_that_landed() {
+        // Discriminates: the two directory points are different failures. FloorRename
+        // stops before std::fs::rename, so the old floor is still what reads back;
+        // FloorDirSync stops after it succeeded, so the new floor is visible here and
+        // only its survival across a power cut is unknown.
+        let path = scratch("dir-sync");
+        let floor = FloorFile::new(&path, StoreId::new(5));
+        floor.advance(RollbackSeq(4)).expect("write a floor");
+
+        floor.inject(FaultPoint::FloorRename);
+        assert!(matches!(
+            floor.advance(RollbackSeq(5)),
+            Err(FloorError::Injected { at: FaultPoint::FloorRename })
+        ));
+        assert_eq!(floor.read(), Ok(Some(RollbackSeq(4))), "a failed rename leaves the old floor in place");
+
+        floor.inject(FaultPoint::FloorDirSync);
+        assert!(matches!(
+            floor.advance(RollbackSeq(5)),
+            Err(FloorError::Injected { at: FaultPoint::FloorDirSync })
+        ));
+        assert_eq!(
+            floor.read(),
+            Ok(Some(RollbackSeq(5))),
+            "the rename landed, so the new floor is the one this process reads"
+        );
+        let temp = path.with_extension("tmp");
+        assert!(!temp.exists(), "the rename moved the temporary file, so nothing is left behind");
+    }
+
+    #[test]
     fn a_record_for_another_store_is_refused() {
         let path = scratch("foreign");
         let written = encode_record(StoreId::new(1), RollbackSeq(4));
@@ -331,5 +434,65 @@ mod tests {
             floor.read(),
             Err(FloorError::ForeignStore { expected: StoreId::new(2), found: StoreId::new(1) })
         );
+    }
+
+    /// The environment variable that turns the re-invoked binary into the second
+    /// writer. The child is this same test binary, so the case involves two real
+    /// processes and no mock.
+    const SECOND_WRITER: &str = "ACP_SECOND_WRITER_FLOOR";
+
+    #[test]
+    fn a_second_process_is_refused_the_floor_lock() {
+        // Discriminates: with no lock the child reads 5, writes 7 and reports success,
+        // and the holder's own advance to 6 then compares against 7 or overwrites it —
+        // the exact lost update the lock exists to prevent. The child reports through
+        // its exit status because a panic in a child process is not a panic in this
+        // one; exit 3 means "I advanced", which is the refusal failing.
+        if let Some(floor_path) = std::env::var_os(SECOND_WRITER) {
+            let floor = FloorFile::new(Path::new(&floor_path), StoreId::new(5));
+            match floor.advance(RollbackSeq(7)) {
+                Err(FloorError::Busy { .. }) => {
+                    println!("refused: another handle holds the floor lock");
+                    return;
+                }
+                Ok(()) => {
+                    println!("advanced over a live holder");
+                    std::process::exit(3);
+                }
+                Err(other) => panic!("expected the typed refusal, got {other:?}"),
+            }
+        }
+
+        let path = scratch("second-process");
+        let floor = FloorFile::new(&path, StoreId::new(5));
+        floor.advance(RollbackSeq(5)).expect("the first writer takes the lock");
+
+        let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "store::floor::tests::a_second_process_is_refused_the_floor_lock",
+                "--nocapture",
+            ])
+            .env(SECOND_WRITER, &path)
+            .output()
+            .expect("the child runs");
+        assert!(
+            child.status.success(),
+            "the second process was not refused: {}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        // The refusal left the record at the holder's value, and the holder can still
+        // move it forward from what it itself last wrote.
+        assert_eq!(floor.read(), Ok(Some(RollbackSeq(5))), "the refused writer wrote nothing");
+        floor.advance(RollbackSeq(6)).expect("the holder keeps writing");
+        assert_eq!(floor.read(), Ok(Some(RollbackSeq(6))));
+
+        // Dropping the handle releases the lock, so the next process can take it.
+        drop(floor);
+        let next = FloorFile::new(&path, StoreId::new(5));
+        next.advance(RollbackSeq(8)).expect("a released lock is open to the next writer");
+        assert_eq!(next.read(), Ok(Some(RollbackSeq(8))));
     }
 }

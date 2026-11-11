@@ -42,8 +42,20 @@ macro_rules! opaque_id {
             pub struct $name(pub u64);
 
             impl $name {
+                /// One past this id, when the space has one left. Callers that can
+                /// report a refusal use this: an identifier is a capability name, so
+                /// exhaustion must not be answered with a wrapped one.
+                pub fn checked_next(self) -> Option<$name> {
+                    self.0.checked_add(1).map($name)
+                }
+
+                /// One past this id, panicking at the end of the space.
+                ///
+                /// This does not wrap in release the way the `+ 1` did: a wrapped id
+                /// is a name the crate has already handed out, and reissuing it would
+                /// revive whatever the earlier holder was allowed to do.
                 pub fn next(self) -> $name {
-                    $name(self.0 + 1)
+                    self.checked_next().expect("identifier space exhausted")
                 }
             }
         )*

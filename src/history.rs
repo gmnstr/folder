@@ -108,7 +108,11 @@ impl History {
     }
 
     /// Append: advances the history revision; existing identities, content and
-    /// order tokens are untouched.
+    /// order tokens are untouched. The revision advances through `HistoryRev::next`,
+    /// which panics (`identifier space exhausted`) once the space is spent instead
+    /// of wrapping — a wrapped revision would name a history state this one has
+    /// already been. The panic lands after the message is in place, and nothing
+    /// catches it.
     pub fn append(&mut self, content: impl Into<String>) -> MsgId {
         self.push_item(content.into(), None)
     }
@@ -153,6 +157,11 @@ impl History {
     ///
     /// Order tokens are reassigned from the authored order, so a moved message
     /// is observably reordered even when its identity and content survive.
+    ///
+    /// Both counters advance through `Epoch::next` and `HistoryRev::next`, which
+    /// panic (`identifier space exhausted`) at the end of the space instead of
+    /// wrapping; the panic lands after the rewritten items are in place, and
+    /// nothing catches it.
     pub fn rewrite(&mut self, authored: &[Authored]) -> Result<(), HistoryError> {
         let mut seen: BTreeSet<MsgId> = BTreeSet::new();
         let mut next_id = self.next_id;

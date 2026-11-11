@@ -169,6 +169,10 @@ impl CommittedChain {
                 return Err(mismatch(at, Some(CommitRev(n)), Some(commit_rev)));
             }
         }
+        // Every state the log claims committed must be recoverable, not only the
+        // newest one: a payload that cannot be turned back into a kernel is damage
+        // inside the committed prefix, never something recovery may skip over.
+        Kernel::from_state(payload.clone()).map_err(RecoverError::InvalidState)?;
         self.last = Some(payload);
         self.next_rev = Some(commit_rev.0 + 1);
         Ok(())
@@ -313,10 +317,11 @@ impl Log {
 
 
     /// True when the torn record at `i` is the uncommitted tail rather than
-    /// damage inside the committed prefix.
+    /// damage inside the committed prefix. Only the last record can be a tail: a
+    /// torn payload with a commit decision after it was committed (the decision
+    /// proves it), so its damage must fail closed instead of falling back.
     fn torn_is_candidate(&self, i: usize) -> bool {
-        let rest = self.records.len() - i;
-        rest == 1 || (rest == 2 && matches!(self.records[i + 1].kind, Kind::Commit { .. }))
+        self.records.len() - i == 1
     }
 }
 
@@ -525,5 +530,76 @@ mod tests {
             }))
         );
         assert_eq!(host.log.last_commit_rev(), before, "the log must not move");
+    }
+
+    /// A host with two durable commits, so recovery has to walk a committed
+    /// prefix rather than a single bootstrap pair.
+    fn committed_twice() -> Host {
+        use crate::kernel::{Disposition, FoldRange, Op, ProposalDef, RangePoint};
+        use crate::ProposalId;
+
+        let mut h = History::new();
+        h.append("one".to_string());
+        h.append("two".to_string());
+        let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
+        let view = host.kernel.issue_view(&h).expect("view");
+        let (start, end) = {
+            let retained = host.kernel.view(view).expect("retained view");
+            let start: RangePoint = retained.msg_ref_at(0).expect("start").into();
+            let end: RangePoint = retained.msg_ref_at(1).expect("end").into();
+            (start, end)
+        };
+        let def = ProposalDef {
+            id: ProposalId(1),
+            base_view: view,
+            ops: vec![Op::FoldRange {
+                range: FoldRange { start, end },
+                children: Vec::new(),
+                summary: "both rows".to_string(),
+                tier: 1,
+            }],
+            dispositions: h.items().iter().map(|m| Disposition::cover(m.id, 0)).collect(),
+        };
+        let prepared = host.kernel.prepare(&h, def).expect("prepared");
+        let (_, durable) = host.accept(&prepared).expect("accepted");
+        assert_eq!(durable, Some(CommitRev(1)), "a second commit landed");
+        host
+    }
+
+    /// A torn payload with an intact commit decision beside it is damage inside
+    /// the committed prefix, not an uncommitted tail: the commit proves the state
+    /// was adopted, so falling back to the previous state would silently drop a
+    /// commit the log declared durable.
+    #[test]
+    fn a_torn_committed_payload_is_damage_not_an_uncommitted_tail() {
+        let mut log = committed_twice().log;
+        assert_eq!(log.records.len(), 4, "two payloads and two commit decisions");
+        assert!(matches!(log.records[2].kind, Kind::Payload { .. }));
+        log.records[2].torn = true;
+
+        let error = log
+            .recover()
+            .expect_err("a damaged committed payload must not fall back to the previous state");
+        assert_eq!(error, RecoverError::PayloadMismatch { at: 2, expected: None, found: None });
+    }
+
+    /// Every state the log claims committed must be recoverable, not only the
+    /// last one: an unrecoverable state inside the committed prefix means the
+    /// chain holds a commit the kernel could never have produced, and skipping
+    /// over it would restore a state behind a damaged decision.
+    #[test]
+    fn a_damaged_intermediate_committed_state_fails_recovery() {
+        let mut log = committed_twice().log;
+        match &mut log.records[0].kind {
+            Kind::Payload { state } => {
+                state.spent.remove(&state.incarnation);
+            }
+            Kind::Commit { .. } => panic!("record 0 is the bootstrap payload"),
+        }
+
+        let error = log
+            .recover()
+            .expect_err("a committed state recovery would refuse must not be skipped over");
+        assert!(matches!(error, RecoverError::InvalidState(_)), "found {error:?}");
     }
 }

@@ -305,17 +305,26 @@ pub(crate) fn preamble(store: StoreId) -> [u8; PREAMBLE_LEN] {
     buf
 }
 
+/// The length field a frame body of `body_len` bytes can declare.
+///
+/// The header spends one `u32` on the body length, so a body above `u32::MAX` has
+/// no encoding at all. This is the one place that decision is made, and it is a
+/// refusal rather than a clamp: clamping wrote a frame whose header describes a
+/// different body, which a reader can only see as damage in the tail — the writer
+/// had already acknowledged a commit it could not read back. There is no correct
+/// truncation of a frame, so a body this format cannot describe is refused before
+/// anything is written.
+pub(crate) fn length_field(body_len: usize) -> Result<u32, StoreError> {
+    u32::try_from(body_len).map_err(|_| StoreError::FrameTooLarge { len: body_len as u64 })
+}
+
 /// One frame: header, then body, checksum over both.
 ///
 /// The checksum is computed over the bytes *as written*, including the length and
 /// kind the reader will act on, so a frame whose header disagrees with its body
 /// cannot pass as intact.
-pub(crate) fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
-    // A body longer than `u32::MAX` has no encoding. Clamping the declared length
-    // is the safe direction: the header checksum covers the length field, so such a
-    // frame reads back as short-and-damaged (a tail) instead of as a well-formed
-    // frame with a wrong body.
-    let body_len = body.len().min(u32::MAX as usize) as u32;
+pub(crate) fn frame(kind: u8, body: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let body_len = length_field(body.len())?;
     let mut buf = vec![0u8; FRAME_HEADER_LEN + body.len()];
     buf[..4].copy_from_slice(&FRAME_MAGIC);
     buf[4..8].copy_from_slice(&body_len.to_le_bytes());
@@ -323,7 +332,7 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
     let crc = crc32_pair(&buf[..FRAME_HEADER_FIELDS], body);
     buf[FRAME_HEADER_FIELDS..FRAME_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
     buf[FRAME_HEADER_LEN..].copy_from_slice(body);
-    buf
+    Ok(buf)
 }
 
 /// The payload half of a commit: the entire state, in the narrowest encoding it fits.
@@ -333,7 +342,7 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
 /// stays byte-identical to what a build before decomposition would have written.
 /// Anything newer needs the second encoding, and the frame's kind is what tells a
 /// reader which body to expect.
-pub(crate) fn payload_frame(state: &State) -> Vec<u8> {
+pub(crate) fn payload_frame(state: &State) -> Result<Vec<u8>, StoreError> {
     if fits_first_encoding(state) {
         frame(KIND_PAYLOAD, &super::codec::encode_state_v1(state))
     } else {
@@ -364,7 +373,7 @@ fn fits_first_encoding(state: &State) -> bool {
 /// forces it, so a store written before decomposition can be reproduced in the
 /// shape it was actually written in even after the state has moved on.
 #[cfg(test)]
-pub(crate) fn payload_frame_v1(state: &State) -> Vec<u8> {
+pub(crate) fn payload_frame_v1(state: &State) -> Result<Vec<u8>, StoreError> {
     frame(KIND_PAYLOAD, &super::codec::encode_state_v1(state))
 }
 
@@ -373,7 +382,7 @@ pub(crate) fn payload_frame_v1(state: &State) -> Vec<u8> {
 /// It carries the revision rather than a flag because recovery has to bind a
 /// payload to a position: a payload whose own `commit_rev` disagrees with this
 /// frame is a damaged pair, not a commit.
-pub(crate) fn commit_frame(commit_rev: CommitRev) -> Vec<u8> {
+pub(crate) fn commit_frame(commit_rev: CommitRev) -> Result<Vec<u8>, StoreError> {
     frame(KIND_COMMIT, &commit_rev.0.to_le_bytes())
 }
 
@@ -391,8 +400,8 @@ mod tests {
 
     fn committed(store: StoreId, state: &State) -> Vec<u8> {
         let mut bytes = preamble(store).to_vec();
-        bytes.extend_from_slice(&payload_frame(state));
-        bytes.extend_from_slice(&commit_frame(state.commit_rev));
+        bytes.extend_from_slice(&payload_frame(state).expect("a session state encodes"));
+        bytes.extend_from_slice(&commit_frame(state.commit_rev).expect("a revision encodes"));
         bytes
     }
 
@@ -437,7 +446,7 @@ mod tests {
         // treat an interrupted append as a corrupt file.
         let state = session();
         let mut bytes = preamble(StoreId::new(1)).to_vec();
-        bytes.extend_from_slice(&payload_frame(&state));
+        bytes.extend_from_slice(&payload_frame(&state).expect("a state encodes"));
         let scanned = scan(&bytes, StoreId::new(1)).expect("a candidate scans clean");
         assert_eq!(scanned.tail, None, "a whole frame is not damage");
         assert_eq!(scanned.committed_len, PREAMBLE_LEN);
@@ -448,7 +457,7 @@ mod tests {
         );
 
         let mut committed = bytes.clone();
-        committed.extend_from_slice(&commit_frame(state.commit_rev));
+        committed.extend_from_slice(&commit_frame(state.commit_rev).expect("a revision encodes"));
         assert_eq!(scan(&committed, StoreId::new(1)).expect("intact").tail_kind(), TailKind::Clean);
     }
 
@@ -477,7 +486,7 @@ mod tests {
         // commit had never happened.
         let state = session();
         let mut bytes = committed(StoreId::new(1), &state);
-        let unknown = frame(9, b"whatever");
+        let unknown = frame(9, b"whatever").expect("a two byte body encodes");
         bytes.extend_from_slice(&unknown);
         assert_eq!(
             scan(&bytes, StoreId::new(1)),
@@ -550,7 +559,7 @@ mod tests {
         // must genuinely be that encoding, not current bytes behind an older tag,
         // because a kind-1 frame is read with the older reader.
         let state = folded();
-        let payload = payload_frame(&state);
+        let payload = payload_frame(&state).expect("a folded state encodes");
         assert_eq!(kind_of(&payload), KIND_PAYLOAD, "a plain fold is written in the first encoding");
         let body = &payload[FRAME_HEADER_LEN..];
         assert_eq!(
@@ -580,22 +589,70 @@ mod tests {
 
         let mut copied = plain.clone();
         copied.blocks.get_mut(&id).expect("the block").copied = vec![id];
-        let payload = payload_frame(&copied);
+        let payload = payload_frame(&copied).expect("a copied state encodes");
         assert_eq!(kind_of(&payload), KIND_PAYLOAD_V2, "a copy edge needs the second encoding");
         assert_eq!(decode_state(&payload[FRAME_HEADER_LEN..]).expect("the current body decodes"), copied);
 
         let mut decomposed = plain.clone();
         decomposed.blocks.get_mut(&id).expect("the block").status =
             BlockStatus::Retired(Retirement::Decomposed { into: vec![id] });
-        assert_eq!(kind_of(&payload_frame(&decomposed)), KIND_PAYLOAD_V2, "a decomposition does too");
+        assert_eq!(
+            kind_of(&payload_frame(&decomposed).expect("a decomposed state encodes")),
+            KIND_PAYLOAD_V2,
+            "a decomposition does too"
+        );
 
         let mut tombstoned = plain.clone();
         tombstoned.blocks.get_mut(&id).expect("the block").status =
             BlockStatus::Retired(Retirement::Invalidated);
         assert_eq!(
-            kind_of(&payload_frame(&tombstoned)),
+            kind_of(&payload_frame(&tombstoned).expect("a tombstoned state encodes")),
             KIND_PAYLOAD_V2,
             "invalidation is a tag the first encoding never defined"
+        );
+    }
+
+    #[test]
+    fn a_body_above_the_length_field_is_refused_not_clamped() {
+        // Discriminates: the length field is the format's only place for a body
+        // size, so a body it cannot describe has no encoding. Clamping wrote a
+        // frame whose header described a different body: the checksum then covered
+        // the clamped length, the frame read back as a damaged tail, and the writer
+        // had already reported the commit as durable. The decision is made by
+        // `length_field`, which is what `frame` calls with the body it was given.
+        assert_eq!(length_field(u32::MAX as usize), Ok(u32::MAX));
+        assert_eq!(
+            length_field(u32::MAX as usize + 1),
+            Err(StoreError::FrameTooLarge { len: u32::MAX as u64 + 1 })
+        );
+        assert_eq!(
+            frame(KIND_COMMIT, &[0u8; 8]).map(|bytes| bytes.len()),
+            Ok(FRAME_HEADER_LEN + 8),
+            "a body inside the field still encodes"
+        );
+    }
+
+    #[test]
+    fn a_declared_length_past_the_end_of_the_file_is_damage_not_a_defect() {
+        // Discriminates: the reader must not launder an impossible length into a
+        // generic corruption. A header claiming a `u32::MAX` body over a file that
+        // ends right after it is a torn write — the checksum cannot even be
+        // computed — so it is a damaged tail, and the classification must say so
+        // rather than refusing the whole journal as `CorruptFrame`.
+        let mut bytes = preamble(StoreId::new(1)).to_vec();
+        let at = bytes.len();
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        header[..4].copy_from_slice(&FRAME_MAGIC);
+        header[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        header[8] = KIND_COMMIT;
+        bytes.extend_from_slice(&header);
+
+        let scanned = scan(&bytes, StoreId::new(1)).expect("the committed prefix is intact");
+        assert_eq!(scanned.committed_len, at, "the impossible frame commits nothing");
+        assert_eq!(
+            scanned.tail_kind(),
+            TailKind::Damaged(TailDamage { at, len: FRAME_HEADER_LEN }),
+            "an over-claim is torn, not corrupt"
         );
     }
 }

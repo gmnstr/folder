@@ -50,7 +50,7 @@
 //! [nothing falls back]: StoreError
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub mod codec;
 pub mod crc;
@@ -181,6 +181,16 @@ pub enum StoreError {
     WriteRefused,
     /// A simulated failure fired at `at` (see the module docs on simulated faults).
     Injected { at: FaultPoint },
+    /// A frame body is longer than the header's `u32` length field can describe, so
+    /// the frame has no encoding. It is refused before anything is written: a
+    /// clamped header would acknowledge a commit that reads back as a damaged tail.
+    FrameTooLarge { len: u64 },
+    /// Another live handle already holds this journal's writer lock. The crate's
+    /// model is one writer, one filesystem; a second handle would append at a
+    /// `valid_len` it cached before the first one wrote, overwriting an
+    /// acknowledged pair. Refused rather than queued: the caller cannot see the
+    /// other writer and must not pretend it is alone.
+    WriterBusy { path: PathBuf },
 }
 
 impl std::fmt::Display for StoreError {
@@ -220,6 +230,12 @@ impl std::fmt::Display for StoreError {
             }
             StoreError::WriteRefused => write!(f, "journal is poisoned and refuses further writes"),
             StoreError::Injected { at } => write!(f, "simulated failure at {:?}", at),
+            StoreError::FrameTooLarge { len } => {
+                write!(f, "a {} byte body has no frame encoding", len)
+            }
+            StoreError::WriterBusy { path } => {
+                write!(f, "{} is already open for writing by another handle", path.display())
+            }
         }
     }
 }

@@ -340,6 +340,11 @@ impl Kernel {
         if history.epoch() != self.state.epoch {
             return Err(ProjectionError::StaleEpoch { expected: self.state.epoch, found: history.epoch() });
         }
+        // The epoch is only the coarse gate: within one epoch a host can still
+        // hand back a history whose bound prefix changed behind its ids. Projecting
+        // that would print bytes the kernel never accepted, so the binding is
+        // checked here too, and a divergence is refused rather than repaired.
+        self.check_binding(history).map_err(ProjectionError::Bind)?;
         self.check_accounting_state()?;
         let mut walk = RenderWalk::new(self)?;
         let mut order: Vec<&Message> = history.items().iter().collect();

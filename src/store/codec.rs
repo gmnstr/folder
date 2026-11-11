@@ -385,9 +385,19 @@ pub(crate) fn write_list<T>(writer: &mut Writer, items: &[T], write: WriteFn<T>)
     }
 }
 
+/// The most rows any collection reserves before its first row is decoded.
+///
+/// A count is an untrusted claim: `Reader::count` can only refuse a claim larger
+/// than the bytes behind it, and one decoded row occupies far more memory than
+/// the bytes that encode it. Reserving the claim would spend the claimant's
+/// number; the reservation is capped here and the vector grows as rows are
+/// actually decoded, so the memory a decode spends is bounded by the bytes it
+/// reads rather than by the number they promise.
+const PREALLOC: usize = 1024;
+
 pub(crate) fn read_list<T>(reader: &mut Reader<'_>, read: ReadFn<T>) -> Result<Vec<T>, CodecError> {
     let count = reader.count()?;
-    let mut items = Vec::with_capacity(count);
+    let mut items = Vec::with_capacity(count.min(PREALLOC));
     for _ in 0..count {
         items.push(read(&mut *reader)?);
     }
@@ -1306,5 +1316,98 @@ mod tests {
         let bytes = writer.into_bytes();
         let mut reader = Reader::new(&bytes);
         assert_eq!(read_incarnation_set(&mut reader), Err(CodecError::NonCanonicalOrder { at: 1 }));
+    }
+
+    #[test]
+    fn a_count_cannot_reserve_an_item_slot_per_claimed_row() {
+        // Discriminates: a declared count is bounded only by the bytes left in the
+        // body, while one decoded row costs far more memory than the bytes that
+        // encode it. Reserving the claim up front spends the claimant's number
+        // instead of the data's, so a body that decodes a handful of rows can
+        // still make the decoder ask for one slot per row it merely promised. The
+        // reservation must be capped and the rows discovered as they decode.
+        let claimed: usize = 1_000_000;
+        let mut body = Vec::with_capacity(4 + claimed);
+        body.extend_from_slice(&(claimed as u32).to_le_bytes());
+        // The filler makes the first row refuse itself (its text length cannot be
+        // satisfied), so the only difference between the two behaviours is the
+        // reservation made from the claim alone.
+        body.resize(4 + claimed, 0xffu8);
+        let mut reader = Reader::new(&body);
+        let (result, peak) = super::allocation::peak_of(|| read_list(&mut reader, read_message));
+        assert!(result.is_err(), "a body with no rows behind its count cannot decode");
+        assert!(
+            peak < 1 << 20,
+            "decoding a {claimed} row claim reserved {peak} bytes before its rows were read"
+        );
+    }
+}
+
+/// A thread-local allocation counter, so a test can say what a decode spent before
+/// it failed.
+///
+/// `tests/tail_memory.rs` measures the same thing across a whole process. A unit
+/// test cannot: the library test binary runs its tests on parallel threads, and a
+/// process-wide peak would be polluted by its neighbours. These counters are
+/// thread-local, so an allocation made by another test's thread stays invisible.
+#[cfg(test)]
+mod allocation {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Counting;
+
+    // SAFETY: every method forwards to `System`, so the allocator contract is
+    // exactly `System`'s.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`.
+            let pointer = unsafe { System.alloc(layout) };
+            if !pointer.is_null() {
+                add(layout.size());
+            }
+            pointer
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            // SAFETY: the caller upholds `GlobalAlloc::dealloc`.
+            unsafe { System.dealloc(pointer, layout) };
+            release(layout.size());
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn add(bytes: usize) {
+        // `try_with` fails once a thread's storage is destroyed, which only happens
+        // after the test that owns the counters has finished.
+        let _ = LIVE.try_with(|live| {
+            let now = live.get().saturating_add(bytes);
+            live.set(now);
+            let _ = PEAK.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
+    }
+
+    fn release(bytes: usize) {
+        let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(bytes)));
+    }
+
+    /// Run `body` and report the most bytes this thread held live at once above
+    /// what it already held when the call started.
+    pub(super) fn peak_of<T>(body: impl FnOnce() -> T) -> (T, usize) {
+        let start = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(start));
+        let value = body();
+        (value, PEAK.with(Cell::get).saturating_sub(start))
     }
 }
