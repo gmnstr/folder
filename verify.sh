@@ -25,6 +25,12 @@
 #   VERIFY_CT       LXC id to run inside              (default 104)
 #   VERIFY_SSH_KEY  identity file                     (default the vault key)
 #   VERIFY_OC2      path to the acp-oc2 checkout      (default ../acp-oc2)
+#   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900)
+#
+# An OC2 check that exceeds CHECK_BUDGET_S is reported as `FAIL <name>: the check
+# did not finish within ...; this is a hang, not a verdict`. The bound is applied
+# from outside the check because a check whose own event loop has stopped cannot
+# time itself out: without it a hung check stalls the whole gate silently.
 #
 # A dirty working tree is verified as it stands but is never announced as the
 # commit's evidence: the run names the uncommitted paths it packed and its last
@@ -329,15 +335,25 @@ SH
   # Fail fast: the loop stops at the first check that exits non-zero and prints
   # that check's own output, instead of running them all and reporting a count at
   # the end.
-  in_ct "$STAGE" "$OC2_NAME" "${CHECKS[@]}" <<'SH' || die "oc2 checks"
-stage="$1"; sibling="$2"
+  in_ct "$STAGE" "$OC2_NAME" "${CHECK_BUDGET_S:-900}" "${CHECKS[@]}" <<'SH' || die "oc2 checks"
+stage="$1"; sibling="$2"; budget="$3"
 cd "$stage/$sibling" || exit 1
-shift 2
+shift 3
 for f in "$@"; do
-  if bun "checks/$f.ts" > "$stage/check-$f.log" 2>&1; then
+  # A check that never returns is not a verdict: it is a gate that cannot say
+  # anything. The bound is external to the check on purpose — a check whose own
+  # event loop has stopped cannot time itself out, so the watchdog has to be the
+  # process that spawns it. Exceeding the bound fails by name with the log tail,
+  # the same shape as any other failure, and says how long it waited.
+  if timeout -k 10 "$budget" bun "checks/$f.ts" > "$stage/check-$f.log" 2>&1; then
     echo "ok   $f"
   else
-    echo "FAIL $f" >&2
+    status=$?
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+      echo "FAIL $f: the check did not finish within ${budget}s (status $status); this is a hang, not a verdict" >&2
+    else
+      echo "FAIL $f" >&2
+    fi
     tail -30 "$stage/check-$f.log" >&2
     exit 1
   fi
