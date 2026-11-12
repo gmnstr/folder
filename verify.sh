@@ -27,10 +27,10 @@
 #   VERIFY_OC2      path to the acp-oc2 checkout      (default ../acp-oc2)
 #   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900)
 #
-# An OC2 check that exceeds CHECK_BUDGET_S is reported as `FAIL <name>: the check
-# did not finish within ...; this is a hang, not a verdict`. The bound is applied
-# from outside the check because a check whose own event loop has stopped cannot
-# time itself out: without it a hung check stalls the whole gate silently.
+# What an OC2 check's status means, never a verdict: 124 the bound expired (a hang),
+# 137 SIGKILL by the bound's -k escalation or an outside kill, 125/126/127 the bound
+# or interpreter could not run it, anything else the check's own failure. A daemon
+# outside the process group survives it, so the host must be exclusive before a run (R54).
 #
 # A dirty working tree is verified as it stands but is never announced as the
 # commit's evidence: the run names the uncommitted paths it packed and its last
@@ -72,6 +72,14 @@ START=$(date +%s)
 say() { printf '\n== %s\n' "$*"; }
 ok()  { printf 'ok   %s\n' "$*"; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
+
+# The budget is validated here, before any work: a malformed value would otherwise
+# reach the container and come back as a timing-tool failure that reads like the
+# check's own. Unset or empty means the default, 900.
+CHECK_BUDGET_S="${CHECK_BUDGET_S:-900}"
+case "$CHECK_BUDGET_S" in
+  *[!0-9]* | 0) die "CHECK_BUDGET_S is not a positive integer: $CHECK_BUDGET_S" ;;
+esac
 
 # Run a script (stdin, quoted heredoc) inside the container. Every argument is
 # passed as one positional argument (`%q`, so a list of check names arrives as a
@@ -335,10 +343,49 @@ SH
   # Fail fast: the loop stops at the first check that exits non-zero and prints
   # that check's own output, instead of running them all and reporting a count at
   # the end.
-  in_ct "$STAGE" "$OC2_NAME" "${CHECK_BUDGET_S:-900}" "${CHECKS[@]}" <<'SH' || die "oc2 checks"
+  in_ct "$STAGE" "$OC2_NAME" "$CHECK_BUDGET_S" "${CHECKS[@]}" <<'SH' || die "oc2 checks"
 stage="$1"; sibling="$2"; budget="$3"
 cd "$stage/$sibling" || exit 1
 shift 3
+# Two probes before the first check, through the same `timeout -k` form the loop
+# uses. A bound that cannot work here — no timeout, a wrapper that always succeeds,
+# a clock that never expires — would otherwise turn every hang into a false `ok`,
+# so the child first proves the bound passes an immediate command and expires a
+# slow one; either answer is about this host's timing tool, not about a helper.
+probe=0
+timeout -k 1 5 true || probe=$?
+if [ "$probe" -ne 0 ]; then
+  echo "FAIL bound: the wall-clock bound does not work on this host (probe returned $probe); no check verdict from this run is a verdict" >&2
+  exit 1
+fi
+probe=0
+timeout -k 1 1 sleep 5 || probe=$?
+if [ "$probe" -ne 124 ]; then
+  echo "FAIL bound: the wall-clock bound does not work on this host (probe returned $probe); no check verdict from this run is a verdict" >&2
+  exit 1
+fi
+# A check that starts a daemon and exits leaves it running: the bound ends the
+# check's process group, not a process that left it. This is a warning and never a
+# failure — an unrelated process may carry the name — but while one is alive a later
+# run on this host says something about what was already running, not about the code.
+# It prints on both endings: the daemon a failed check leaves behind is the one most
+# likely to spoil the next run.
+leftover_note() {
+  if command -v pgrep >/dev/null 2>&1; then
+    leftover=$(pgrep -x acp-oc2d 2>/dev/null || true)
+  else
+    leftover=
+  fi
+  if [ -n "$leftover" ]; then
+    count=0
+    pids=
+    for pid in $leftover; do
+      count=$((count + 1))
+      pids="${pids:+$pids }$pid"
+    done
+    echo "note: $count acp-oc2d process(es) still alive after the checks: $pids — a later run on this host is not evidence until they are gone"
+  fi
+}
 for f in "$@"; do
   # A check that never returns is not a verdict: it is a gate that cannot say
   # anything. The bound is external to the check on purpose — a check whose own
@@ -349,15 +396,26 @@ for f in "$@"; do
     echo "ok   $f"
   else
     status=$?
-    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-      echo "FAIL $f: the check did not finish within ${budget}s (status $status); this is a hang, not a verdict" >&2
-    else
-      echo "FAIL $f" >&2
-    fi
+    case "$status" in
+      124)
+        echo "FAIL $f: the check did not finish within ${budget}s (status 124: the bound expired); this is a hang, not a verdict" >&2
+        ;;
+      137)
+        echo "FAIL $f: the check's process was killed with SIGKILL after ${budget}s (status 137: the bound's own escalation or an external kill); no verdict was produced" >&2
+        ;;
+      125 | 126 | 127)
+        echo "FAIL $f: the bound could not run the check (status $status: the timing tool or the interpreter refused the invocation); this is not the check's verdict" >&2
+        ;;
+      *)
+        echo "FAIL $f" >&2
+        ;;
+    esac
     tail -30 "$stage/check-$f.log" >&2
+    leftover_note
     exit 1
   fi
 done
+leftover_note
 SH
 fi
 
