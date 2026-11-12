@@ -25,12 +25,19 @@
 #   VERIFY_CT       LXC id to run inside              (default 104)
 #   VERIFY_SSH_KEY  identity file                     (default the vault key)
 #   VERIFY_OC2      path to the acp-oc2 checkout      (default ../acp-oc2)
-#   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900)
+#   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900, floor 5)
+#   ACP_ALLOW_BUSY_HOST=1  run the OC2 checks although an acp-oc2d is already
+#                   alive: diagnostic only, never evidence
 #
-# What an OC2 check's status means, never a verdict: 124 the bound expired (a hang),
-# 137 SIGKILL by the bound's -k escalation or an outside kill, 125/126/127 the bound
-# or interpreter could not run it, anything else the check's own failure. A daemon
-# outside the process group survives it, so the host must be exclusive before a run (R54).
+# What an OC2 check's status means, never a verdict: 124 the bound expired (a hang —
+# if many checks report 124, the budget is the suspect before the checks are);
+# 125/126/127 the bound or interpreter could not run it; 137 the check or the bound
+# was killed with SIGKILL from outside this script, because GNU timeout's own expiry,
+# including its `-k` escalation, exits 124; any other status >= 128 the check died
+# from that signal; anything else the check's own failure. A daemon outside the
+# process group survives the bound, so the OC2 step probes for acp-oc2d before its
+# first check and again after its last: a daemon already alive, a probe that cannot
+# answer, or a survivor fails the run (R54).
 #
 # A dirty working tree is verified as it stands but is never announced as the
 # commit's evidence: the run names the uncommitted paths it packed and its last
@@ -54,12 +61,15 @@ OC2_NAME="$(basename "$OC2")"
 RUN_OC2=0
 KEEP=0
 EVIDENCE=0
+# Set when the OC2 body reports that it accepted a non-exclusive host (its exit
+# status 3): the ending then prints a diagnostic line, never an evidence claim.
+HOST_DIRTY=0
 for arg in "$@"; do
   case "$arg" in
     --oc2) RUN_OC2=1 ;;
     --keep) KEEP=1 ;;
     --evidence) EVIDENCE=1 ;;
-    -h|--help) sed -n '2,35p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,50p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "verify.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -80,16 +90,24 @@ CHECK_BUDGET_S="${CHECK_BUDGET_S:-900}"
 case "$CHECK_BUDGET_S" in
   *[!0-9]* | 0) die "CHECK_BUDGET_S is not a positive integer: $CHECK_BUDGET_S" ;;
 esac
+# A budget that expires a healthy check reports a hang that did not happen, so it is
+# refused before the first step: the OC2 checks spawn processes and are not
+# sub-second work, and 5 s is the floor at which a pass still means a pass.
+if [ "$CHECK_BUDGET_S" -lt 5 ]; then
+  die "CHECK_BUDGET_S is below the 5 s floor: $CHECK_BUDGET_S — a budget that expires healthy checks is a budget defect, not a hang"
+fi
 
 # Run a script (stdin, quoted heredoc) inside the container. Every argument is
 # passed as one positional argument (`%q`, so a list of check names arrives as a
 # list and not as one argument), so nothing in the script body is expanded twice:
-# no quoting layer can mangle a grep pattern.
+# no quoting layer can mangle a grep pattern. The two opt-in flags are the only
+# environment the body reads from outside: the daemon probe and the check loop
+# both run inside the container, where the daemons they judge live.
 in_ct() {
   local args
   args=$(printf ' %q' "$@")
   ssh "${SSH_OPTS[@]}" "$REMOTE" \
-    "pct exec $CT -- env HOME=/root PATH=/opt/anprc-tc/elan/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=/opt/anprc-tc/elan${ACP_OC2_ALLOW_DIRTY:+ ACP_OC2_ALLOW_DIRTY=$ACP_OC2_ALLOW_DIRTY} /bin/sh -s --$args"
+    "pct exec $CT -- env HOME=/root PATH=/opt/anprc-tc/elan/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=/opt/anprc-tc/elan${ACP_OC2_ALLOW_DIRTY:+ ACP_OC2_ALLOW_DIRTY=$ACP_OC2_ALLOW_DIRTY}${ACP_ALLOW_BUSY_HOST:+ ACP_ALLOW_BUSY_HOST=$ACP_ALLOW_BUSY_HOST} /bin/sh -s --$args"
 }
 
 cleanup() {
@@ -161,6 +179,14 @@ in_ct "$STAGE" "$NAME" <<'SH' || die "lake build"
 cd "$1/$2/docs/evidence/acp-formal-2026-11-03" || exit 1
 if ! lake build > "$1/lake-build.log" 2>&1; then
   tail -40 "$1/lake-build.log" >&2
+  exit 1
+fi
+# Exit 0 is the tool's claim, not the build's result: only a completion line makes
+# this step a verified build, so an empty or silent log fails here instead of
+# printing `ok` over nothing.
+if ! grep -qE 'Build completed successfully' "$1/lake-build.log"; then
+  echo "lake build: no 'Build completed successfully' line in $1/lake-build.log although lake exited 0; the step is not verified by empty output" >&2
+  tail -20 "$1/lake-build.log" >&2
   exit 1
 fi
 grep -E 'Build completed successfully' "$1/lake-build.log" | tail -1
@@ -310,6 +336,13 @@ if ! RUSTFLAGS="-Dwarnings" cargo test --offline > "$1/cargo-test.log" 2>&1; the
   tail -40 "$1/cargo-test.log" >&2
   exit 1
 fi
+# As with the Lean build: a zero exit with no `test result` line means nothing ran
+# that this step can report, so an empty result set is a failure, not `ok`.
+if ! grep -qE '^test result' "$1/cargo-test.log"; then
+  echo "cargo test: no 'test result' line in $1/cargo-test.log although cargo exited 0; the step is not verified by empty output" >&2
+  tail -20 "$1/cargo-test.log" >&2
+  exit 1
+fi
 grep -E '^test result' "$1/cargo-test.log"
 SH
 
@@ -342,11 +375,66 @@ SH
   STEP=$((STEP + 1))
   # Fail fast: the loop stops at the first check that exits non-zero and prints
   # that check's own output, instead of running them all and reporting a count at
-  # the end.
-  in_ct "$STAGE" "$OC2_NAME" "$CHECK_BUDGET_S" "${CHECKS[@]}" <<'SH' || die "oc2 checks"
+  # the end. Status 3 is the one exception: the body ran every check and passed
+  # them, but declared the host non-exclusive, so the run is diagnostic and the
+  # ending line must say that instead of claiming evidence.
+  oc2_status=0
+  in_ct "$STAGE" "$OC2_NAME" "$CHECK_BUDGET_S" "${CHECKS[@]}" <<'SH' || oc2_status=$?
 stage="$1"; sibling="$2"; budget="$3"
 cd "$stage/$sibling" || exit 1
 shift 3
+# Set when this run accepted a non-exclusive host, so the ending can say so; it
+# leaves the body as exit status 3, because the ending line is the parent's.
+host_dirty=0
+# `acp-oc2d` is the product's binary name in this workspace, so the probe is
+# name-exact on purpose: it asks about the one daemon a check here leaves behind.
+# A probe that cannot answer is a bound failure, never a pass — its silence is
+# trusted only when pgrep really said "no match" (status 1). Returns the pids on
+# one line, nothing when there are none, and 2 after explaining why on stderr.
+probe_daemons() {
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "FAIL bound: pgrep is not available on this host (status 127: command not found), so the acp-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
+    return 2
+  fi
+  found=$(pgrep -x acp-oc2d 2>/dev/null)
+  status=$?
+  case "$status" in
+    0) printf '%s\n' "$found" ;;
+    1) : ;;
+    *)
+      echo "FAIL bound: pgrep -x acp-oc2d exited $status instead of 0 (match) or 1 (no match), so the acp-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
+      return 2
+      ;;
+  esac
+  return 0
+}
+# Count and list come from one probe result, so a message's "N" and its pids
+# always describe the same observation.
+count_pids() {
+  count=0
+  pids=
+  for pid in $1; do
+    count=$((count + 1))
+    pids="${pids:+$pids }$pid"
+  done
+}
+# Pre-flight, before the first check: a daemon already alive here was started by
+# something else, so a check this run makes would observe it and no verdict from
+# that check would be its own. ACP_ALLOW_BUSY_HOST=1 is the named downgrade to a
+# diagnostic run; there is no silent one.
+if ! alive=$(probe_daemons); then
+  exit 1
+fi
+if [ -n "$alive" ]; then
+  count_pids "$alive"
+  if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
+    host_dirty=1
+    echo "host-dirty: $count acp-oc2d process(es) were already alive before this run (pids: $pids) — ACP_ALLOW_BUSY_HOST=1, so this run is diagnostic, not evidence"
+  else
+    echo "FAIL bound: $count acp-oc2d process(es) are already alive before this run (pids: $pids): a check would observe a daemon this run did not start, so no check verdict from it is a verdict" >&2
+    exit 1
+  fi
+fi
 # Two probes before the first check, through the same `timeout -k` form the loop
 # uses. A bound that cannot work here — no timeout, a wrapper that always succeeds,
 # a clock that never expires — would otherwise turn every hang into a false `ok`,
@@ -365,26 +453,35 @@ if [ "$probe" -ne 124 ]; then
   exit 1
 fi
 # A check that starts a daemon and exits leaves it running: the bound ends the
-# check's process group, not a process that left it. This is a warning and never a
-# failure — an unrelated process may carry the name — but while one is alive a later
-# run on this host says something about what was already running, not about the code.
-# It prints on both endings: the daemon a failed check leaves behind is the one most
-# likely to spoil the next run.
-leftover_note() {
-  if command -v pgrep >/dev/null 2>&1; then
-    leftover=$(pgrep -x acp-oc2d 2>/dev/null || true)
-  else
-    leftover=
+# check's process group, not a process that left it. The note now fails the run
+# instead of annotating it — while a survivor is alive the next run on this host
+# observes it, so this run's verdicts are not evidence until the host is cleared.
+# The 2 s grace is for a daemon already exiting; a live one is caught again by
+# the re-probe, so grace cannot hide a survivor.
+leftover_fail() {
+  if ! leftover=$(probe_daemons); then
+    exit 1
   fi
-  if [ -n "$leftover" ]; then
-    count=0
-    pids=
-    for pid in $leftover; do
-      count=$((count + 1))
-      pids="${pids:+$pids }$pid"
-    done
-    echo "note: $count acp-oc2d process(es) still alive after the checks: $pids — a later run on this host is not evidence until they are gone"
+  if [ -z "$leftover" ]; then
+    return 0
   fi
+  sleep 2
+  if ! leftover=$(probe_daemons); then
+    exit 1
+  fi
+  if [ -z "$leftover" ]; then
+    return 0
+  fi
+  count_pids "$leftover"
+  echo "note: $count acp-oc2d process(es) still alive after the checks: $pids — a later run on this host is not evidence until they are gone"
+  # A run that already declared itself diagnostic has no evidence to withdraw, and
+  # the survivor may be the daemon the operator accepted as pre-existing: the note
+  # stays informative and the exit status is unchanged.
+  if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
+    return 0
+  fi
+  echo "FAIL bound: $count acp-oc2d process(es) survived the checks (pids: $pids): this run's verdicts are not evidence until the host is cleared" >&2
+  exit 1
 }
 for f in "$@"; do
   # A check that never returns is not a verdict: it is a gate that cannot say
@@ -398,25 +495,41 @@ for f in "$@"; do
     status=$?
     case "$status" in
       124)
-        echo "FAIL $f: the check did not finish within ${budget}s (status 124: the bound expired); this is a hang, not a verdict" >&2
+        echo "FAIL $f: the check did not finish within ${budget}s (status 124: the bound expired); this is a hang, not a verdict — if many checks report 124, the budget is the suspect before the checks are" >&2
         ;;
       137)
-        echo "FAIL $f: the check's process was killed with SIGKILL after ${budget}s (status 137: the bound's own escalation or an external kill); no verdict was produced" >&2
+        echo "FAIL $f: the check or the bound was killed with SIGKILL from outside this script (status 137: the bound's own expiry, including its -k escalation, exits 124, so this was no expiry of this bound); no verdict was produced" >&2
         ;;
       125 | 126 | 127)
         echo "FAIL $f: the bound could not run the check (status $status: the timing tool or the interpreter refused the invocation); this is not the check's verdict" >&2
         ;;
       *)
-        echo "FAIL $f" >&2
+        if [ "$status" -ge 128 ]; then
+          echo "FAIL $f: the check died from signal $((status - 128)) (status $status: 128 + the signal, a death by signal and not an exit); this is not the check's own verdict" >&2
+        else
+          echo "FAIL $f" >&2
+        fi
         ;;
     esac
     tail -30 "$stage/check-$f.log" >&2
-    leftover_note
+    leftover_fail
     exit 1
   fi
 done
-leftover_note
+leftover_fail
+# The diagnostic state crosses the heredoc boundary as the exit status: the ending
+# line is the parent's, so a non-exclusive host must not end in the same `evidence:`
+# claim a clean exclusive run makes. Everything else that failed already exited
+# non-zero above, so 0 here means every step this body ran passed.
+if [ "$host_dirty" -eq 1 ]; then
+  exit 3
+fi
 SH
+  if [ "$oc2_status" -eq 3 ]; then
+    HOST_DIRTY=1
+  elif [ "$oc2_status" -ne 0 ]; then
+    die "oc2 checks"
+  fi
 fi
 
 # ---------------------------------------------------------------- done
@@ -429,7 +542,14 @@ if [ "$TOTAL_DIRTY" -gt 0 ]; then
     "$TOTAL_DIRTY" "$HEAD_REV" >&2
   printf 'commit and run ./verify.sh --evidence to state it as evidence\n' >&2
 else
-  if [ "$EVIDENCE" -eq 1 ]; then
+  if [ "$HOST_DIRTY" -eq 1 ]; then
+    # A non-exclusive host cannot produce evidence, whatever --evidence said: a
+    # check may have observed a daemon this run did not start. The ending names the
+    # run for what it is instead of making the promise --evidence makes.
+    printf '\ndiagnostic: %d steps passed in %ds at acp-rust %s' "$STEP" "$ELAPSED" "$HEAD_REV"
+    if [ "$RUN_OC2" -eq 1 ]; then printf ' / acp-oc2 %s' "$OC2_REV"; fi
+    printf ' (the host was not exclusive; this run is not evidence)\n'
+  elif [ "$EVIDENCE" -eq 1 ]; then
     printf '\nevidence: %d steps passed in %ds at acp-rust %s clean' "$STEP" "$ELAPSED" "$HEAD_REV"
     if [ "$RUN_OC2" -eq 1 ]; then printf ' / acp-oc2 %s clean' "$OC2_REV"; fi
     printf '\n'
