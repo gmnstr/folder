@@ -1009,6 +1009,17 @@ impl Kernel {
         Ok(id)
     }
 
+    /// Release one presentation view before its lease expires.
+    ///
+    /// A view is serialized with every durable payload, so a host that cites a view
+    /// only for the operation that issued it can return it immediately instead of
+    /// waiting for the oldest-lease eviction. The id is burned, never reused; a
+    /// reference that still cites it is refused with [`RefError::UnknownView`].
+    pub fn drop_view(&mut self, id: ViewId) {
+        self.state.views.remove(&id);
+        self.state.rendered.remove(&id);
+    }
+
     /// Drop the oldest presentation views so at most [`MAX_RETAINED_VIEWS`] remain,
     /// counting named and rendered views together.
     ///
@@ -2934,6 +2945,22 @@ mod tests {
         assert!(k.view(ids[0]).is_none(), "the oldest lease expires");
         assert!(k.view(ids[1]).is_some(), "the new oldest lease is kept");
         assert!(k.view(extra).is_some(), "the newest lease is kept");
+    }
+
+    /// A host may release a view as soon as the operation that cited it is done;
+    /// the id is burned and the durable payload stops carrying it.
+    #[test]
+    fn a_dropped_view_is_refused_and_not_encoded() {
+        let h = history_of(&["one", "two", "three"]);
+        let mut k = Kernel::new(&h);
+        let dropped = k.issue_view(&h).expect("a named view is issued");
+        assert!(k.view(dropped).is_some());
+        k.drop_view(dropped);
+        assert!(k.view(dropped).is_none(), "the dropped view is gone");
+        assert_eq!(k.state().views.len(), 0);
+        let decoded = decode_state(&encode_state(k.state())).expect("the state encodes");
+        assert_eq!(decoded.views.len(), 0);
+        assert!(Kernel::from_state(decoded).is_ok());
     }
 
     /// A state written before the cap existed can hold more presentations than a live
