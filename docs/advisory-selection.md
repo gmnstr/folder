@@ -238,7 +238,7 @@ Four things are true at once here, and they are easy to conflate:
    of an omitted message, because the omission moves no fence: the epoch stays, the history
    revision stays, and a plain cover over dropped material is not an overlap. Nothing below
    the policy refuses it
-   (`the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again`); the advisory
+   (`the_kernel_accepts_what_the_advisory_selector_must_refuse`); the advisory
    API's promise is that it never hands out such a plan, not that the kernel would refuse
    one.
 4. **A kernel revision alone is not staleness.** An independent commit may land between
@@ -266,7 +266,7 @@ because the selection snapshots the accounting *now* and finds the omission alre
 there. `a_view_issued_before_an_omission_does_not_still_hold_it` pins the refusal and stops
 there, because that is the selector's job. What the kernel does with the plan the refusal
 prevents is characterised separately, in
-`the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again`: today it accepts it —
+`the_kernel_accepts_what_the_advisory_selector_must_refuse`: it accepts it —
 an omission leaves no cover, so a plain cover over it is not an overlap — which is exactly why
 the refusal has to happen in `select`. That second test records current kernel behaviour, not a
 target for it; if the kernel ever refuses such a plan, that is the test that changes and the

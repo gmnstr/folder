@@ -107,11 +107,22 @@ fn damage(path: &Path, body_len: usize) {
     header[..4].copy_from_slice(&FRAME_MAGIC);
     header[4..8].copy_from_slice(&(body_len as u32).to_le_bytes());
     header[8] = KIND_PAYLOAD;
-    // The checksum field is left zero, so the body cannot match it unless the
-    // checksum of this exact pair happens to be zero — it is not.
+    // The checksum field is left zero, and this asserts the claim that makes the
+    // zero a mismatch rather than an accident of the pairing: the scanner's
+    // checksum for this exact header prefix and body is not zero. The header bytes
+    // before the checksum are the prefix `crc32_pair` is fed, so the assertion
+    // below is the same computation the scan performs.
+    let mut prefix = [0u8; FRAME_HEADER_LEN - 4];
+    prefix.copy_from_slice(&header[..FRAME_HEADER_LEN - 4]);
+    let body = vec![0xA5u8; body_len];
+    assert_ne!(
+        acp_txn::store::crc::crc32_pair(&prefix, &body),
+        0,
+        "a zeroed checksum field must mismatch this header/body pair"
+    );
     let mut file = OpenOptions::new().append(true).open(path).expect("open for damage");
     file.write_all(&header).expect("header");
-    file.write_all(&vec![0xA5u8; body_len]).expect("body");
+    file.write_all(&body).expect("body");
     file.sync_all().expect("sync damage");
 }
 

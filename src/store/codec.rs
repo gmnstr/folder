@@ -230,8 +230,13 @@ impl Writer {
     }
 
     /// A collection length. The format bounds one field to [`u32::MAX`] items; a
-    /// larger state cannot exist within `usize` on a 32-bit target and is not
-    /// representable in this format at all.
+    /// 32-bit `usize` cannot exceed that bound at all.
+    ///
+    /// The encoder is total. A build with assertions refuses a larger value here; a
+    /// release build, where the assertion is compiled out, truncates the field to
+    /// its low 32 bits instead. Such bytes do not round-trip — the declared length
+    /// is no longer the length that was encoded — so the bound is a development
+    /// fault, not a value the format can carry.
     pub(crate) fn count(&mut self, value: usize) {
         debug_assert!(value <= u32::MAX as usize, "a collection longer than u32::MAX has no encoding");
         self.u32(value as u32);
@@ -1340,6 +1345,40 @@ mod tests {
             peak < 1 << 20,
             "decoding a {claimed} row claim reserved {peak} bytes before its rows were read"
         );
+    }
+
+    #[test]
+    fn a_count_beyond_u32_is_refused_where_the_assertion_exists_and_truncates_where_it_does_not() {
+        // Discriminates: the choice recorded on `Writer::count` is that the encoder
+        // stays total. A build with assertions must refuse a length the format
+        // cannot hold, and a release build — where `debug_assert!` is compiled out —
+        // truncates the field instead of failing. Neither branch carries the value
+        // handed in, which is what makes the bound a development fault rather than
+        // an encoding of a shorter collection.
+        const OVER: usize = u32::MAX as usize + 1;
+        let outcome = std::panic::catch_unwind(|| {
+            let mut writer = Writer::new();
+            writer.count(OVER);
+            writer.into_bytes()
+        });
+        if cfg!(debug_assertions) {
+            let payload = outcome.expect_err("a debug build must refuse a count the format cannot hold");
+            let text = payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(
+                text.contains("a collection longer than u32::MAX has no encoding"),
+                "the assertion should name the encoding bound, got: {text:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome.expect("a release build does not panic on an over-long count"),
+                vec![0u8; 4],
+                "a release build truncates the field to its low 32 bits"
+            );
+        }
     }
 }
 

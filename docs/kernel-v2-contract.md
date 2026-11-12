@@ -375,6 +375,13 @@ Which party owes which promise:
 | policy (`tiers`) | a parent is named strictly above every child — and at the top of the `u8` scale it refuses to name one at all (`for_children_checked` ⇒ `None`) | `tiers::for_children_checked`; the saturating `for_children` cannot keep this promise at `u8::MAX` and says so |
 | host/adapter | a restore response carries the retrieved material (full depth) before the flag is recorded; an identical lifecycle body is answered from the record, not carried out twice; every recovery is minted a fresh lifetime (spec E1) | `demo/codex-live/project/src/main.rs` `expose`/`lifecycle`; `checks/lifecycle.ts`; the mint itself is host code the kernel cannot check (see I8, §5.14) |
 
+The omission fence is not one of these promises. The kernel validates what a plan
+states and keeps no memory of an earlier omission, so a plan that covers a message a
+previous restate omitted is accepted (see the characterisation test in
+`tests/policy.rs`); the advisory selector is the enforcement point, and it must refuse
+to name an omitted message. §5 item 12 states the same layering from the other side:
+the host is a trusted assembler.
+
 * **I1** One cover per message; covers name active blocks of the current epoch.
 * **I2** Every retired block has 0 covers. An active block that nothing covers is
   inert, not corrupt: an explicit `retain` withdraws coverage while every message

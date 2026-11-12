@@ -838,3 +838,60 @@ fn excludep_is_accepted_and_matches_the_model() {
         panic!("{} counterexample(s)", failures.len());
     }
 }
+
+// ---------------------------------------------------------------------------
+// the boundary the exclusion invariant does not cross
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_summary_that_quotes_an_excluded_body_is_accepted_as_untrusted_text() {
+    // Discriminates the boundary rather than leaving it implied. The kernel's
+    // exclusion obligation is structural (`docs/kernel-v2-contract.md` D9 and the
+    // rejection table in §2): an excluded message must not render verbatim, and no
+    // rendered block may name it in its transitive provenance. Summary text is
+    // host/model-authored data (`docs/contract.md` §2), so a fold whose summary
+    // quotes the body of a message the fold does not cover is accepted and rendered
+    // as text the kernel cannot vouch for. Scanning summaries for excluded
+    // substrings would pass every assertion below only by claiming a guarantee the
+    // kernel never makes — and would fail closed on the one thing it does promise,
+    // which is structure.
+    let mut sm = Sm::new(6);
+    let refs = vec![sm.ref_at(0).expect("a reference to message 1"), sm.ref_at(1).expect("a reference to message 2")];
+    let quoted = sm.h.get(MsgId(5)).expect("message 5").content.clone();
+    let summary = format!("the thread settled it: {quoted}");
+    let set = BTreeMap::from([
+        (MsgId(1), Disposition::cover(MsgId(1), 0)),
+        (MsgId(2), Disposition::cover(MsgId(2), 0)),
+    ]);
+    let dispositions = sm.carry_except(&set);
+    let op = Op::Fold { sources: refs, children: vec![], summary: summary.clone(), tier: 1 };
+    let label = "fold whose summary quotes message 5".to_string();
+    let outcome = sm.submit(label, vec![op], dispositions).expect("the kernel accepts a summary that quotes other text");
+    assert!(matches!(outcome, AcceptOutcome::Committed { .. }), "fold outcome: {outcome:?}");
+    let blocks = sm.active_blocks();
+    assert_eq!(blocks.len(), 1, "the fold should have made exactly one block: {blocks:?}");
+    let block = blocks[0];
+
+    // The quote is text, not provenance: the block does not stand on message 5.
+    assert!(!sm.prov(block).contains(&MsgId(5)), "the summary quote must not become provenance");
+
+    sm.establish(MsgId(5)).expect("excluding a message outside the fold's provenance is accepted");
+    assert!(sm.excluded.contains(&MsgId(5)));
+
+    let rendered = sm.host.kernel.render(&sm.h).expect("the projection renders after the exclusion");
+    let mut summaries = Vec::new();
+    for item in &rendered {
+        match item {
+            Rendered::Message { msg, .. } => {
+                assert_ne!(*msg, MsgId(5), "an excluded message must never render verbatim")
+            }
+            Rendered::Summary { summary: text, .. } => summaries.push(text.clone()),
+        }
+    }
+    assert_eq!(
+        summaries,
+        vec![summary],
+        "the summary keeps the quoted body; the kernel renders it as model-authored text, not certified content"
+    );
+    sm.check_safe().expect("the structural exclusion invariant still holds with the quote rendered");
+}

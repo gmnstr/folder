@@ -420,8 +420,36 @@ mod tests {
             Ok(Some(RollbackSeq(5))),
             "the rename landed, so the new floor is the one this process reads"
         );
-        let temp = path.with_extension("tmp");
+        // The writer names its temporary by appending `.tmp` to the whole path, so
+        // for an extensioned floor name that is not `Path::with_extension("tmp")`.
+        let temp = floor.temp_path();
         assert!(!temp.exists(), "the rename moved the temporary file, so nothing is left behind");
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_the_temporary_at_the_path_the_writer_built() {
+        // Discriminates: `FloorRename` stops before `std::fs::rename`, so the only
+        // name a failed advance adds is the writer's temporary file — and for a
+        // floor file with an extension that name is `floor.acp.tmp`, which is not
+        // what `Path::with_extension("tmp")` names. A probe derived from the floor
+        // path therefore reports "nothing left behind" about a file the code did
+        // write, and the absence it proves is about a name that never existed.
+        let path = scratch("failed-rename").with_file_name("floor.acp");
+        let floor = FloorFile::new(&path, StoreId::new(5));
+        floor.advance(RollbackSeq(4)).expect("write a floor");
+
+        floor.inject(FaultPoint::FloorRename);
+        assert!(matches!(
+            floor.advance(RollbackSeq(5)),
+            Err(FloorError::Injected { at: FaultPoint::FloorRename })
+        ));
+        // The probe is the writer's own temporary path (`floor.acp.tmp` here), not a
+        // path derived from the floor name, so it names the file the code writes.
+        let temp = floor.temp_path();
+        assert!(
+            temp.exists(),
+            "the rename never ran, so the writer's temporary file is still on disk"
+        );
     }
 
     #[test]

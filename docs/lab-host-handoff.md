@@ -73,8 +73,9 @@ that pair.
   ```
 
 - Toolchain: `PATH=/root/.cargo/bin:$PATH`, `CARGO_HOME=/root/.cargo`,
-  `RUSTUP_HOME=/root/.rustup`, **1.99.1** — the version `README.md:32` records, so test counts
-  stay comparable.
+  `RUSTUP_HOME=/root/.rustup`, **1.99.1** (the version the CT104 baseline evidence
+  records for both `cargo` and `rustc`, `docs/evidence/2026-10-31-ct104-baseline-7c28f19.md:36-37`),
+  so test counts stay comparable.
 - **No shared vault mount.** `/mnt/vault/workspaces/acp-rust` does not exist inside the
   container. Stage a tarball (no `target/`, no `.git` — both are in `.gitignore`) with
   `scp` to `10.250.250.6`, `pct push 104`, then extract into a container-local root. The

@@ -1015,7 +1015,7 @@ fn a_view_issued_before_an_omission_does_not_still_hold_it() {
     // This test is about the selector only. It asks what the policy proposes and stops
     // there, so it keeps holding whatever the kernel decides to accept — the kernel's
     // own behaviour is characterised separately, in
-    // `the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again`.
+    // `the_kernel_accepts_what_the_advisory_selector_must_refuse`.
     let h = hist(8);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
@@ -1032,13 +1032,15 @@ fn a_view_issued_before_an_omission_does_not_still_hold_it() {
 }
 
 #[test]
-fn the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again() {
-    // Characterisation of the kernel as it stands today, not a claim about how it ought
-    // to behave. A commit that omits a message leaves no cover behind, so a later plan
-    // that plainly covers that message is not an overlap and the kernel accepts it: the
-    // message comes back, now hidden under a block. Nothing in this round changes the
-    // kernel; the assertion exists so that the omission guard in `select` is read as the
-    // only thing standing between a stale view and resurrected material.
+fn the_kernel_accepts_what_the_advisory_selector_must_refuse() {
+    // Characterisation of the kernel's layer, not a claim about how it ought to behave:
+    // the omission fence belongs to the advisory selector, not to the kernel. A commit
+    // that omits a message leaves no cover behind, so a later plan that plainly covers
+    // that message is not an overlap and the kernel accepts it — the message comes back,
+    // now hidden under a block. The kernel validates what a plan states and keeps no
+    // memory of the earlier omission to fence against; `select` is the enforcement point,
+    // and this acceptance is why that guard is the only thing standing between a stale
+    // view and resurrected material.
     //
     // Historical note: if the kernel ever grows a rule that refuses such a plan, this is
     // the test that changes — to the refusal — and
