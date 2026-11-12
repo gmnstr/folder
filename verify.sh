@@ -486,12 +486,49 @@ if [ "$probe" -ne 124 ]; then
   echo "FAIL bound: the wall-clock bound does not work on this host (probe returned $probe); no check verdict from this run is a verdict" >&2
   exit 1
 fi
+# The grace below steps in 100 ms. A host whose sleep rejects a fractional interval
+# would turn that grace into a busy loop and a daemon still exiting into a false
+# leak again, so the interval it depends on is proved here with the other timing
+# tools: a host that cannot time it fails by name instead of guessing.
+probe=0
+sleep 0.1 2>/dev/null || probe=$?
+if [ "$probe" -ne 0 ]; then
+  echo "FAIL bound: this host's sleep does not accept a 100 ms interval (status $probe), so the daemon grace cannot be timed; no check verdict from this run is a verdict" >&2
+  exit 1
+fi
+# A daemon is not a leftover the instant a check returns. A check that starts one
+# and lets it exit leaves it running for tens of milliseconds, so asking once
+# condemned a check that had already cleaned up — a false verdict on a real run.
+# This wait answers both questions the two probes ask (did a check leave a daemon,
+# and is one still alive after the last check) in one place, and it can only let a
+# process leave, never excuse one that stayed: a pid seen at the end of the wait is
+# a survivor exactly as before. A probe that cannot answer is still a bound
+# failure. Sets `wait_pids` to the pids still alive, empty when they all went away.
+wait_gone() {
+  wait_pids="$1"
+  waited=0
+  while [ "$waited" -lt 2000 ]; do
+    sleep 0.1
+    waited=$((waited + 100))
+    if ! seen=$(probe_daemons); then
+      return 2
+    fi
+    count_pids "$seen"
+    if [ "$count" -eq 0 ]; then
+      wait_pids=
+      return 0
+    fi
+    wait_pids="$pids"
+  done
+  return 0
+}
 # A check that starts a daemon and exits leaves it running: the bound ends the
 # check's process group, not a process that left it. The note now fails the run
 # instead of annotating it — while a survivor is alive the next run on this host
 # observes it, so this run's verdicts are not evidence until the host is cleared.
-# The 2 s grace is for a daemon already exiting; a live one is caught again by
-# the re-probe, so grace cannot hide a survivor.
+# The 2 s grace is for a daemon already exiting; wait_gone tells a slow exit from a
+# survivor, and a process that stays through the whole wait is caught by the last
+# observation, so the grace cannot hide one.
 leftover_fail() {
   if ! leftover=$(probe_daemons); then
     exit 1
@@ -499,14 +536,13 @@ leftover_fail() {
   if [ -z "$leftover" ]; then
     return 0
   fi
-  sleep 2
-  if ! leftover=$(probe_daemons); then
+  if ! wait_gone "$leftover"; then
     exit 1
   fi
-  if [ -z "$leftover" ]; then
+  if [ -z "$wait_pids" ]; then
     return 0
   fi
-  count_pids "$leftover"
+  count_pids "$wait_pids"
   echo "note: $count acp-oc2d process(es) still alive after the checks: $pids — a later run on this host is not evidence until they are gone"
   # A run that already declared itself diagnostic has no evidence to withdraw, and
   # the survivor may be the daemon the operator accepted as pre-existing: the note
@@ -527,17 +563,24 @@ for f in "$@"; do
     echo "ok   $f"
     # A check that leaves a daemon alive contaminates every check after it, and a
     # daemon that exits before the final probe would leave this run claiming
-    # evidence it never had: probe now, once, and fail naming the check that left
-    # it. A diagnostic run claims nothing and already accepted the daemon this
-    # probe would see at pre-flight, so it is exempt by construction.
+    # evidence it never had: probe now and fail naming the check that left it. A
+    # diagnostic run claims nothing and already accepted the daemon this probe
+    # would see at pre-flight, so it is exempt by construction.
     if [ "$host_dirty" -eq 0 ]; then
       if ! after=$(probe_daemons); then
         exit 1
       fi
       if [ -n "$after" ]; then
-        count_pids "$after"
-        echo "FAIL bound: check $f left $count acp-oc2d process(es) alive (pids: $pids): the checks after it would observe a daemon this run did not start, so their verdicts are not evidence" >&2
-        exit 1
+        # One sighting is not a leak: the daemon may still be exiting, and the
+        # message says how long it was given so a reader can tell the two apart.
+        if ! wait_gone "$after"; then
+          exit 1
+        fi
+        if [ -n "$wait_pids" ]; then
+          count_pids "$wait_pids"
+          echo "FAIL bound: check $f left $count acp-oc2d process(es) alive (pids: $pids), still alive 2000ms after the check returned: the checks after it would observe a daemon this run did not start, so their verdicts are not evidence" >&2
+          exit 1
+        fi
       fi
     fi
   else
