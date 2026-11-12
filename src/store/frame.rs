@@ -620,9 +620,23 @@ mod tests {
         // the clamped length, the frame read back as a damaged tail, and the writer
         // had already reported the commit as durable. The decision is made by
         // `length_field`, which is what `frame` calls with the body it was given.
+        //
+        // Targets: the body size this test approaches exists only where `usize` is
+        // wider than 32 bits. On a 32-bit target `u32::MAX as usize + 1` is a
+        // folded overflow that the compiler denies (`#[deny(arithmetic_overflow)]`),
+        // so the binary would not build at all — the value is bound at runtime here,
+        // and the test says it did not run rather than passing on a target that has
+        // no such body size to offer.
+        if usize::BITS <= 32 {
+            println!(
+                "skipping: a 32-bit usize has no value above u32::MAX, so there is no over-bound body length to hand `length_field`"
+            );
+            return;
+        }
+        let over = u32::MAX as usize + 1;
         assert_eq!(length_field(u32::MAX as usize), Ok(u32::MAX));
         assert_eq!(
-            length_field(u32::MAX as usize + 1),
+            length_field(over),
             Err(StoreError::FrameTooLarge { len: u32::MAX as u64 + 1 })
         );
         assert_eq!(

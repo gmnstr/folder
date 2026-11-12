@@ -1355,10 +1355,24 @@ mod tests {
         // truncates the field instead of failing. Neither branch carries the value
         // handed in, which is what makes the bound a development fault rather than
         // an encoding of a shorter collection.
-        const OVER: usize = u32::MAX as usize + 1;
+        //
+        // Targets: this covers a `usize` wider than 32 bits. Where `usize` is 32
+        // bits no length can exceed `u32::MAX`, so the over-bound value this test
+        // needs does not exist — the test says so instead of passing quietly, since
+        // a pass on such a target would read as evidence it never produced. The
+        // value is bound at runtime and not in a `const`: `u32::MAX as usize + 1`
+        // is a const-eval overflow on a 32-bit target and would stop this binary
+        // compiling at all.
+        if usize::BITS <= 32 {
+            println!(
+                "skipping: a 32-bit usize has no value above u32::MAX, so there is no over-bound count to hand the writer"
+            );
+            return;
+        }
+        let over = u32::MAX as usize + 1;
         let outcome = std::panic::catch_unwind(|| {
             let mut writer = Writer::new();
-            writer.count(OVER);
+            writer.count(over);
             writer.into_bytes()
         });
         if cfg!(debug_assertions) {
