@@ -486,16 +486,44 @@ if [ "$probe" -ne 124 ]; then
   echo "FAIL bound: the wall-clock bound does not work on this host (probe returned $probe); no check verdict from this run is a verdict" >&2
   exit 1
 fi
-# The grace below steps in 100 ms. A host whose sleep rejects a fractional interval
-# would turn that grace into a busy loop and a daemon still exiting into a false
-# leak again, so the interval it depends on is proved here with the other timing
-# tools: a host that cannot time it fails by name instead of guessing.
-probe=0
-sleep 0.1 2>/dev/null || probe=$?
-if [ "$probe" -ne 0 ]; then
-  echo "FAIL bound: this host's sleep does not accept a 100 ms interval (status $probe), so the daemon grace cannot be timed; no check verdict from this run is a verdict" >&2
+# The grace below steps in 100 ms, and it is proved here with the other timing
+# tools, the same way the bound itself is proved: a probe that only read sleep's
+# exit status would pass a host whose sleep returns at once, and the grace would
+# then run twenty near-instant steps while its message still claimed 2000 ms. So
+# the interval is measured, not assumed, and a host that cannot be timed — no
+# nanosecond clock, a sleep that refuses a fraction, a sleep that does not wait —
+# fails by name instead of quietly shortening the grace.
+probe=
+t0=$(date +%s%N 2>/dev/null)
+case "$t0" in
+  ''|*[!0-9]*) probe="date +%s%N printed no nanosecond count" ;;
+esac
+if [ -z "$probe" ]; then
+  sleep 0.1 2>/dev/null || probe="sleep 0.1 failed (status $?)"
+fi
+t1=
+if [ -z "$probe" ]; then
+  t1=$(date +%s%N 2>/dev/null)
+  case "$t1" in
+    ''|*[!0-9]*) probe="date +%s%N printed no nanosecond count" ;;
+  esac
+fi
+if [ -n "$probe" ]; then
+  echo "FAIL bound: this host cannot time a 100 ms interval ($probe), so the daemon grace cannot be timed; no check verdict from this run is a verdict" >&2
   exit 1
 fi
+grain=$(( (t1 - t0) / 1000000 ))
+if [ "$grain" -lt 50 ]; then
+  echo "FAIL bound: this host's sleep 0.1 returned after ${grain}ms, not the 100 ms interval the daemon grace steps in; a grace built on it would be shorter than the 2 s it reports, so no check verdict from this run is a verdict" >&2
+  exit 1
+fi
+# How long the end-of-run probe watches for a daemon that is not visible yet. The
+# per-check probe covers every check but the last, and the last check can start a
+# daemon and return in the same instant, so that daemon exists only after the run
+# has taken its single look: the end probe watches this long instead, in the same
+# 100 ms steps, and a clean run pays it once. Far shorter than the 2 s grace a
+# daemon that is already visible gets, and re-timed by the grain probe above.
+end_watch=500
 # A daemon is not a leftover the instant a check returns. A check that starts one
 # and lets it exit leaves it running for tens of milliseconds, so asking once
 # condemned a check that had already cleaned up — a false verdict on a real run.
@@ -530,8 +558,29 @@ wait_gone() {
 # survivor, and a process that stays through the whole wait is caught by the last
 # observation, so the grace cannot hide one.
 leftover_fail() {
+  watch=0
   if ! leftover=$(probe_daemons); then
     exit 1
+  fi
+  if [ -z "$leftover" ]; then
+    # Nothing visible yet is not the same as nothing there: a check that starts a
+    # daemon and returns in the same instant leaves that daemon to appear after the
+    # check's own exit, where one sighting would miss it and the run would end
+    # claiming evidence while a daemon it never named is alive. Watch the bounded
+    # moment above, then decide on what the watch saw.
+    while [ "$watch" -lt "$end_watch" ]; do
+      if ! sleep 0.1 2>/dev/null; then
+        echo "FAIL bound: this host's sleep 0.1 failed while watching for a daemon after the last check, so the end probe cannot be timed; no check verdict from this run is a verdict" >&2
+        exit 1
+      fi
+      watch=$((watch + 100))
+      if ! leftover=$(probe_daemons); then
+        exit 1
+      fi
+      if [ -n "$leftover" ]; then
+        break
+      fi
+    done
   fi
   if [ -z "$leftover" ]; then
     return 0
@@ -543,14 +592,15 @@ leftover_fail() {
     return 0
   fi
   count_pids "$wait_pids"
-  echo "note: $count acp-oc2d process(es) still alive after the checks: $pids — a later run on this host is not evidence until they are gone"
+  alive_for=$((watch + waited))
+  echo "note: $count acp-oc2d process(es) still alive ${alive_for}ms after the last check returned (pids: $pids) — a later run on this host is not evidence until they are gone"
   # A run that already declared itself diagnostic has no evidence to withdraw, and
   # the survivor may be the daemon the operator accepted as pre-existing: the note
   # stays informative and the exit status is unchanged.
   if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
     return 0
   fi
-  echo "FAIL bound: $count acp-oc2d process(es) survived the checks (pids: $pids): this run's verdicts are not evidence until the host is cleared" >&2
+  echo "FAIL bound: $count acp-oc2d process(es) survived the checks (pids: $pids), still alive ${alive_for}ms after the last check returned: this run's verdicts are not evidence until the host is cleared" >&2
   exit 1
 }
 for f in "$@"; do
