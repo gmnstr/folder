@@ -26,7 +26,7 @@
 //! magnitude, and the point of this format is that a reader can find field `n`
 //! by counting bytes, not by decoding fields `0..n`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::history::Message;
 use crate::kernel::{
@@ -146,6 +146,16 @@ pub fn decode_state_v1(bytes: &[u8]) -> Result<State, CodecError> {
     decode_with(bytes, Format::V1)
 }
 
+/// Encode one state in the interned-string body (prototype K1).
+pub fn encode_state_v3(state: &State) -> Vec<u8> {
+    encode_with(state, Format::V3)
+}
+
+/// Decode a body written by [`encode_state_v3`].
+pub fn decode_state_v3(bytes: &[u8]) -> Result<State, CodecError> {
+    decode_with(bytes, Format::V3)
+}
+
 fn decode_with(bytes: &[u8], format: Format) -> Result<State, CodecError> {
     let mut reader = Reader::with_format(bytes, format);
     let state = read_state(&mut reader)?;
@@ -163,14 +173,20 @@ fn decode_with(bytes: &[u8], format: Format) -> Result<State, CodecError> {
 pub(crate) enum Format {
     V1,
     V2,
+    /// V2's fields, with strings of at least [`INTERN_MIN`] bytes interned.
+    V3,
 }
+
+/// Strings shorter than this are always written inline: a back-reference costs
+/// five bytes, and short strings are ids and labels, not message bodies.
+pub(crate) const INTERN_MIN: usize = 32;
 
 impl Format {
     /// Whether blocks in this encoding may carry copied provenance.
     pub(crate) fn has_copied(self) -> bool {
         match self {
             Format::V1 => false,
-            Format::V2 => true,
+            Format::V2 | Format::V3 => true,
         }
     }
 }
@@ -185,6 +201,9 @@ impl Format {
 pub(crate) struct Writer {
     buf: Vec<u8>,
     format: Format,
+    /// V3 only: hash of an interned string -> its indices; index -> its bytes in `buf`.
+    interned: HashMap<u64, Vec<u32>>,
+    spans: Vec<(usize, usize)>,
 }
 
 impl Writer {
@@ -196,7 +215,7 @@ impl Writer {
     }
 
     pub(crate) fn with_format(format: Format) -> Writer {
-        Writer { buf: Vec::new(), format }
+        Writer { buf: Vec::new(), format, interned: HashMap::new(), spans: Vec::new() }
     }
 
     pub(crate) fn format(&self) -> Format {
@@ -250,6 +269,30 @@ impl Writer {
     /// a reader can skip a string it does not need without decoding it.
     pub(crate) fn string(&mut self, value: &str) {
         let bytes = value.as_bytes();
+        if self.format == Format::V3 {
+            // 0: inline (length + bytes); 1: back-reference to the n-th interned string.
+            if bytes.len() >= INTERN_MIN {
+                let hash = intern_hash(bytes);
+                if let Some(candidates) = self.interned.get(&hash) {
+                    for &index in candidates {
+                        let (start, len) = self.spans[index as usize];
+                        if &self.buf[start..start + len] == bytes {
+                            self.u8(1);
+                            self.u32(index);
+                            return;
+                        }
+                    }
+                }
+                self.u8(0);
+                self.count(bytes.len());
+                let index = self.spans.len() as u32;
+                self.spans.push((self.buf.len(), bytes.len()));
+                self.interned.entry(hash).or_default().push(index);
+                self.bytes(bytes);
+                return;
+            }
+            self.u8(0);
+        }
         self.count(bytes.len());
         self.bytes(bytes);
     }
@@ -265,6 +308,8 @@ pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     at: usize,
     format: Format,
+    /// V3 only: the byte ranges of the strings interned so far, in order.
+    spans: Vec<(usize, usize)>,
 }
 
 impl<'a> Reader<'a> {
@@ -276,7 +321,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn with_format(buf: &'a [u8], format: Format) -> Reader<'a> {
-        Reader { buf, at: 0, format }
+        Reader { buf, at: 0, format, spans: Vec::new() }
     }
 
     /// The body encoding this reader applies, so a field an older body never
@@ -352,6 +397,29 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn string(&mut self) -> Result<String, CodecError> {
         let at = self.at;
+        if self.format == Format::V3 {
+            match self.u8()? {
+                0 => {
+                    let length = self.count()?;
+                    let start = self.at;
+                    let bytes = self.take(length)?;
+                    let text = std::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8 { at })?;
+                    if length >= INTERN_MIN {
+                        self.spans.push((start, length));
+                    }
+                    return Ok(text.to_string());
+                }
+                1 => {
+                    let index = self.u32()?;
+                    let Some(&(start, len)) = self.spans.get(index as usize) else {
+                        return Err(CodecError::OutOfRange { at, value: u64::from(index) });
+                    };
+                    // Already validated as UTF-8 when it was first read.
+                    return Ok(std::str::from_utf8(&self.buf[start..start + len]).map_err(|_| CodecError::InvalidUtf8 { at })?.to_string());
+                }
+                tag => return Err(CodecError::InvalidTag { at, tag }),
+            }
+        }
         let length = self.count()?;
         let bytes = self.take(length)?;
         match std::str::from_utf8(bytes) {
@@ -1462,5 +1530,55 @@ mod allocation {
         PEAK.with(|peak| peak.set(start));
         let value = body();
         (value, PEAK.with(Cell::get).saturating_sub(start))
+    }
+}
+
+/// FNV-1a over the bytes: deterministic across processes, which the canonical form needs.
+fn intern_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in bytes.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash ^= u64::from_le_bytes(word);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ bytes.len() as u64
+}
+
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+    use crate::history::History;
+    use crate::kernel::Kernel;
+
+    fn sample() -> State {
+        let mut history = History::new();
+        for n in 0..40 {
+            history.append(format!("m{n}\u{1f}{}", "payload ".repeat(20 + n)));
+        }
+        let mut kernel = Kernel::new(&history);
+        kernel.issue_view(&history).expect("view");
+        kernel.issue_view(&history).expect("second view");
+        kernel.state().clone()
+    }
+
+    #[test]
+    fn v3_round_trips_and_is_canonical() {
+        let state = sample();
+        let bytes = encode_state_v3(&state);
+        let decoded = decode_state_v3(&bytes).expect("decodes");
+        assert_eq!(decoded, state);
+        assert_eq!(encode_state_v3(&decoded), bytes, "decode then encode is the same bytes");
+        assert!(bytes.len() * 2 < encode_state(&state).len(), "two views of the same rows are stored once: {} vs {}", bytes.len(), encode_state(&state).len());
+    }
+
+    #[test]
+    fn v3_refuses_a_reference_to_nothing() {
+        let mut writer = Writer::with_format(Format::V3);
+        writer.u8(1);
+        writer.u32(7);
+        let bytes = writer.into_bytes();
+        let mut reader = Reader::with_format(&bytes, Format::V3);
+        assert!(matches!(reader.string(), Err(CodecError::OutOfRange { .. })));
     }
 }

@@ -38,7 +38,7 @@ use crate::journal::{Kind, Record};
 use crate::kernel::{BlockStatus, Retirement, State};
 use crate::{CommitRev, StoreId};
 
-use super::codec::{decode_state, decode_state_v1};
+use super::codec::{decode_state, decode_state_v1, decode_state_v3};
 use super::crc::{crc32, crc32_pair};
 use super::stream::{drive, RecordsSink, ScanError};
 use super::StoreError;
@@ -88,6 +88,9 @@ pub const KIND_COMMIT: u8 = 2;
 /// reader that predates this tag refuses it as an unknown kind, which is the honest
 /// failure — it cannot know what the body means.
 pub const KIND_PAYLOAD_V2: u8 = 3;
+
+/// Payload in the interned-string body (prototype K1).
+pub const KIND_PAYLOAD_V3: u8 = 4;
 
 /// What survives of a journal after the scan stops at a damaged tail.
 ///
@@ -271,6 +274,10 @@ pub(crate) fn classify(tag: u8, body: &[u8]) -> Result<Kind, FrameDefect> {
             Ok(state) => Ok(Kind::Payload { state }),
             Err(error) => Err(FrameDefect::Payload(error)),
         },
+        KIND_PAYLOAD_V3 => match decode_state_v3(body) {
+            Ok(state) => Ok(Kind::Payload { state }),
+            Err(error) => Err(FrameDefect::Payload(error)),
+        },
         KIND_COMMIT => match fixed::<8>(body) {
             Some(raw) => {
                 let mut value = [0u8; 8];
@@ -343,6 +350,9 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Result<Vec<u8>, StoreError> {
 /// Anything newer needs the second encoding, and the frame's kind is what tells a
 /// reader which body to expect.
 pub(crate) fn payload_frame(state: &State) -> Result<Vec<u8>, StoreError> {
+    if v3_enabled() {
+        return frame(KIND_PAYLOAD_V3, &super::codec::encode_state_v3(state));
+    }
     if fits_first_encoding(state) {
         frame(KIND_PAYLOAD, &super::codec::encode_state_v1(state))
     } else {
@@ -553,6 +563,7 @@ mod tests {
 
     #[test]
     fn a_state_that_fits_the_first_encoding_is_written_in_it() {
+        test_v3::force(false);
         // Discriminates: the encoding follows the state, not the writer's age. A fold
         // with no copy and no decomposition is exactly what the build before the
         // frontier fields wrote, so the frame must claim the older body — and the body
@@ -580,6 +591,7 @@ mod tests {
 
     #[test]
     fn frontier_state_is_written_in_the_second_encoding() {
+        test_v3::force(false);
         // Discriminates: each of the three things the first encoding cannot express
         // forces the current encoding. Without the selection the plain case above
         // fails; without this one a state carrying a copy edge would be written under
@@ -668,5 +680,30 @@ mod tests {
             TailKind::Damaged(TailDamage { at, len: FRAME_HEADER_LEN }),
             "an over-claim is torn, not corrupt"
         );
+    }
+}
+
+/// Prototype switch: write payloads in the interned-string body
+/// (`ACP_TXN_PAYLOAD_V3`). Tests can override it per thread, so a suite run with the
+/// variable set still checks the default encodings and the V3 path explicitly.
+fn v3_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = test_v3::FORCED.with(|cell| cell.get()) {
+        return forced;
+    }
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ACP_TXN_PAYLOAD_V3").is_some())
+}
+
+#[cfg(test)]
+pub(crate) mod test_v3 {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    /// Pin the payload encoding choice for the current test thread.
+    pub(crate) fn force(on: bool) {
+        FORCED.with(|cell| cell.set(Some(on)));
     }
 }

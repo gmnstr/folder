@@ -48,7 +48,7 @@ use crate::{CommitRev, StoreId};
 use super::codec::encode_state;
 use super::frame::{
     commit_frame, preamble, payload_frame, scan, JournalScan, TailDamage, FRAME_HEADER_LEN,
-    FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD, KIND_PAYLOAD_V2, PREAMBLE_LEN,
+    FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD, KIND_PAYLOAD_V2, KIND_PAYLOAD_V3, PREAMBLE_LEN,
 };
 use super::stream::{drive, LatestSink, PositionsSink, RecordsSink, Scan, ScanError};
 use super::{io_error, sync_parent_dir, FaultPoint, LatestScan, OpenError, StoreError};
@@ -459,7 +459,7 @@ impl Journal {
             .seek(SeekFrom::Start(payload_at as u64))
             .map_err(|error| io_error("seek", &error))?;
         reader.read_exact(&mut header).map_err(|error| io_error("read", &error))?;
-        if header[..4] != FRAME_MAGIC || !matches!(header[8], KIND_PAYLOAD | KIND_PAYLOAD_V2) {
+        if header[..4] != FRAME_MAGIC || !matches!(header[8], KIND_PAYLOAD | KIND_PAYLOAD_V2 | KIND_PAYLOAD_V3) {
             return Ok(false);
         }
         let body_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
@@ -947,6 +947,7 @@ mod tests {
 
     #[test]
     fn a_journal_written_before_decomposition_recovers_and_keeps_appending() {
+        crate::store::frame::test_v3::force(false);
         // Discriminates: the payload encoding changed, not the envelope. A store
         // written before decomposition holds kind-1 pairs, so recovery has to decode
         // the older body, and an append after it has to be unambiguous about which
@@ -1004,6 +1005,62 @@ mod tests {
             vec![KIND_PAYLOAD, KIND_COMMIT],
             "a state with no copy and no decomposition is written in the first encoding"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v3_journal_appends_recovers_compacts_and_reads_beside_older_frames() {
+        // Discriminates: the interned-string body is a real journal encoding, not only
+        // a codec that round-trips. Forced on, every append writes kind-4 frames; an
+        // older pair already in the file still reads; compaction collapses to one v3
+        // pair; and a torn tail after a v3 payload is damage, not a different state.
+        crate::store::frame::test_v3::force(true);
+        let dir = std::env::temp_dir().join(format!("acp-kind4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("journal");
+
+        let first = state(1);
+        let mut older = preamble(StoreId::new(3)).to_vec();
+        older.extend_from_slice(&payload_frame_v1(&first).expect("the older body encodes"));
+        older.extend_from_slice(&commit_frame(first.commit_rev).expect("a revision encodes"));
+        fs::write(&path, &older).expect("write");
+
+        let second = decomposed(2);
+        let mut journal = Journal::open_for_append(&path, StoreId::new(3)).expect("open");
+        assert_eq!(journal.append(&second).expect("append"), CommitRev(2));
+        drop(journal);
+        assert_eq!(
+            kinds(&fs::read(&path).expect("bytes")),
+            vec![KIND_PAYLOAD, KIND_COMMIT, KIND_PAYLOAD_V3, KIND_COMMIT],
+            "the older pair keeps its encoding and the append is kind 4"
+        );
+        let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read mixed");
+        assert_eq!(scan.state.as_ref(), Some(&second), "recovery decodes the v3 body");
+        assert_eq!(scan.records, 4);
+
+        // A torn third append leaves the second state as the committed tip.
+        let third = state_of(&["third", "third", "third"], 3);
+        let mut journal = Journal::open_for_append(&path, StoreId::new(3)).expect("open");
+        journal.append(&third).expect("append");
+        drop(journal);
+        let mut bytes = fs::read(&path).expect("bytes");
+        bytes.truncate(bytes.len() - 3);
+        fs::write(&path, &bytes).expect("write torn");
+        let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read torn");
+        assert_eq!(scan.state.as_ref(), Some(&second), "a torn v3 commit is not the tip");
+        assert!(scan.tail.is_some(), "the torn tail is reported");
+
+        let mut journal = Journal::open_for_append(&path, StoreId::new(3)).expect("reopen");
+        journal.append(&third).expect("append after repair");
+        let compacted = journal.compact(&third).expect("compact");
+        drop(journal);
+        assert_eq!(compacted.commit_rev, CommitRev(3));
+        assert_eq!(kinds(&fs::read(&path).expect("bytes")), vec![KIND_PAYLOAD_V3, KIND_COMMIT]);
+        let scan = Journal::read_latest(&path, StoreId::new(3)).expect("read compacted");
+        assert_eq!(scan.state.as_ref(), Some(&third));
+        assert_eq!(scan.tail, None);
 
         let _ = fs::remove_dir_all(&dir);
     }
