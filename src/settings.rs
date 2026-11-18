@@ -201,30 +201,6 @@ impl TierThresholds {
     }
 }
 
-/// Optional per-tier share-of-window co-conditions.
-///
-/// This crate models them only for T2 and T3. `None` is the unset state — "the
-/// threshold alone decides" — not a zero share, and the empty pair is written out by
-/// the caller like every other value here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TierShares {
-    /// [`tiers::ROLLUP`] mass as a share of the window.
-    pub t2: Option<Ratio>,
-    /// [`tiers::ARCHIVE`] mass as a share of the window.
-    pub t3: Option<Ratio>,
-}
-
-impl TierShares {
-    /// The share for `tier`, if one is configured.
-    pub fn for_tier(&self, tier: u8) -> Option<Ratio> {
-        match tier {
-            tiers::ROLLUP => self.t2,
-            tiers::ARCHIVE => self.t3,
-            _ => None,
-        }
-    }
-}
-
 /// One host's compression settings.
 ///
 /// Every field is policy: the kernel neither reads nor validates any of it, and this
@@ -244,8 +220,6 @@ pub struct Settings {
     pub min_growth_ratio: Ratio,
     /// Per-tier pending-mass thresholds.
     pub tier_nudge_tokens: TierThresholds,
-    /// Per-tier share-of-window co-conditions.
-    pub tier_mass_share: TierShares,
     /// Usage share of the window at which the pressure band is entered.
     pub max_context_pressure: Ratio,
     /// Absolute floor on the reclaimable tokens a pressure-band nudge needs.
@@ -324,31 +298,6 @@ impl Settings {
     pub fn tier_nudge_threshold(&self, tier: u8) -> Option<u64> {
         self.tier_nudge_tokens.for_tier(tier)
     }
-
-    /// Whether `tier`'s configured share of the window is met.
-    ///
-    /// An unconfigured share is satisfied by definition. A configured one needs a
-    /// non-empty window, which [`Ratio::at_least`] already refuses.
-    pub fn tier_mass_share_ok(&self, tier: u8, pending: u64, window: u64) -> bool {
-        match self.tier_mass_share.for_tier(tier) {
-            None => true,
-            Some(share) => share.at_least(pending, window),
-        }
-    }
-
-    /// Whether `tier`'s pending mass justifies a distillation: at least its token
-    /// threshold and, where configured, at least its share of the window.
-    ///
-    /// `false` for a rung this crate does not name, so an unknown tier never
-    /// silently inherits another rung's number.
-    pub fn tier_nudge_due(&self, tier: u8, pending: u64, window: u64) -> bool {
-        match self.tier_nudge_threshold(tier) {
-            None => false,
-            Some(threshold) => {
-                pending >= threshold && self.tier_mass_share_ok(tier, pending, window)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -366,7 +315,6 @@ mod tests {
             min_growth_floor: 1_000,
             min_growth_ratio: Ratio::new(1, 2),
             tier_nudge_tokens: TierThresholds { t1: 10_000, t2: 16_000, t3: 24_000 },
-            tier_mass_share: TierShares { t2: Some(Ratio::new(2, 5)), t3: None },
             max_context_pressure: Ratio::new(2, 5),
             min_pressure_benefit_tokens: 2_000,
             min_pressure_benefit_ratio: Ratio::new(1, 20),
@@ -381,7 +329,6 @@ mod tests {
         let s = explicit();
         assert_eq!(s.nudge_growth_tokens, 10_000);
         assert_eq!(s.tier_nudge_tokens, TierThresholds { t1: 10_000, t2: 16_000, t3: 24_000 });
-        assert_eq!(s.tier_mass_share, TierShares { t2: Some(Ratio::new(2, 5)), t3: None });
         assert_eq!(s.max_context_pressure, Ratio::new(2, 5));
         assert_eq!(s.min_pressure_benefit_tokens, 2_000);
         assert_eq!(s.min_pressure_benefit_ratio, Ratio::new(1, 20));
@@ -399,7 +346,6 @@ mod tests {
             min_growth_ratio: Ratio::ZERO,
             // Irrelevant to this gate; any explicit numbers complete the value.
             tier_nudge_tokens: TierThresholds { t1: 1, t2: 2, t3: 3 },
-            tier_mass_share: TierShares { t2: None, t3: None },
             max_context_pressure: Ratio::ONE,
             min_pressure_benefit_tokens: 0,
             min_pressure_benefit_ratio: Ratio::ZERO,
@@ -515,23 +461,6 @@ mod tests {
         assert!(s.pressure_nudge_due(2_000, 16_000, 40_000));
     }
 
-    // The T2 share vetoes a threshold that is met: 16 000 pending passes the
-    // threshold but not 40% of a 100 000-token window.
-    #[test]
-    fn the_tier_two_share_vetoes_a_threshold_that_is_met() {
-        let s = explicit();
-        assert!(!s.tier_nudge_due(tiers::ROLLUP, 39_999, 100_000), "share not met");
-        assert!(s.tier_nudge_due(tiers::ROLLUP, 40_000, 100_000), "share met exactly");
-        assert!(!s.tier_nudge_due(tiers::ROLLUP, 16_000, 100_000), "threshold met, share not");
-        assert!(!s.tier_nudge_due(tiers::ROLLUP, 100_000, 0), "no window, no share");
-        // T3 has no share in this fixture, so its threshold alone decides.
-        assert!(!s.tier_nudge_due(tiers::ARCHIVE, 23_999, 100_000));
-        assert!(s.tier_nudge_due(tiers::ARCHIVE, 24_000, 100_000));
-        // T1 has no share either.
-        assert!(!s.tier_nudge_due(tiers::SUMMARY, 9_999, 100_000));
-        assert!(s.tier_nudge_due(tiers::SUMMARY, 10_000, 100_000));
-    }
-
     // Thresholds are keyed by the crate's rung constants, and those constants keep
     // their compatibility values: this module must not renumber the scale.
     #[test]
@@ -543,7 +472,6 @@ mod tests {
         assert_eq!(s.tier_nudge_threshold(tiers::ARCHIVE), Some(24_000));
         assert_eq!(s.tier_nudge_threshold(0), None);
         assert_eq!(s.tier_nudge_threshold(tiers::ARCHIVE + 1), None);
-        assert!(!s.tier_nudge_due(9, 1_000_000, 1_000_000), "an unnamed rung never fires");
     }
 
     // Ratios reduce, compare exactly, and expose their reduced parts.

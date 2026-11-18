@@ -1533,7 +1533,10 @@ mod allocation {
     }
 }
 
-/// FNV-1a over the bytes: deterministic across processes, which the canonical form needs.
+/// A chunked FNV-style mix: the 64-bit offset basis, then per eight-byte
+/// little-endian word an XOR followed by a wrapping multiply by the FNV prime,
+/// with the byte length XORed in at the end. Deterministic across processes,
+/// which the canonical form needs.
 fn intern_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for chunk in bytes.chunks(8) {

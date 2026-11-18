@@ -680,7 +680,7 @@ The kernel is authoritative over accepted state and calls none of these:
 `src/settings.rs` is the typed form of a subset of the policies `docs/contract.md` §6
 calls host-owned rather than invariants: the growth gate and its floor
 (`max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))`), the per-tier
-mass thresholds, the per-tier share-of-window veto, the pressure band and the
+mass thresholds, the pressure band and the
 pressure-benefit floor — plus the existing `SelectionPolicy` a host already threads
 into `selection::select`. It is values and pure predicates: no parser, no file, no
 dependency, and nothing in the kernel reads it.
@@ -704,7 +704,6 @@ caller names every field:
 | `nudge_growth_tokens` | flat growth gate, in estimated tokens |
 | `min_growth_floor`, `min_growth_ratio` | floor `max(floor, ceil(ratio × nudge))` |
 | `tier_nudge_tokens` | per-rung pending-mass thresholds, keyed by `tiers` constants |
-| `tier_mass_share` | optional per-rung share-of-window veto; `None` = threshold alone |
 | `max_context_pressure` | usage share at which the pressure band starts |
 | `min_pressure_benefit_tokens`, `.ratio` | benefit floor `max(tokens, round(ratio × window))` |
 | `selection` | the `SelectionPolicy` handed to `selection::select` |
