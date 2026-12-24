@@ -1,7 +1,7 @@
 # folder roadmap
 
 **Baseline:** the Phase 1 baseline review in `docs/phase1-baseline-review-7c28f19.md`
-(commit `7c28f19`). Phase 1 remediation is in progress.
+(commit `7c28f19`).
 
 This is a design roadmap, not an implementation contract or a claim that the
 phases are complete. Its scope is folder: a transactional context kernel,
@@ -40,12 +40,12 @@ snapshots, borrowed views, or live handles, and distinguish supported
 construction and mutation paths from prototype escape hatches. This describes
 the existing identity decisions rather than reopening them.
 
-**Conditional safety prerequisite:** before treating a file-backed store as
-safe for independent concurrent opens, enforce exclusive writer ownership and
-reject a second writer. Specify lock ownership, crash behavior, platform
-support, and replacement/reopen behavior. This does not require distributed
-multi-writer coordination or block other Phase 1 work; until enforcement
-exists, deployments must maintain the documented single-writer constraint.
+**Writer ownership:** the file-backed store takes an exclusive writer lock on
+a sidecar file and refuses a second writer with `WriterBusy`
+(`src/store/file.rs`). Still open: `docs/durable-store.md` still describes the
+single-writer rule as unenforced and needs correcting, and the lock's behaviour
+on network filesystems is not documented. Any new storage path must keep the
+lock.
 
 **Acceptance:** the pinned tree has independently checked correctness claims,
 no unresolved material findings, a versioned contract, and explicit authority
@@ -145,18 +145,18 @@ explicit.
 
 ## Next
 
-These steps come first, in order. Each one must pass its acceptance check
-above before the next one is treated as settled.
+These steps are open, in no fixed date order:
 
-1. Finish the Phase 1 remediation of the baseline review findings.
-2. Obtain an independent check of the pinned baseline commit.
-3. Document the identifier and capability distinction, and the
-   snapshot, borrowed-view or live-handle semantics of inspection values.
-4. Enforce exclusive writer ownership for file-backed stores, and reject
-   a second writer.
-5. Define the Phase 2 discovery scopes and disclosure rules in writing.
-6. Implement deterministic, read-only lexical search and inspection
-   against those rules.
+1. Prefix-stable delivery of folds in the OpenCode 2 client, with a measured
+   cache result.
+2. A written identity contract for clients whose host gives no stable message
+   ids.
+3. A second harness client.
+4. Search over retired and historical material under its own explicit scope.
+   It is deferred today; see `docs/discovery-contract.md`.
+5. Smaller journal writes, adopted only if measurements justify the format
+   change (Phase 4).
+6. Phase 5: public API hardening.
 
 ## What 1.0 means
 

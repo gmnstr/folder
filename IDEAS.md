@@ -36,7 +36,11 @@ not as code:
   validity exceptions only.
 - Async folding with no foreground blocking. In the fork's canary
   run, fold wait time fell from a p50 of 6,230 ms to 12 ms, with
-  zero discards against 5.7% under the legacy path.
+  zero discards against 5.7% under the legacy path. These are the
+  fork's own measurements. They say nothing about folder.
+  The same canary also had a bad result. Post-delivery uncached
+  tokens rose 52.9% and p50 upstream latency rose 33.6%. That
+  paused its promotion.
 - Receipt authority: at-most-once delivery, durable provenance on
   committed blocks, and deterministic replay.
 - Canonical identity for folds: invalidation, teardown, eviction
@@ -53,9 +57,8 @@ not as code:
   switches to it, with no dedicated warming request. Offline, the
   post-delivery excess suffix was 2 bytes against a matched turn
   with folding off. Live provider verification is still open.
-  The code for this exists only on a branch of the fork. It is
-  not merged, and the fork's current stateless generate call
-  cannot run it.
+  The staged handoff exists only on a branch of the fork and is
+  not merged.
 - Prefix-stability guard placed where the request bytes are final,
   inside the proxy or egress path. It uses a per-session prefix
   epoch. Folds commit at the point of application. Attributed
@@ -95,8 +98,6 @@ governance.
 
 ## Open questions
 
-- Review of the fork's two newest commits by a reviewer outside
-  the fork's own lineage, before anything builds on them.
 - Live provider verification of cache-transparent delivery: does
   the provider reuse a prefix established by a background
   request? A direct DeepSeek lane is the natural test, since its
@@ -104,6 +105,3 @@ governance.
   riskier case.
 - The guard's open questions, including whether the OpenCode
   attribution patch lives upstream or as a local port patch.
-- What is folder's first client lane? OpenCode 2 is the incumbent.
-  The identity contracts argue for deciding the multi-client shape
-  early.
