@@ -384,9 +384,10 @@ plan through the ordinary `prepare` and `accept` path, so none of them can commi
 group-safe run of eligible messages whose estimated mass reaches
 `EconomicPolicy::fold_range_tokens`, or the reason no fold is due.
 
-- `EconomicPolicy` has two fields, `fold_range_tokens` (the threshold and the size a
-  plan aims for, compared with `>=`) and `fold_keep_tail_tokens` (the newest mass that
-  is never folded). It has no `Default`.
+- `EconomicPolicy` has three fields: `fold_range_tokens` (the threshold and the size a
+  plan aims for, compared with `>=`), `fold_keep_tail_tokens` (the newest mass that
+  is never folded), and `min_messages` (the fewest messages a range covers, compared
+  with `>=`; a run short of it is passed over for the next run). It has no `Default`.
 - The result is `EconomicPlan::Due(Box<Selection>)`, which goes to
   `Selection::proposal`, or `EconomicPlan::NotDue(NotDue::BelowThreshold { found,
   needed })` (the largest run, because a fold cannot span two runs) or

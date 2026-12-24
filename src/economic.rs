@@ -18,8 +18,9 @@
 //!   tail is therefore kept whole.
 //! * The tail is the newest rendered messages whose mass first reaches
 //!   `fold_keep_tail_tokens`, that message included.
-//! * The planner returns the oldest run whose mass reaches `fold_range_tokens`, cut at
-//!   the first group-safe position at or after the point where the mass is reached.
+//! * The planner returns the oldest run whose mass reaches `fold_range_tokens` and
+//!   covers at least `min_messages` messages, cut at the first group-safe position
+//!   where both hold. A run that never reaches both is passed over for the next one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -39,6 +40,10 @@ pub struct EconomicPolicy {
     pub fold_range_tokens: u64,
     /// Newest token mass that is never folded.
     pub fold_keep_tail_tokens: u64,
+    /// Fewest messages a planned range covers. A run that reaches the mass with fewer
+    /// messages is extended to the next group-safe cut that covers enough, or passed
+    /// over. Compared with `>=`.
+    pub min_messages: usize,
 }
 
 /// Why no fold is due.
@@ -185,7 +190,8 @@ pub fn plan_economic(
             let at = start + offset;
             acc = acc.saturating_add(tok);
             reach_max = reach_max.max(reach_at);
-            if acc >= threshold && reach_max <= at {
+            let covered = at - start + 1;
+            if acc >= threshold && covered >= policy.min_messages && reach_max <= at {
                 let span_mass = tokens[start..=at].iter().fold(0u64, |sum, &t| sum.saturating_add(t));
                 if let Some(span) = selection(kernel, view, items, &refs, start, at, span_mass) {
                     return Ok(EconomicPlan::Due(Box::new(span)));

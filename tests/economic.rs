@@ -61,7 +61,7 @@ fn fixture(h: &History) -> (Host, RenderView) {
 }
 
 fn plan(host: &Host, h: &History, view: &RenderView, fold: u64, keep: u64) -> EconomicPlan {
-    let policy = EconomicPolicy { fold_range_tokens: fold, fold_keep_tail_tokens: keep };
+    let policy = EconomicPolicy { fold_range_tokens: fold, fold_keep_tail_tokens: keep, min_messages: 1 };
     plan_economic(&host.kernel, h, view, &policy, &HashSet::new(), &Chars).expect("planner accepts a current view")
 }
 
@@ -98,7 +98,7 @@ fn a_wall_ends_a_run_and_the_next_run_is_still_found() {
     // call, however often the host has to refuse it, and nothing behind it is reached.
     let h = plain(6);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 1 };
     let walls: HashSet<MsgId> = ids(&h, 1..2).into_iter().collect();
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 2..5));
@@ -110,7 +110,7 @@ fn a_wall_inside_a_group_keeps_the_whole_group() {
     // the wall is only its second half.
     let h = with_groups(&[None, Some(1), Some(1), None, None, None]);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 1 };
     let walls: HashSet<MsgId> = ids(&h, 2..3).into_iter().collect();
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 3..6));
@@ -141,6 +141,49 @@ fn one_token_above_the_run_mass_is_not_due() {
         EconomicPlan::NotDue(NotDue::BelowThreshold { found: 40, needed: 41 })
     );
     assert_eq!(covered(&plan(&host, &h, &view, 31, 0)), ids(&h, 0..4));
+}
+
+// ---------------------------------------------------------------------------
+// minimum message count
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_first_row_that_passes_the_mass_alone_is_extended_to_the_minimum_count() {
+    // Discriminates: `min_messages` extends a selection. The first message alone (10
+    // tokens) reaches the threshold, but only one row is covered, so the cut moves to
+    // the second message, the first position that covers two rows and reaches the mass.
+    let h = plain(4);
+    let (host, view) = fixture(&h);
+    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 2 };
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner");
+    assert_eq!(covered(&plan), ids(&h, 0..2));
+}
+
+#[test]
+fn a_run_too_short_in_count_is_passed_over_for_the_next_run() {
+    // Discriminates: a run that never reaches both figures is not due, and the planner
+    // looks at the next run. A wall at position 1 leaves one message (10 tokens) before
+    // it and four behind it. The first run has one row, below `min_messages` 2, so the
+    // plan starts behind the wall and covers the first two rows there.
+    let h = plain(6);
+    let (host, view) = fixture(&h);
+    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 2 };
+    let walls: HashSet<MsgId> = ids(&h, 1..2).into_iter().collect();
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
+    assert_eq!(covered(&plan), ids(&h, 2..4));
+}
+
+#[test]
+fn a_history_too_short_in_count_is_not_due() {
+    // Discriminates: the count is a second threshold. Two rows reach 20 tokens, but three
+    // are required, so no run is due.
+    let h = plain(2);
+    let (host, view) = fixture(&h);
+    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 3 };
+    assert_eq!(
+        plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner"),
+        EconomicPlan::NotDue(NotDue::BelowThreshold { found: 20, needed: 10 })
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -260,7 +303,7 @@ fn a_view_from_an_earlier_revision_is_refused() {
     let mut h = plain(3);
     let (host, view) = fixture(&h);
     h.append(ten(3));
-    let policy = EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 0 };
+    let policy = EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 0, min_messages: 1 };
     let err = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).unwrap_err();
     assert!(matches!(err, SelectionError::StaleRevision { .. }));
 }
@@ -276,7 +319,7 @@ fn overflowing_mass_saturates_and_does_not_wrap() {
     // The first message alone reaches the threshold, so the plan is one message.
     let h = plain(2);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0 };
+    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0, min_messages: 1 };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Huge).expect("planner");
     let EconomicPlan::Due(sel) = plan else { panic!("saturated mass must be due") };
     let span = sel.span.expect("span");
@@ -297,7 +340,7 @@ fn a_planned_range_is_accepted_by_the_kernel_through_proposal_prepare_and_accept
     let h = plain(8);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 20 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 20, min_messages: 1 };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner");
     let EconomicPlan::Due(sel) = plan else { panic!("expected a due plan") };
     assert_eq!(sel.span.as_ref().expect("span").covered, ids(&h, 0..3));
@@ -333,7 +376,7 @@ fn an_accumulator_that_overflows_still_reaches_the_threshold() {
     // to four and never does. So the plan must cover exactly the first two messages.
     let h = plain(3);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0 };
+    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0, min_messages: 1 };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Edge).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 0..2));
 }
