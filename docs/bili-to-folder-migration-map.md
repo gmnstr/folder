@@ -5,9 +5,9 @@ Scope: Read-only mapping of what to bring from bili (`gmnstr/billion-context`) i
 Constraint: No code changes, no merges, no deploys, no paid calls, no live config edits.
 
 Verified heads at audit time:
-- `workspaces/billion-context`: `2026-11-18_affinity-shipping` at `4b3648318` (Merge PR #89); branch-only handoff work on `2026-12-21_fold-prefix-handoff` (`feba5fe74`, `9fff7c3ec`, `1d2566351`, `673aca6a0`); vendored `pi-subagents` v0.2.2 (`d19481e`).
-- `workspaces/folder` (`folder-core`): `main` at `81b2902` (one commit past post-rename `feb6736`).
-- `workspaces/folder-oc2`: `master` at `3668368` (one commit past `49338b5`; includes `b64313b`).
+- `billion-context`: `2026-11-18_affinity-shipping` at `4b3648318` (Merge PR #89); branch-only handoff work on `2026-12-21_fold-prefix-handoff` (`feba5fe74`, `9fff7c3ec`, `1d2566351`, `673aca6a0`); vendored `pi-subagents` v0.2.2 (`d19481e`).
+- `folder` (`folder-core`): `main` at `81b2902` (one commit past post-rename `feb6736`).
+- `folder-oc2`: `master` at `3668368` (one commit past `49338b5`; includes `b64313b`).
 
 ## Executive conclusion
 
@@ -26,7 +26,7 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 
 ### 1. Async threshold folding (lifecycle, validation, atomic apply, non-blocking delivery, canary findings)
 
-- Source: `THRESHOLD_FOLDING_SPEC.md` (updated 2026-12-20), `src/fold-planner.ts`, `src/trusted-fold-apply.ts`, PR #24 (`37f5ca6cf`), PR #26 (`9037c9c29`), PR #31 (`8d587e616`), `system/Meta/reports/2026-12-20-bili-phase1-async-folding-campaign-summary/REPORT.md`. Status: merged and live on `2026-11-18_affinity-shipping` (Phase 1 canary Run 3 on `9037c9c29` paused promotion due to +52.9% post-delivery uncached tokens and +33.6% p50 upstream latency; PR #31 lookahead verified offline only; issue #29 forced-recovery discard still open).
+- Source: `THRESHOLD_FOLDING_SPEC.md` (updated 2026-12-20), `src/fold-planner.ts`, `src/trusted-fold-apply.ts`, PR #24 (`37f5ca6cf`), PR #26 (`9037c9c29`), PR #31 (`8d587e616`), an internal report. Status: merged and live on `2026-11-18_affinity-shipping` (Phase 1 canary Run 3 on `9037c9c29` paused promotion due to +52.9% post-delivery uncached tokens and +33.6% p50 upstream latency; PR #31 lookahead verified offline only; issue #29 forced-recovery discard still open).
 - What it is: Pure economic range selection (`foldRangeTokens` + `foldKeepTailTokens`, tool-call pair safety, forced recovery) paired with an `Idle -> Running -> Ready -> Awaiting receipt -> Applied` single-flight lifecycle that never blocks foreground turns.
 - Folder today: partial / in conflict.
   - `folder-core` already has atomic apply (`Kernel::accept`, `src/kernel.rs:1235-1289`), at-most-once idempotency (`state.applied`, `src/kernel.rs:1299-1306`), protected-hole contiguity (`check_range_coverage`, `src/kernel/fold.rs:509-529`), and indivisible `GroupId` checks (`src/kernel/fold.rs:306-331`).
@@ -38,15 +38,15 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 - Effort: medium-high (1-2 weeks).
 - Risk: high if `check_fences` is relaxed globally (must re-establish exact ordered sources on a fresh view rather than weakening staleness checks) or if #53 (standing proposal replacement) is left unresolved.
 - Verification gate: Rust unit and property tests covering append during generation, protected holes, duplicate/late replies, crash between commit and ack, forced recovery preempting ready/running work, and zero foreground blocking latency in `folder-oc2` checks.
-- Depends on / blocks: depends on Daniel's decision on #53 (preserve standing paid work vs replan); blocks prefix alignment and production rollout of `folder-oc2`.
+- Depends on / blocks: depends on the maintainer's decision on #53 (preserve standing paid work vs replan); blocks prefix alignment and production rollout of `folder-oc2`.
 
 ### 2. Fold prompt v2 / v3 / v4 (marked Constraints section, instruction-leak fix, and tool-prohibition invariant)
 
 - Source:
-  - v2 lean index: `d594482bb` (PR #41), `system/Meta/reports/2026-12-21-bili-lean-fold-review/V2-REAL-MODEL-TEST.md` (merged).
-  - Tool prohibition + warm-cache retry: `f58a96924` / PR #42 (`caed87aa6`), `system/Meta/reports/2026-12-21-bili-async-fold-tool-prefix-fix` (merged/live).
+  - v2 lean index: `d594482bb` (PR #41), an internal report (merged).
+  - Tool prohibition + warm-cache retry: `f58a96924` / PR #42 (`caed87aa6`), an internal report (merged/live).
   - v3 marked Constraints section: `7dd7e6920` / PR #86 (`fd487437f`), `src/server/fold-request.ts:136-156` (merged/live at `54b44e230`).
-  - v4 instruction-leak fix + echo filter: `20325f445` / PR #89 (`4b3648318`, refs #88), `src/server/fold-prompt-registry.ts:23`, `src/server/fold-request.ts:183-194`, `src/server/fold-send.ts:512` (merged on branch; verified live on 5 auto-folds in `2026-12-24-bili-fork-test-and-acp-licensing/REPORT.md`).
+  - v4 instruction-leak fix + echo filter: `20325f445` / PR #89 (`4b3648318`, refs #88), `src/server/fold-prompt-registry.ts:23`, `src/server/fold-request.ts:183-194`, `src/server/fold-send.ts:512` (merged on branch; verified live on 5 auto-folds in an internal report).
 - What it is: Versioned, SHA-256-digested fold prompt opening with an explicit internal-request notice and a marked `Constraints:` ... `End constraints.` block (`- rule:`, `- allowed:`, `- id:`, `- lifted:`, verbatim user wording + message ref, excluded from length budget), followed by the 2K compact index, tool-call prohibition (keeping `tools` inherited for cache reuse rather than omitting them), and `dropFoldInstructionEchoes()` stripping leaked tool-ban lines.
 - Folder today: partial / missing. `folder-oc2` builds `fold_prompt` from `SUMMARY_INSTRUCTIONS` and `ROLLUP_INSTRUCTIONS` (`project/src/main.rs:161-175, 10169-10194`) with target/bound sizing, but has no `Constraints` section, no prompt template version/digest registry, no internal-request framing, no echo filter, no tool prohibition, and no tool-call-present retry. `plugin/index.ts:1981-1986` calls stateless `Generate.text({payload: {prompt, model}})` with no `maxTokens`, finish reason, or tool controls.
 - Destination: `folder-oc2` (daemon `fold_prompt` builder + validation + prompt-template registry; `folder-core` remains prompt-agnostic).
@@ -58,7 +58,7 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 
 ### 3. Summaries as index into recallable originals (2K target, provenance, canonical fold identity, at-most-once receipt delivery)
 
-- Source: `d594482bb` (2K default), `src/server/fold-prompt-registry.ts`, `src/trusted-fold-apply.ts:253-445`, `THRESHOLD_FOLDING_SPEC.md` §§I, VI, VIII, `system/Meta/reports/2026-12-21-bili-lean-summaries/REPORT.md`. Status: merged/live in bili.
+- Source: `d594482bb` (2K default), `src/server/fold-prompt-registry.ts`, `src/trusted-fold-apply.ts:253-445`, `THRESHOLD_FOLDING_SPEC.md` §§I, VI, VIII, an internal report. Status: merged/live in bili.
 - What it is: Treats every summary as a ~2K lookup index with exact paths/symbols/IDs/refs into durably archived originals, backed by SHA-256 prompt/policy provenance, one canonical fold identity across invalidation/eviction/GC, and at-most-once receipt commit.
 - Folder today: already there (for provenance, identity, and receipts) / partial (for 2K target and prompt provenance).
   - `folder-core` already stores durable provenance (`Block`: `id`, `epoch`, `tier`, `summary`, `sources`, `children`, `copied`, `status`, `restored`, `refolds`, `src/kernel.rs:185-208`), canonical `StoreId`/`Incarnation`/`Epoch`/`MsgRef`/`BlockRef` (`src/identity.rs:69-123`), and at-most-once idempotency (`state.applied`, `src/kernel.rs:1299-1306`).
@@ -66,15 +66,15 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 - Destination: `folder-oc2` (2K writing target policy + prompt/policy digest metadata on commit) and `folder-core` (optional opaque provenance metadata bag on `Block` if kernel-stored).
 - How: adapt. Do not touch `folder-core`'s existing provenance or idempotency semantics; add template/policy digest stamping and lower the writing target to 2,000 while keeping the acceptance bound independent.
 - Effort: small (1 day).
-- Risk: low. Note that bili's offline 2K replay used a deterministic telemetry summarizer (`2026-12-21-bili-lean-fold-review` #36), so real-model retention depends on v4 Constraints + exact recall cues, not the 2K number alone.
+- Risk: low. Note that bili's offline 2K replay used a deterministic telemetry summarizer (internal review #36), so real-model retention depends on v4 Constraints + exact recall cues, not the 2K number alone.
 - Verification gate: Replay test confirming committed blocks record prompt/policy digest and `fold_expand` resolves cited `mNNNNN` / `row:<seq>` refs back to verbatim originals.
 - Depends on / blocks: pairs with Candidate 2 (v4 prompt).
 
 ### 4. Cache-transparent delivery and prefix-stability guard / handoff
 
 - Source:
-  - Stacked handoff: `2026-12-21_fold-prefix-handoff` (`feba5fe74`, `9fff7c3ec` 24-request hold cap, `1d2566351`, `673aca6a0`), `system/Meta/reports/2026-12-20-bili-async-prefix/REPORT.md`, `system/Meta/reports/2026-12-21-bili-handoff-live-replay/REPORT.md`. Status: branch-only (not merged to `2026-11-18_affinity-shipping`). Offline excess dropped 24,327 B -> 2 B; live DeepSeek switch-turn hit rose 28.2% -> 87.8% (+59.6 pp), at +83% offline foreground message bytes during hold.
-  - Prefix-stability guard: `system/Meta/reports/2026-12-21-oc2-prefix-stability-plugin/SPEC.md` (v2). Status: spec-only (no code landed).
+  - Stacked handoff: `2026-12-21_fold-prefix-handoff` (`feba5fe74`, `9fff7c3ec` 24-request hold cap, `1d2566351`, `673aca6a0`), an internal report, an internal report. Status: branch-only (not merged to `2026-11-18_affinity-shipping`). Offline excess dropped 24,327 B -> 2 B; live DeepSeek switch-turn hit rose 28.2% -> 87.8% (+59.6 pp), at +83% offline foreground message bytes during hold.
+  - Prefix-stability guard: an internal report (v2). Status: spec-only (no code landed).
 - What it is: Two coupled cache mechanisms: (a) staged delivery where fold A commits while foreground still renders originals until the next due background fold B primes the compact prefix (`onPrefill()`, capped at 24 foreground requests, no warming call); (b) an egress prefix-stability guard maintaining a per-session prefix epoch, restoring only plugin-attributed mutations and re-anchoring on legitimate resets (`revert`, `fork`, `model_switch`, `agent_switch`, `native_compaction`).
 - Folder today: missing.
   - `folder-core` is purely projection-agnostic; `Epoch` is for history rewrites, not prompt-cache epochs.
@@ -85,7 +85,7 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 - Effort: high (2-3 weeks including OC2/egress hook integration and live provider verification).
 - Risk: high. Anthropic breakpoint-cache reuse across background-to-foreground requests is still unverified live; introducing shared-prefix summarizer calls also re-exposes bili issues #58, #59, and #60 (output budget, ambiguous span markers, cached-input vs generation-control split).
 - Verification gate: Deterministic wire-byte tests (stale ticket cannot switch, request 25 switches cold, every view renders each covered source once, unattributed user edit re-anchors instead of reverting) plus live DeepSeek and Anthropic cache-reuse verification.
-- Depends on / blocks: depends on async detached folding (Candidate 1) and Daniel's architectural decision on egress/proxy placement vs OC2 core patch A.
+- Depends on / blocks: depends on async detached folding (Candidate 1) and the maintainer's architectural decision on egress/proxy placement vs OC2 core patch A.
 
 ### 5. Summary-budget problem (tier 2/3 merge trigger, one-level recall, and search over merged blocks)
 
@@ -97,13 +97,13 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 - Destination: both (`folder-core` for optional recursive/scoped search behind summaries in `discovery.rs` and wiring `TierThresholds` + mass-share predicate into `selection::rollup`; `folder-oc2` for exposing behind-summary search and `tierMassShare` gating).
 - How: adapt onto `folder-core`'s existing `tiers.rs` / `selection.rs` / `discovery.rs` / `retrieval.rs` and `folder-oc2`'s existing `summariser_plan`. Do not re-port bili's `BlockContent` `one`/`full` cache or preflight loop.
 - Effort: small-medium (3-5 days).
-- Risk: low-medium. Must preserve `folder/docs/roadmap.md` disclosure boundaries (retired/invalidated material must never silently surface as current context) and add the missing mixed-child-plus-direct-message retrieval test noted in `2026-12-22-bili-44-77-vs-acp-rust` (#56/#61).
+- Risk: low-medium. Must preserve `folder/docs/roadmap.md` disclosure boundaries (retired/invalidated material must never silently surface as current context) and add the missing mixed-child-plus-direct-message retrieval test noted in an internal report (#56/#61).
 - Verification gate: Unit tests for `tierMassShare` gating on large windows, mixed child-summary + direct-message `OneTierUp` vs `Full` ordering, and scoped behind-summary search returning exact block/row provenance without mutating state.
 - Depends on / blocks: independent of async folding; improves long-session stability.
 
 ### 6. Compression ergonomics from 2026-12-22 (block titles, status surface, partial restore, unknown-block handling, overlap refusal)
 
-- Source: `system/Meta/reports/2026-12-22-bili-compression-session-findings-and-agent-ergonomics.md`, PR #87 (`f690a7337`, merge `843e15fa3`), PR #85 (`d1aa43dea`, merge `a25b70691`), `d624ca182`. Status: merged on `2026-11-18_affinity-shipping` (not yet live in the 2026-12-22 report's `54b44e230` run).
+- Source: an internal report, PR #87 (`f690a7337`, merge `843e15fa3`), PR #85 (`d1aa43dea`, merge `a25b70691`), `d624ca182`. Status: merged on `2026-11-18_affinity-shipping` (not yet live in the 2026-12-22 report's `54b44e230` run).
 - What it is: Five UX fixes discovered in live agent sessions: (a) readable 80-char block titles skipping `Constraints:` headers (`kernel/src/panel/topic.ts:1-54`); (b) honest fold status showing exact gate state (`src/fold-gate.ts`) and automatic-fold receipt attribution; (c) partial/range restore (`startId`/`endId`) with `mNNNNN` ref labels in plugin mode without CCR; (d) unknown-block errors listing active blocks; (e) overlap refusals naming the first usable unfolded run meeting `minCompressRange`.
 - Folder today: partial.
   - Unknown-block handling: already there in both `folder-core` (`RefError::UnknownBlock`, `discovery::Error::Unknown`) and `folder-oc2` (`no longer available: <why>`, `main.rs:5116-5325`).
@@ -120,7 +120,7 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 
 ### 7. Working defaults, kept separate as policy, not core (20K range, 8K tail, 2K summary target, 12K output floor, looser waterlines)
 
-- Source: `src/compress-settings.ts:427-444`, `src/config.ts:247-257, 662-671`, `src/server/fold-request.ts:16-24` (`aeacf1081`), `src/fold-planner.ts:34, 392`, `folder/docs/folding.md`, `2026-12-21-bili-lean-summaries/REPORT.md`, `2026-12-22-bili-compression-session-findings-and-agent-ergonomics.md`. Status: live working config in bili (`foldRangeTokens: 20_000`, `foldKeepTailTokens: 8_000`, `foldSummaryTokens: 2_000`, `foldOutputBudget: max(target+4K, 12_000)`, `foldStartTokens: 500_000`, forced slack `2_000`) vs generic repo defaults (`50_000` / `16_000` / `2_000` / `80_000`) and 40K offline replay cell.
+- Source: `src/compress-settings.ts:427-444`, `src/config.ts:247-257, 662-671`, `src/server/fold-request.ts:16-24` (`aeacf1081`), `src/fold-planner.ts:34, 392`, `folder/docs/folding.md`, an internal report, an internal report. Status: live working config in bili (`foldRangeTokens: 20_000`, `foldKeepTailTokens: 8_000`, `foldSummaryTokens: 2_000`, `foldOutputBudget: max(target+4K, 12_000)`, `foldStartTokens: 500_000`, forced slack `2_000`) vs generic repo defaults (`50_000` / `16_000` / `2_000` / `80_000`) and 40K offline replay cell.
 - What it is: Empirical tuning profile that produced 50-75:1 compression and clean 2K summaries in live DeepSeek-Flash runs, explicitly separated from kernel invariants and from bili's 50K/16K generic defaults and Vault-hardcoded `DEFAULT_VERBATIM_PATHS`.
 - Folder today: partial / in conflict.
   - `folder-core` `src/settings.rs` intentionally has zero defaults, no parser, and no profile loader (good boundary — keep it that way).
@@ -138,12 +138,12 @@ Every commit/report after 2026-12-21 was audited against `folder` and `folder-oc
 
 | Bili item (post-2026-12-21) | Source & status | Folder today | Destination & how | Effort / risk |
 |---|---|---|---|---|
-| **Tool-prohibition + warm-cache retry** (R5) vs R3/R4 KV collapse | PR #42 (`caed87aa6`, `f58a96924`), `2026-12-21-bili-async-fold-tool-prefix-fix` (merged/live) | Missing in `folder-oc2` (not triggered yet because `Generate.text` sends no tools) | `folder-oc2`: port contract (keep `tools` + `tool_choice` inherited; forbid tools in prompt; 1 immediate retry on tool-call-present) before any shared-prefix summarizer | Small / high cache risk if omitted |
+| **Tool-prohibition + warm-cache retry** (R5) vs R3/R4 KV collapse | PR #42 (`caed87aa6`, `f58a96924`), an internal report (merged/live) | Missing in `folder-oc2` (not triggered yet because `Generate.text` sends no tools) | `folder-oc2`: port contract (keep `tools` + `tool_choice` inherited; forbid tools in prompt; 1 immediate retry on tool-call-present) before any shared-prefix summarizer | Small / high cache risk if omitted |
 | **Issue #69: reused/renumbered message IDs** + `MESSAGE-IDENTITY.md` hazard | PR #78 (`47e6836f3`: `30905b23c`, `9a5666aac`) (merged) | Already prevented in `folder-core` (`History::push_item` monotonic `MsgId`, `src/history.rs:131-138`) and OC2 (`plugin/index.ts:1267` host IDs) | Spec/tests only: do NOT adopt `MESSAGE-IDENTITY.md` content-hash + occurrence-number IDs without #69 collision/reap invariants | Small / P1 data-loss risk if ignored on a non-OC2 client |
 | **Issue #82: generation boundary evidence** (own receipts only) | PR #83 (`54b44e230`, `68423ecd3`) (merged) | N/A in `folder-core` (uses typed `Epoch`/`HistoryRev`, not regex scans of `mNNNNN` in text) | Do not bring code; port negative invariant (never infer ledger reset from arbitrary `mNNNNN` strings in user/tool text) | Trivial / prevents false cache-busting resets |
 | **Issue #79: invariant judge compress carrier** | PR #80 (`bc0a13b33`, `14670a734`) (merged) | N/A (`folder` has no external invariant judge) | Spec/tests only: if an external telemetry/audit judge is added, exempt fold-creating call IDs + covered IDs | Trivial / observability only |
 | **Issue #88/#89: fold instruction leak + open-request hallucination** | PR #89 (`4b3648318`, `20325f445`) (merged; live-tested 2026-12-24) | Missing in `folder-oc2` | `folder-oc2`: port v4 prompt + `dropFoldInstructionEchoes` (covered in Candidate 2) | Small / low |
-| **Triage #44–#77 cross-check (`2026-12-22-bili-44-77-vs-acp-rust`)** | `2026-12-22-bili-44-77-vs-acp-rust/REPORT.md` (audit) | Exposes 4 concrete `folder-oc2` bugs today: `#44` unbounded `rowsBases` leak (`plugin/index.ts:659-687`), `#45` unbounded request queue (`plugin/index.ts:726-762`), `#51` reverse error treating post-commit metadata failure as refusal (`plugin/index.ts:2143`), `#53` standing proposal replaced on replan (`main.rs:6010-6027`), plus `#58/#59/#60` returning with prefix alignment and `#48` missing `Truncated` test | `folder-oc2` + `folder-core` tests: fix `#44`, `#45`, `#51`, `#53` directly in `folder-oc2`; add `#48` and `#56/#61` tests in `folder-core` | Small-medium / prevents production leaks and wasted spend |
+| **Triage #44–#77 cross-check** | an internal report (audit) | Exposes 4 concrete `folder-oc2` bugs today: `#44` unbounded `rowsBases` leak (`plugin/index.ts:659-687`), `#45` unbounded request queue (`plugin/index.ts:726-762`), `#51` reverse error treating post-commit metadata failure as refusal (`plugin/index.ts:2143`), `#53` standing proposal replaced on replan (`main.rs:6010-6027`), plus `#58/#59/#60` returning with prefix alignment and `#48` missing `Truncated` test | `folder-oc2` + `folder-core` tests: fix `#44`, `#45`, `#51`, `#53` directly in `folder-oc2`; add `#48` and `#56/#61` tests in `folder-core` | Small-medium / prevents production leaks and wasted spend |
 | **Upstream governance patterns in `IDEAS.md`** (config lifecycle ledger, deterministic rollout bucketing, foreign compaction interception, shadow storage migration) | `folder/IDEAS.md` (spec-only idea) | Missing (`folder/src/rollout.rs` is a Codex JSONL parser, not rollout bucketing) | `folder-oc2` / repo CI: adopt config lifecycle ledger early; defer shadow storage migration until storage format changes | Small (ledger) / medium (foreign compaction) |
 | **Zombie self-heal (#2155), Windows socket/health/launcher fixes (#4380, #4341, #707)** | `db38e09a9`, `2358044be`, `29ad0fc15`, `f04425477` (merged) | N/A | Do not bring (bili Node server / Windows launcher glue) | — |
 
@@ -171,7 +171,7 @@ Very little TypeScript code should be ported; port only narrow, pure logic and f
 
 ### 3. Bili / OpenCode / pi-specific glue to leave behind
 
-- Entire `workspaces/billion-context/pi-subagents/` subtree (v0.2.2, `@earendil-works/pi-*` peer deps, `PI_ACP_FORK_HOST=1` host gate, fleet widget/footer UI, `Symbol.for("acp-delegate.embedded")` singleton).
+- Entire `billion-context/pi-subagents/` subtree (v0.2.2, `@earendil-works/pi-*` peer deps, `PI_ACP_FORK_HOST=1` host gate, fleet widget/footer UI, `Symbol.for("acp-delegate.embedded")` singleton).
 - Bili's synthetic `compress` tool-call round trip and `v1RuntimeCallId` tuple-matching fallback (`src/trusted-fold-apply.ts`, `opencode-native.ts`) — `folder-oc2` already has a trusted daemon `commit` protocol.
 - Bili Node HTTP proxy server, launcher, and Windows process glue (`src/server.ts`, `src/instance.ts`, `src/session-self-heal.ts`, #707, #2155, #4341, #4380).
 - Bili's `foldSessionScope` file-only rollout allowlist, `promptPack: "lean"` legacy pack indirection, `DEFAULT_VERBATIM_PATHS` Vault hardcoding, `mergeCompress` global-only bypass hacks, and `BILI_FOLD_START_TOKENS` 500K manual-compress floor inside automatic scheduling.
@@ -201,12 +201,12 @@ Very little TypeScript code should be ported; port only narrow, pure logic and f
 ## Smallest next buildable slice
 
 **Slice 1A — `folder-oc2` v4 prompt, ergonomics, and leak/bug cleanup (no `folder-core` ABI changes required):**
-- Update `SUMMARY_INSTRUCTIONS` / `ROLLUP_INSTRUCTIONS` in `workspaces/folder-oc2/project/src/main.rs` to v4 (`internal request` notice + marked `Constraints:` section + 2K writing target separate from acceptance bound) and add `dropFoldInstructionEchoes` validation on `commit`.
+- Update `SUMMARY_INSTRUCTIONS` / `ROLLUP_INSTRUCTIONS` in `folder-oc2/project/src/main.rs` to v4 (`internal request` notice + marked `Constraints:` section + 2K writing target separate from acceptance bound) and add `dropFoldInstructionEchoes` validation on `commit`.
 - Add display-only `blockTitle` skipping `Constraints:` to `protocol/checkpoint-envelope.txt` / status output, and list active blocks in `expand` unknown-handle replies.
-- Fix `#44` (`rowsBases` eviction), `#45` (bounded plugin queue), and `#51` (post-commit metadata error classification) in `workspaces/folder-oc2/plugin/index.ts`.
-- Verification: `cargo test` on CT 104 for `folder-oc2/project` + `folder-oc2/checks` suite (zero paid calls, zero `folder-core` changes, ships immediate summary quality and memory-safety wins).
+- Fix `#44` (`rowsBases` eviction), `#45` (bounded plugin queue), and `#51` (post-commit metadata error classification) in `folder-oc2/plugin/index.ts`.
+- Verification: `cargo test` on the test container for `folder-oc2/project` + `folder-oc2/checks` suite (zero paid calls, zero `folder-core` changes, ships immediate summary quality and memory-safety wins).
 
-## Open decisions (Daniel's only)
+## Open decisions
 
 1. **Where does the final-request-bytes seam live for prefix stability and staged handoff?** Options: (a) local OC2 core patch A + egress hook in `folder-oc2`, (b) a thin local proxy in front of providers, or (c) accept immediate switching on OC2 (no staged handoff) and build staged handoff first for a proxy-capable client.
 2. **Standing proposal policy (#53) before detached async folding:** When a new turn's sync sees a larger or different span while a paid background fold is still in flight or ready, should `folder-oc2` always honor the standing valid proposal (bili's "generate once, apply mandatorily" rule) or allow supersession?

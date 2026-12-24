@@ -5,15 +5,15 @@ at commit `7c28f19d812fcf3e7bd5d8a258d783bd395796b0`. It does not establish
 production readiness, semantic correctness of generated summaries, physical
 power-loss behavior, or scalability.
 
-## CT 104 verification
+## Test container verification
 
-The complete 353-path tracked tree was staged in a new CT 104 directory and
+The complete 353-path tracked tree was staged in a new test-container directory and
 its file contents matched the commit before and after testing. One `cargo test`
 run passed 227 unit/integration tests and one compile-fail doctest, with zero
-failures or ignored tests. It used Rust 1.99.1 on CT 104, not a local compiler.
+failures or ignored tests. It used Rust 1.99.1 on the test container, not a local compiler.
 Extracted permission modes differed by group-write bits; executable bits were
 preserved. The separate host-integration demo crate was not built or tested.
-See `docs/evidence/2026-10-31-ct104-baseline-7c28f19.md` for exact commands,
+See `docs/evidence/2026-10-31-baseline-7c28f19.md` for exact commands,
 the retained log and manifest, environment, and limitations. This single run
 does not establish portability, repeatability, or benchmark performance.
 
@@ -23,7 +23,7 @@ does not establish portability, repeatability, or benchmark performance.
   `src/`, `tests/`, `examples/`, the Cargo manifests, and relevant contracts;
   it deliberately excludes unrelated host-integration demos and prior report
   files. Its per-file manifest is
-  `/mnt/vault/system/Meta/reports/acp-rust-baseline-7c28f19/fixtures/MANIFEST.md`
+  `<private-notes>`
   (SHA-256 `a287d61687d4364b510ce46eab3b92a0b2f7908c097edec7cebbc07d28c76b9f`).
 - At fixture staging, the `src/` and `tests/` fixture directories compared
   equal to the then-current working tree using `git diff --no-index --quiet`;
@@ -33,7 +33,7 @@ does not establish portability, repeatability, or benchmark performance.
   `{"ok":true,"gate":"first-review-payload","hits":[]}`. The review sandbox
   `acp-rust-7c28f19-baseline` had tree digest
   `sha256:d40a8154afbb16b94f201495298dbce401679f1ed3f148553e9c627fe7f743f3`
-  and no execution presets; Rust execution was restricted to CT 104. The
+  and no execution presets; Rust execution was restricted to the test container. The
   reviewer therefore could not independently execute Rust behavior under the
   review sandbox, and any behavior-based findings require separate verification.
 - The byte-identical `docs/kernel-v2-contract.md` contains historical review
@@ -85,11 +85,11 @@ recursive provenance-cycle checking at potentially large depths. Additional
 lower-severity observations concerned codec allocation and count bounds, and
 dependencies between block-reference validation and later indexing. These are
 observations, not confirmed defects; the reviewer provided no behavioral
-execution receipts. A separate test-file review and bounded CT 104
+execution receipts. A separate test-file review and bounded test-container
 investigation were requested. Neither a complete review nor a pass is claimed.
 
-The bounded CT 104 investigation is recorded in
-`docs/evidence/2026-10-31-ct104-blockspan-and-acyclic-recursion.md`. In its
+The bounded test-container investigation is recorded in
+`docs/evidence/2026-10-31-blockspan-and-acyclic-recursion.md`. In its
 single-message, all-active-block workload, instrumentation counted 359,400
 binding visits in the 600th prepare and 720,000 during a 600-block render.
 Accept-side revalidation dominated prepare time at that size. Measured ordinary
@@ -104,10 +104,10 @@ durable_crash,findings,lifecycle,slice}.rs` and the three core contracts. It
 did not inspect implementation or execute the tests. Its concerns include a
 missing discriminating test of reference error precedence when multiple fields
 are wrong; two focused tests have since been added in `tests/conformance.rs`.
-On CT 104, a clean full run with this uncommitted test-only delta passed 229
+On the test container, a clean full run with this uncommitted test-only delta passed 229
 unit/integration tests and one doctest. Two isolated reorder mutations each
 made both new tests fail; see
-`docs/evidence/2026-10-31-ct104-a3-reference-precedence-tests.md` for the
+`docs/evidence/2026-10-31-a3-reference-precedence-tests.md` for the
 precise mutations and the stale-build incident requiring a clean rebuild. An
 independent targeted review of the test delta requested revision. This later tree is
 not the pinned baseline. The reviewer's claimed gap at the exact rollback
@@ -129,13 +129,12 @@ an old reference after recovery. The labels were corrected and a
 recovery-specific test added, without production changes; a separate clean CT
 104 run passed 230 unit/integration tests and one doctest. The test and its
 independent second-fault control were each discriminated by targeted mutations.
-See `docs/evidence/2026-10-31-ct104-a3-reference-precedence-revision.md`.
+See `docs/evidence/2026-10-31-a3-reference-precedence-revision.md`.
 An independent read-only review of the revised test delta identified an
 incorrect explanation of why a view was absent after recovery. The test name,
 comments and evidence now correctly say it was never committed; the reviewer
 rechecked that correction and found the material finding resolved, with no new
-material defect in the test code. The corrected test delta passed the full
-CT 104 suite again (230 unit/integration tests and one doctest). The review did
+material defect in the test code. The corrected test delta passed the full test-container suite again (230 unit/integration tests and one doctest). The review did
 not execute Rust or independently verify the remote mutation results. See §9
 of the revision evidence for tested-byte hashes and correction details. The
 earlier reviewer also flagged
@@ -146,7 +145,7 @@ store identities are allowed to alias, nor a reason to change the settled
 identity model in this slice. Review execution was unavailable; behavioral
 claims were not independently executed by the reviewer.
 
-The test worker reported running `chmod +x /root/*.sh` on CT 104, potentially
+The test worker reported running `chmod +x <workdir>/*.sh` on the test container, potentially
 adding executable permissions to unrelated existing scripts. Their previous
 modes were not captured, so they cannot safely be restored from this evidence;
 file contents were not changed by that command. The resulting read-only
@@ -182,7 +181,7 @@ The C3 test-coverage gap was identified as Medium and remediated in `540188a`;
 the subsequent scoped passes reported no outstanding Defect-, High- or
 Medium-class findings. Baseline verdict: **PASS with the limitations below**;
 this is not a production-readiness or complete blind-review claim. Test outcomes on
-`540188a` were verified by a clean CT 104 run (232 runs, 0 failed); the tracked
+`540188a` were verified by a clean test-container run (232 runs, 0 failed); the tracked
 tree was verified equal to the commit. slop-gate 0.7.4 was additionally run as
 supplementary structural evidence (baseline index clean; one Low `near_clone`
 in test scaffolding on the remediation delta).
@@ -196,7 +195,7 @@ this baseline):
    (traceability gap only).
 3. near-clone test-scaffolding duplication flagged by slop-gate
    (`tests/lifecycle.rs:174` vs `:360`).
-4. Evidence-citation staleness: `docs/evidence/2026-10-31-ct104-baseline-7c28f19-cargo-test.log`
+4. Evidence-citation staleness: `docs/evidence/2026-10-31-baseline-7c28f19-cargo-test.log`
    cites `7c28f19`; the `540188a` suite was verified separately.
 5. Doc clarity: §6 row `kernel-v2-contract.md:455` names its test without a
    runnable path; in-memory `src/journal.rs` is easy to mistake for the store.

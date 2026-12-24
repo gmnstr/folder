@@ -116,7 +116,7 @@ that a run of a thousand slots with every other message dropped has no span is t
 those windows are refused by the contiguity question alone.
 `a_sparse_projection_has_no_span` is the behavioural guard at that size — it asserts the answer,
 not a duration; the cost was measured once, in
-`docs/evidence/2026-11-01-ct104-selection-index.md`.
+`docs/evidence/2026-11-01-selection-index.md`.
 
 The restored-block rule is the mirror image: the block's text is back inline, the accounting
 points at nothing, and the message-level cover check therefore cannot see it — but the kernel

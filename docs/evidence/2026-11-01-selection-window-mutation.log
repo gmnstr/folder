@@ -1,0 +1,47 @@
+hostfile_replace_entries: mkstemp: Read-only file system
+   Compiling acp-transaction-prototype v0.1.0 (<workdir>/acp-select-impl/neg3)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.15s
+     Running tests/policy.rs (target/debug/deps/policy-f2099fa9d68ed8dc)
+
+running 25 tests
+test a_commit_that_omitted_selected_material_is_refused_before_planning ... ok
+test a_group_cut_by_the_recent_tail_does_not_starve_the_prefix ... ok
+test a_commit_that_pinned_selected_material_is_named_before_the_kernel_is_asked ... ok
+test a_dropped_message_outside_the_span_is_carried_not_resurrected ... ok
+test a_middle_span_commits_and_keeps_both_neighbours ... ok
+test a_newline_inside_a_message_is_not_a_message_boundary ... ok
+test a_moved_epoch_is_refused_rather_than_planned ... ok
+test a_moved_history_revision_is_refused_rather_than_planned ... ok
+test a_partial_group_is_never_proposed ... ok
+test a_render_view_names_the_revision_it_rendered ... ok
+test a_pinned_message_at_the_head_of_a_run_does_not_starve_the_rest_of_it ... ok
+test a_pinned_message_is_refused_and_still_renders ... ok
+test a_span_keeps_each_message_identity_and_group ... ok
+test a_render_view_is_not_a_base_view ... ok
+test a_selection_reports_the_movement_it_cannot_prevent ... ok
+test a_restored_block_is_never_inside_the_proposed_span ... ok
+test a_summary_the_kernel_would_refuse_is_refused_locally ... ok
+test an_empty_selection_proposes_nothing ... ok
+test material_between_two_refusals_is_still_proposed ... FAILED
+test the_committed_plan_cannot_be_accepted_twice ... ok
+test the_kernel_names_a_group_cut_at_the_head ... ok
+test an_independent_commit_leaves_the_selection_usable ... ok
+test the_policy_never_touches_the_kernel ... ok
+test the_policy_proposes_the_gap_between_a_summary_and_the_recent_tail ... ok
+test the_same_projection_selects_the_same_span ... ok
+
+failures:
+
+---- material_between_two_refusals_is_still_proposed stdout ----
+
+thread 'material_between_two_refusals_is_still_proposed' (424849) panicked at tests/policy.rs:357:40:
+the material between the two refusals is foldable
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    material_between_two_refusals_is_still_proposed
+
+test result: FAILED. 24 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test policy`

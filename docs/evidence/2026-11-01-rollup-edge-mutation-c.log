@@ -1,0 +1,63 @@
+   Compiling acp-transaction-prototype v0.1.0 (<workdir>/acp-edge-1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.19s
+     Running tests/policy.rs (target/debug/deps/policy-f2099fa9d68ed8dc)
+
+running 40 tests
+test a_commit_that_omitted_selected_material_is_refused_before_planning ... ok
+test a_commit_that_pinned_selected_material_is_named_before_the_kernel_is_asked ... ok
+test a_middle_span_commits_and_keeps_both_neighbours ... ok
+test a_moved_history_revision_is_refused_rather_than_planned ... ok
+test a_dropped_message_outside_the_span_is_carried_not_resurrected ... ok
+test a_newline_inside_a_message_is_not_a_message_boundary ... ok
+test a_group_cut_by_the_recent_tail_does_not_starve_the_prefix ... ok
+test a_partial_group_is_never_proposed ... ok
+test a_pinned_message_at_the_head_of_a_run_does_not_starve_the_rest_of_it ... ok
+test a_moved_epoch_is_refused_rather_than_planned ... ok
+test a_render_view_names_the_revision_it_rendered ... ok
+test a_restored_block_is_never_inside_the_proposed_span ... ok
+test a_rollup_asks_for_the_level_its_children_justify ... ok
+test a_pinned_message_is_refused_and_still_renders ... ok
+test a_rollup_over_a_block_that_is_gone_is_refused ... ok
+test a_rollup_at_the_top_of_the_scale_is_refused ... ok
+test a_refolded_child_refuses_the_stale_rollup ... ok
+test a_rollup_policy_below_two_children_is_off ... FAILED
+test a_render_view_is_not_a_base_view ... ok
+test a_rollup_over_non_adjacent_blocks_is_refused ... ok
+test a_span_keeps_each_message_identity_and_group ... ok
+test a_rollup_respects_the_fan_in_cap ... ok
+test a_top_of_scale_block_does_not_starve_later_pairs ... ok
+test a_view_issued_before_an_omission_does_not_still_hold_it ... ok
+test a_selection_reports_the_movement_it_cannot_prevent ... ok
+test a_window_is_not_proved_by_its_endpoints_alone ... ok
+test a_window_that_spans_a_hidden_message_is_refused ... ok
+test an_adjacent_pair_of_blocks_rolls_up ... ok
+test an_empty_selection_proposes_nothing ... ok
+test an_independent_commit_leaves_the_selection_usable ... ok
+test the_committed_plan_cannot_be_accepted_twice ... ok
+test a_summary_the_kernel_would_refuse_is_refused_locally ... ok
+test the_kernel_names_a_group_cut_at_the_head ... ok
+test the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again ... ok
+test the_kernel_still_accepts_a_rollup_the_policy_would_refuse ... ok
+test the_policy_never_touches_the_kernel ... ok
+test material_between_two_refusals_is_still_proposed ... ok
+test the_policy_proposes_the_gap_between_a_summary_and_the_recent_tail ... ok
+test the_same_projection_selects_the_same_span ... ok
+test a_sparse_projection_has_no_span ... ok
+
+failures:
+
+---- a_rollup_policy_below_two_children_is_off stdout ----
+
+thread 'a_rollup_policy_below_two_children_is_off' (468948) panicked at tests/policy.rs:1345:5:
+assertion `left == right` failed: a cap of zero selects nothing; it is not an unbounded fan-in
+  left: Some(Rollup { children: [BlockId(1), BlockId(2), BlockId(3)], covered: [MsgId(1), MsgId(2), MsgId(3), MsgId(4), MsgId(5), MsgId(6)], versions: [0, 0, 0], tier: 2 })
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_rollup_policy_below_two_children_is_off
+
+test result: FAILED. 39 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+error: test failed, to rerun pass `--test policy`

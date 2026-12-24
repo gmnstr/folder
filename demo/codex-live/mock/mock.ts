@@ -1,6 +1,6 @@
 // mock — a Responses-API upstream that streams a short assistant message per turn.
 //
-// Shapes follow /root/codex/codex-rs/core/tests/common/responses.rs on CT 104.
+// Shapes follow <workdir>/codex/codex-rs/core/tests/common/responses.rs on the test container.
 // Nothing here is model logic: turn ordinal N answers "ack <N>" (or a function
 // call on MOCK_TOOL_TURN) so the transcript is auditable at a glance.
 

@@ -1,16 +1,16 @@
 # RUNLOG — commands actually run, in order, failures included
 
 All from this container unless marked **[104]**. Key:
-`<ssh-key>`, host `root@<proxmox-host>`, `pct exec 104`.
+`<ssh-key>`, host `<lab-host>`, `<in-container>`.
 
 ## 0. Recon
 
 ```
-ssh -i <key> root@<proxmox-host> 'pct exec 104 -- bash -lc "codex --version"'      # 0.165.0-alpha.1.2
+ssh -i <key> <lab-host> '<in-container> bash -lc "codex --version"'      # 0.165.0-alpha.1.2
 ssh … 'codex exec --help'                                                        # subcommands: resume, fork, review
 ssh … 'codex exec resume --help'                                                 # [SESSION_ID] [PROMPT], --last
 ```
-Read on CT 104: `codex-rs/codex-api/src/sse/responses.rs` (parser), `codex-rs/codex-api/src/common.rs`
+Read on the test container: `codex-rs/codex-api/src/sse/responses.rs` (parser), `codex-rs/codex-api/src/common.rs`
 (request struct — no `instructions` field), `codex-rs/core/tests/common/responses.rs` (SSE fixtures),
 `codex-rs/app-server-test-client/src/loopback_responses_server.rs` (minimal loopback),
 `codex-rs/model-provider-info/src/lib.rs:112-184` (only `wire_api = "responses"`),
@@ -19,7 +19,7 @@ Read on CT 104: `codex-rs/codex-api/src/sse/responses.rs` (parser), `codex-rs/co
 ## 1. Vendoring the kernel
 
 ```
-cp -r /mnt/vault/workspaces/acp-rust /tmp/work/acp-live/vendor/acp-kernel   # 261 MB: included target/
+cp -r <repo> /tmp/work/acp-live/vendor/acp-kernel   # 261 MB: included target/
 mv /tmp/work/acp-live/vendor/acp-kernel /tmp/work/vendor-junk-acp-rust      # rm -rf denied by policy
 cp -r <src, tests, Cargo.toml, Cargo.lock, README.md> /tmp/work/acp-live/vendor/acp-kernel   # 280 KB
 ```
@@ -37,7 +37,7 @@ Kernel API matched the brief except `Host::accept(&prepared)` (one arg, returns
 error: failed to download `memchr v2.8.0`
 Caused by: attempting to make an HTTP request, but --offline was specified
 ```
-CT 104's cargo cache has serde/serde_json but not `memchr`. Fixed by vendoring locally:
+the test container's cargo cache has serde/serde_json but not `memchr`. Fixed by vendoring locally:
 
 ```
 cd project && cargo vendor --offline ../vendor-crates     # 7.1 MB, 11 crates
@@ -64,7 +64,7 @@ run 20261030-125316  FATAL: proxy did not come up
 run 20261030-125345  all 5 exit 0, but mock-requests/ empty
     mock.log: error: Failed to start server. Is port 18002 in use?  EADDRINUSE
     → a mock from run 125214 was still alive and answered every request,
-      writing its records into the OLD run's directory. `fuser` is not installed on CT 104.
+      writing its records into the OLD run's directory. `fuser` is not installed on the test container.
 run 20261030-125416  same taint
 run 20261030-125447  clean: 5/5 exit 0, fresh pids, mock-requests/001..005.json
 ```
@@ -171,7 +171,7 @@ run 20261030-130542-folds
   block [1] once, refs 4/4 on every projected turn — identical to 20261030-130024-folds
 ```
 
-Pulling evidence: `pct pull 104 /tmp/new-evidence.tgz …` — the tar is built *inside* CT 104, so it
+Pulling evidence: `<copy-from-container> /tmp/new-evidence.tgz …` — the tar is built *inside* the test container, so it
 must be pulled to the host first; a direct `scp` of `/tmp/new-evidence.tgz` fails with
 `No such file or directory` on the host.
 
@@ -207,7 +207,7 @@ The two dependency findings are suppressed in `.slop-gate.toml` at exact locatio
 kernel path dependency; line 15, `serde_json` for NDJSON), with the reason inline. No threshold was
 touched.
 
-Did the split change behaviour? Both trees were deployed on CT 104 — the committed one at
+Did the split change behaviour? Both trees were deployed on the test container — the committed one at
 `/tmp/pkg3/acp-rust/demo/codex-live`, the pre-split one at `/tmp/pkg4/acp-rust/demo/codex-live` —
 and the three scenarios were run on each:
 
@@ -437,19 +437,19 @@ exit=0
 That run's own logs: 0 `failures.log` lines, 19/19 assertions, 8/8 retry checks, 5/5 turns, and
 the header verdicts `ok, ok, ok, warned:fold_refused, ok`.
 
-The same tree was then deployed to CT 104 (`h1-runner`, reached through the Proxmox node `lab` at
-`10.250.250.6` — a different node from `10.250.250.2`, whose `pct list` has no 104; checking one
-node and concluding the guest was gone was the same mistake as the `command -v` one), which has
-`codex-cli 0.165.0-alpha.1.2` and `cargo` at `/root/.cargo/bin/cargo`:
+The same tree was then deployed to the test container (reached through the lab host at
+`<lab-host>`; a second lab host has no such container, so checking one
+host and concluding the container was gone was the same mistake as the `command -v` one), which has
+`codex-cli 0.165.0-alpha.1.2` and `cargo` at `<workdir>/.cargo/bin/cargo`:
 
 ```
-$ pct exec 104 -- bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live && SCENARIO=folds bash run.sh'
+$ <in-container> bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live && SCENARIO=folds bash run.sh'
 -- cargo build (offline)
 error: failed to download `memchr v2.8.0`        # §2's cache gap, still there
 FATAL: cargo build failed (full output in …/logs/build.log)
-$ pct exec 104 -- bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live/project && cargo fetch'
+$ <in-container> bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live/project && cargo fetch'
   Downloaded memchr v2.8.0 …
-$ pct exec 104 -- bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live && SCENARIO=folds bash run.sh'
+$ <in-container> bash -lc 'cd /tmp/pkg5/acp-rust/demo/codex-live && SCENARIO=folds bash run.sh'
 == RUN OK: 20261030-163436-folds ==
 ```
 

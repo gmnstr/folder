@@ -8,8 +8,9 @@
 # Here the tree is packed from this working copy, every step stops the run on
 # its first failure, and the only thing the report has to name is the commit.
 #
-# Rust and Lean run only on CT104 (10.250.250.6) inside its LXC, per the
-# workspace rule: no Rust toolchain is installed or driven on the vault host.
+# Rust and Lean run only inside the test container, reached through the lab host
+# named by VERIFY_REMOTE, per the workspace rule: no Rust toolchain is installed or
+# driven on the machine that runs this script.
 # The working copy is packed, shipped over ssh, unpacked with --no-same-owner
 # (a root-owned extraction, so git does not refuse the checkout as dubious
 # ownership) and removed again on exit.
@@ -18,12 +19,14 @@
 #   ./verify.sh              # Lean build, axiom sweep, kernel tests
 #   ./verify.sh --oc2        # ... and build + run the OC2 checks against it
 #   ./verify.sh --evidence   # refuse a dirty tree: the run then describes HEAD
-#   ./verify.sh --keep       # leave the staged tree on CT104 for inspection
+#   ./verify.sh --keep       # leave the staged tree in the container for inspection
 #
-# Environment:
-#   VERIFY_REMOTE   ssh target of the Proxmox node   (default root@10.250.250.6)
-#   VERIFY_CT       LXC id to run inside              (default 104)
-#   VERIFY_SSH_KEY  identity file                     (default the vault key)
+# Required: VERIFY_REMOTE, VERIFY_CT and VERIFY_SSH_KEY. The script has no default for
+# any of them. A plain `cargo test` in the repository needs none of them.
+#   VERIFY_REMOTE   ssh target of the lab host that runs the container (user@host)
+#   VERIFY_CT       id of that container on the lab host
+#   VERIFY_SSH_KEY  identity file for VERIFY_REMOTE
+# Optional:
 #   VERIFY_OC2      path to the folder-oc2 checkout      (default ../folder-oc2)
 #   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900, floor 5)
 #   ACP_ALLOW_BUSY_HOST=1  run the OC2 checks although a folder-oc2d is already
@@ -54,9 +57,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAME="$(basename "$ROOT")"
-REMOTE="${VERIFY_REMOTE:-root@10.250.250.6}"
-CT="${VERIFY_CT:-104}"
-KEY="${VERIFY_SSH_KEY:-/mnt/vault/.private/ssh-keys/active/id_ed25519_proxmox}"
+REMOTE="${VERIFY_REMOTE:-}"
+CT="${VERIFY_CT:-}"
+KEY="${VERIFY_SSH_KEY:-}"
+# The container tool of the lab host; the script names it once, here.
+LXC=pct
 OC2="${VERIFY_OC2:-$ROOT/../folder-oc2}"
 OC2_NAME="$(basename "$OC2")"
 
@@ -71,7 +76,7 @@ for arg in "$@"; do
     --oc2) RUN_OC2=1 ;;
     --keep) KEEP=1 ;;
     --evidence) EVIDENCE=1 ;;
-    -h|--help) sed -n '2,51p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,54p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "verify.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -99,6 +104,14 @@ if [ "$CHECK_BUDGET_S" -lt 5 ]; then
   die "CHECK_BUDGET_S is below the 5 s floor: $CHECK_BUDGET_S — a budget that expires healthy checks is a budget defect, not a hang"
 fi
 
+# Each setting is required before any work starts: a run without one would otherwise
+# fail partway, after the tree was packed. A plain `cargo test` needs none of them.
+for setting in VERIFY_REMOTE:"$REMOTE" VERIFY_CT:"$CT" VERIFY_SSH_KEY:"$KEY"; do
+  name="${setting%%:*}"
+  value="${setting#*:}"
+  [ -n "$value" ] || die "$name is required: set it to the lab host, container or key this script uses (see the Environment list above). A plain cargo test needs none of VERIFY_REMOTE, VERIFY_CT or VERIFY_SSH_KEY."
+done
+
 # Run a script (stdin, quoted heredoc) inside the container. Every argument is
 # passed as one positional argument (`%q`, so a list of check names arrives as a
 # list and not as one argument), so nothing in the script body is expanded twice:
@@ -122,12 +135,12 @@ in_ct() {
     flags="$flags ACP_ALLOW_BUSY_HOST=1"
   fi
   ssh "${SSH_OPTS[@]}" "$REMOTE" \
-    "pct exec $CT -- env HOME=/root PATH=/opt/anprc-tc/elan/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=/opt/anprc-tc/elan$flags /bin/sh -s --$args"
+    "$LXC exec $CT -- env HOME=/root PATH=/opt/anprc-tc/elan/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=/opt/anprc-tc/elan$flags /bin/sh -s --$args"
 }
 
 cleanup() {
   if [ "$KEEP" -eq 1 ]; then
-    printf '\nstaged tree kept at %s on CT %s\n' "$STAGE" "$CT"
+    printf '\nstaged tree kept at %s in container %s\n' "$STAGE" "$CT"
   else
     in_ct "$STAGE" </dev/null >/dev/null 2>&1 <<'SH' || true
 rm -rf "$1"
@@ -178,11 +191,11 @@ TOTAL_DIRTY=$((DIRTY_COUNT + OC2_DIRTY_COUNT))
 # ---------------------------------------------------------------- stage
 say "stage"
 tar -C "$(dirname "$ROOT")" -czf - --exclude=target "$NAME" \
-  | ssh "${SSH_OPTS[@]}" "$REMOTE" "pct exec $CT -- mkdir -p $STAGE && pct exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
+  | ssh "${SSH_OPTS[@]}" "$REMOTE" "$LXC exec $CT -- mkdir -p $STAGE && $LXC exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
   || die "cannot stage folder"
 if [ "$RUN_OC2" -eq 1 ]; then
   tar -C "$(dirname "$OC2")" -czf - --exclude=target "$OC2_NAME" \
-    | ssh "${SSH_OPTS[@]}" "$REMOTE" "pct exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
+    | ssh "${SSH_OPTS[@]}" "$REMOTE" "$LXC exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
     || die "cannot stage folder-oc2"
 fi
 ok "staged at $STAGE"

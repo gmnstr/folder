@@ -15,7 +15,7 @@ when a model asks about something it already saw:
 
 `logs/lifecycle-checks.txt` is the recorded stdout of that run (15 checks, all
 PASS) against
-the adapter built from tree `05ea6d0` on the build host (ct104), copied back and
+the adapter built from tree `05ea6d0` on the build host (the test container), copied back and
 run here with `PROJECT_BIN=/tmp/work/acp-project bun checks/lifecycle.ts`.
 
 What this adds to the run evidence in this directory: those runs prove the

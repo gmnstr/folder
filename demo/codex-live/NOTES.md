@@ -1,6 +1,6 @@
 # acp-live — a real Codex CLI session whose model-visible conversation is produced by the Rust ACP kernel
 
-Working end-to-end demo, all three processes on CT 104 (`<proxmox-host>`, container 104),
+Working end-to-end demo, all three processes on the test container (`<lab-host>`),
 nothing outside `/tmp/acp-live` touched, no real provider credentials anywhere.
 
 ```
@@ -46,16 +46,16 @@ not modified.
 ## Run
 
 ```bash
-# local edit → push → run (CT 104 cannot dial back to this container)
+# local edit → push → run (the test container cannot dial back to this container)
 tar czf /tmp/work/acp-live.tgz --exclude=acp-live/project/target --exclude=acp-live/bin \
   --exclude=acp-live/evidence --exclude='acp-live/smoke*' -C /tmp/work acp-live
-scp -i <key> /tmp/work/acp-live.tgz root@<proxmox-host>:/tmp/acp-live.tgz
-ssh -i <key> root@<proxmox-host> 'pct push 104 /tmp/acp-live.tgz /tmp/acp-live.tgz && \
-  pct exec 104 -- bash -lc "cd /tmp && tar xzf acp-live.tgz && chmod +x acp-live/*.sh"'
-ssh -i <key> root@<proxmox-host> 'pct exec 104 -- bash /tmp/acp-live/run.sh'          # folds scenario
-ssh -i <key> root@<proxmox-host> 'pct exec 104 -- env SCENARIO=tool-fold  bash /tmp/acp-live/run.sh'  # fold + tool pair
-ssh -i <key> root@<proxmox-host> 'pct exec 104 -- env SCENARIO=tool-split bash /tmp/acp-live/run.sh'  # refused pair-splitting fold
-ssh -i <key> root@<proxmox-host> 'pct exec 104 -- env SCENARIO=tool       bash /tmp/acp-live/run.sh'  # no fold at all
+scp -i <key> /tmp/work/acp-live.tgz <lab-host>:/tmp/acp-live.tgz
+ssh -i <key> <lab-host> '<copy-to-container> /tmp/acp-live.tgz /tmp/acp-live.tgz && \
+  <in-container> bash -lc "cd /tmp && tar xzf acp-live.tgz && chmod +x acp-live/*.sh"'
+ssh -i <key> <lab-host> '<in-container> bash /tmp/acp-live/run.sh'          # folds scenario
+ssh -i <key> <lab-host> '<in-container> env SCENARIO=tool-fold  bash /tmp/acp-live/run.sh'  # fold + tool pair
+ssh -i <key> <lab-host> '<in-container> env SCENARIO=tool-split bash /tmp/acp-live/run.sh'  # refused pair-splitting fold
+ssh -i <key> <lab-host> '<in-container> env SCENARIO=tool       bash /tmp/acp-live/run.sh'  # no fold at all
 ```
 
 Evidence lands in `/tmp/acp-live/evidence/<RUNID>-<scenario>/`:
@@ -319,7 +319,7 @@ The four ignored frames can be dropped: a stream of `response.created` + `output
 
 ## The ugly middle
 
-Kept verbatim in `RUNLOG.md`. Short version: a 261 MB vendor copy, `memchr` missing from CT 104's
+Kept verbatim in `RUNLOG.md`. Short version: a 261 MB vendor copy, `memchr` missing from the test container's
 cargo cache, `Bun.spawn` rejecting a FileSink for stderr, a proxy that crashed on a stale variable
 name, an unset `CODEX_BIN`, a stale mock that silently answered an entire run, a fold plan that
 shifted by one because Codex retried a 502, and a JSON `null` that the service read as "a fold with

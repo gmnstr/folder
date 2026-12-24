@@ -1,0 +1,407 @@
+   Compiling acp-transaction-prototype v0.1.0 (<workdir>/acp-select-impl/review4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running unittests src/lib.rs (target/debug/deps/acp_txn-a082ab3465c0b49a)
+
+running 92 tests
+test budget::tests::the_nudge_is_flat_and_monotone ... ok
+test budget::tests::headroom_saturates_and_messages_are_counted ... ok
+test budget::tests::a_summary_costs_only_its_own_text ... ok
+test discovery::tests::a_behind_summary_hit_is_not_fresh_against_a_diverged_history ... ok
+test discovery::tests::a_block_the_projection_does_not_show_is_inspected_without_its_summary ... ok
+test discovery::tests::a_block_hit_is_a_description_of_a_capability_not_a_sandbox ... ok
+test discovery::tests::a_block_the_projection_no_longer_shows_discloses_nothing ... ok
+test discovery::tests::a_covered_message_is_not_disclosed_by_the_current_scope ... ok
+test discovery::tests::a_consumed_child_reports_its_parent_as_its_retirement ... ok
+test discovery::tests::a_consumed_child_is_counted_retired_not_listed_as_a_block ... ok
+test discovery::tests::a_diverged_host_is_refused_before_anything_is_disclosed ... ok
+test discovery::tests::a_hit_from_another_lifetime_is_foreign ... ok
+test discovery::tests::a_hit_quoted_from_a_diverged_history_is_stale_not_fresh ... ok
+test discovery::tests::a_hidden_block_is_counted_as_structure_not_material ... ok
+test discovery::tests::a_hit_does_not_validate_as_a_capability ... ok
+test discovery::tests::a_hit_rechecked_against_a_history_that_never_held_it_is_absent ... ok
+test discovery::tests::a_message_hit_is_not_fresh_against_a_history_that_diverged_elsewhere ... ok
+test discovery::tests::a_projection_that_cannot_be_rendered_is_not_reported_as_hidden ... ok
+test discovery::tests::a_parent_records_the_child_it_consumed ... ok
+test discovery::tests::a_refold_supersedes_a_summary_hit ... ok
+test discovery::tests::a_rewrite_stales_a_hit_by_epoch_before_anything_else ... ok
+test discovery::tests::a_retired_block_is_reported_as_a_retirement_not_as_material ... ok
+test discovery::tests::a_retired_block_invalidates_its_hits ... ok
+test discovery::tests::a_status_describes_the_rendered_projection ... ok
+test discovery::tests::a_retired_block_is_unavailable_behind_its_summary ... ok
+test discovery::tests::an_append_does_not_make_a_hit_stale ... ok
+test discovery::tests::a_summary_hit_is_not_fresh_against_a_diverged_history ... ok
+test discovery::tests::an_empty_pattern_is_refused ... ok
+test discovery::tests::a_summary_hit_quotes_the_anchor_the_projection_shows ... ok
+test discovery::tests::an_append_still_leaves_a_summary_hit_fresh ... ok
+test discovery::tests::a_summary_hit_keeps_its_anchor_when_one_cover_is_withdrawn ... ok
+test discovery::tests::an_empty_projection_has_nothing_to_count ... ok
+test discovery::tests::an_empty_projection_has_nothing_to_disclose ... ok
+test discovery::tests::an_inspection_that_the_projection_shows_carries_the_summary_hit ... ok
+test discovery::tests::an_inspection_keeps_the_anchor_when_the_projection_stops_showing_the_block ... ok
+test discovery::tests::an_unfolded_block_retires_its_rung ... ok
+test discovery::tests::an_inspection_hit_ages_like_any_other_hit ... ok
+test discovery::tests::an_unreconciled_rewrite_cannot_be_inspected ... ok
+test discovery::tests::an_unknown_block_is_named_not_guessed ... ok
+test discovery::tests::an_unreconciled_rewrite_is_refused ... ok
+test discovery::tests::an_unreconciled_rewrite_has_no_status ... ok
+test discovery::tests::folding_a_message_changes_what_is_disclosed_not_what_it_is ... ok
+test discovery::tests::discovery_is_a_read ... ok
+test discovery::tests::historical_material_is_deferred_not_disclosed ... ok
+test discovery::tests::inspecting_a_block_that_is_not_accepted_names_it ... ok
+test discovery::tests::inspection_is_a_read_that_mints_nothing ... ok
+test discovery::tests::matching_is_deterministic ... ok
+test discovery::tests::inspection_refuses_a_history_that_does_not_bind ... ok
+test discovery::tests::restoring_a_block_leaves_it_disclosable_behind_its_summary ... ok
+test discovery::tests::status_is_a_read_that_mints_nothing ... ok
+test discovery::tests::status_refuses_a_history_that_does_not_bind ... ok
+test discovery::tests::the_current_projection_discloses_text_it_shows ... ok
+test discovery::tests::no_view_is_minted_by_asking ... ok
+test discovery::tests::the_limit_truncates_and_says_so ... ok
+test discovery::tests::the_material_behind_a_summary_needs_an_explicit_request ... ok
+test discovery::tests::the_scope_decides_what_a_pattern_can_reach ... ok
+test discovery::tests::the_tiers_are_reported_in_ascending_order_not_creation_order ... ok
+test journal::tests::the_in_memory_host_refuses_a_projection_recovery_would_reject ... ok
+test journal::tests::the_in_memory_host_refuses_a_state_recovery_would_reject ... ok
+test discovery::tests::unfolding_brings_the_text_and_the_hit_back ... ok
+test policy::tests::a_one_message_prefix_is_not_worth_a_summary ... ok
+test policy::tests::the_tail_is_never_proposed ... ok
+test policy::tests::a_projection_that_starts_with_a_summary_proposes_nothing ... ok
+test retrieval::tests::a_child_without_a_binding_position_still_renders ... ok
+test policy::tests::a_span_that_would_split_a_group_is_not_proposed ... ok
+test retrieval::tests::a_projection_slot_resolves_to_its_block ... ok
+test retrieval::tests::one_tier_up_returns_the_material_behind_the_summary ... ok
+test retrieval::tests::retrieval_is_a_read ... ok
+test retrieval::tests::a_retired_block_is_not_retrievable ... ok
+test store::codec::tests::a_declared_length_beyond_the_buffer_is_refused_before_allocating ... ok
+test store::codec::tests::a_two_is_not_a_bool_and_255_is_not_a_tag ... ok
+test store::codec::tests::a_state_round_trips_to_the_same_bytes ... ok
+test store::codec::tests::out_of_order_map_keys_are_not_canonical ... ok
+test store::codec::tests::duplicate_map_keys_are_not_canonical ... ok
+test store::codec::tests::the_spent_ledger_must_ascend ... ok
+test store::codec::tests::trailing_bytes_are_refused ... ok
+test store::crc::tests::a_split_region_hashes_like_the_joined_region ... ok
+test store::codec::tests::an_empty_buffer_is_truncated_and_never_panics ... ok
+test store::crc::tests::a_single_flipped_bit_changes_the_checksum ... ok
+test store::crc::tests::the_pinned_parameters_match_the_reference_vectors ... ok
+test store::floor::tests::a_record_for_another_store_is_refused ... ok
+test store::frame::tests::a_checksum_valid_unknown_kind_is_a_defect_not_an_end_of_log ... ok
+test store::frame::tests::a_complete_payload_without_a_commit_is_a_candidate_not_damage ... ok
+test store::frame::tests::a_frame_round_trips_and_the_scan_ends_on_a_frame_boundary ... ok
+test store::frame::tests::a_payload_from_another_store_is_refused ... ok
+test store::frame::tests::a_preamble_is_checked_before_anything_in_it_is_trusted ... ok
+test tiers::tests::a_parent_sits_above_its_children ... ok
+test store::frame::tests::an_interrupted_write_is_a_tail_but_damage_with_data_after_it_is_a_prefix ... ok
+test tiers::tests::deeper_never_lowers_a_tier ... ok
+test tiers::tests::the_kernel_agrees_with_the_scale ... ok
+test store::file::tests::a_checkpoint_is_only_verified_when_it_is_exactly_the_tip ... ok
+test store::floor::tests::a_record_round_trips_and_a_damaged_one_is_an_error ... ok
+
+test result: ok. 92 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/bin/acp-fold-demo.rs (target/debug/deps/acp_fold_demo-ec5f70585113d8d2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/acp-lifecycle-demo.rs (target/debug/deps/acp_lifecycle_demo-1397382f33d270ca)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/conformance.rs (target/debug/deps/conformance-6fd4acf966fa3348)
+
+running 67 tests
+test a_candidate_altered_after_validation_is_not_committed ... ok
+test a_block_reference_reports_the_first_wrong_field ... ok
+test a_committed_proposal_from_an_older_epoch_is_rejected_not_receipted ... ok
+test a_message_reference_reports_the_first_wrong_field ... ok
+test a_reconciliation_attempt_without_a_rewrite_is_reported_and_writes_nothing ... ok
+test a_published_group_cannot_be_extended_by_appending ... ok
+test a_range_fold_refuses_a_parent_below_its_child_tier ... ok
+test a_retained_message_cannot_also_be_omitted ... ok
+test a_reused_proposal_token_for_a_different_candidate_is_rejected ... ok
+test a_rewrite_that_invalidates_coverage_leaves_an_explicit_gap ... ok
+test a_restore_before_a_range_shifts_the_cover_ordinal ... ok
+test a_view_selection_out_of_history_order_is_rejected_atomically ... ok
+test a_view_issued_after_the_last_commit_is_not_a_durable_capability ... ok
+test a_view_selection_with_an_unknown_identity_is_rejected_atomically ... ok
+test aba_rewrite_back_to_identical_bytes_resurrects_nothing ... ok
+test accept_commits_durably_and_advances_the_log_once ... ok
+test append_advances_revision_and_preserves_identity_content_and_order ... ok
+test an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference ... ok
+test accepted_projection_is_explicit_and_survives_recovery ... ok
+test appending_unrelated_history_leaves_a_complete_group_binding_valid ... ok
+test batch_is_all_or_nothing ... ok
+test changed_group_membership_invalidates_the_block ... ok
+test competing_proposals_from_one_base_commit_cannot_both_apply ... ok
+test an_all_retain_reprojection_after_reconciliation_is_a_commit ... ok
+test changed_content_under_an_unchanged_identity_invalidates_the_block ... ok
+test cover_must_be_reachable_from_the_declared_block ... ok
+test damage_before_the_first_committed_pair_does_not_invent_a_revision ... ok
+test documented_boundary_cross_store_refs_collide_without_a_store_id ... ok
+test duplicate_and_group_splitting_dispositions_are_rejected ... ok
+test duplicate_acceptance_returns_the_receipt_without_reapplying ... ok
+test crash_at_every_record_boundary_recovers_exactly_one_complete_state ... ok
+test fold_is_accepted_and_records_exact_provenance ... ok
+test every_accepted_commit_advances_the_commit_revision ... ok
+test host_accept_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel ... ok
+test identity_alone_does_not_authorise_changed_content ... ok
+test host_reconcile_rejected_by_the_durability_gate_does_not_advance_the_in_memory_kernel ... ok
+test identity_preserving_rewrite_keeps_blocks_under_explicit_reconciliation ... ok
+test inserting_unrelated_content_between_retained_sources_invalidates_the_block ... ok
+test invalidating_a_consuming_parent_drops_the_retired_child_that_names_it ... ok
+test missing_dependency_and_empty_sources_are_rejected ... ok
+test no_op_acceptance_does_not_advance_any_revision ... ok
+test omission_requires_an_explicit_reason_and_retained_pinning_is_allowed ... ok
+test prepare_mutates_nothing ... ok
+test reconcile_without_a_new_epoch_is_rejected ... ok
+test missing_payload_or_swapped_payloads_are_rejected ... ok
+test recovery_rejects_a_committed_projection_that_dangles ... ok
+test recovery_accepts_pinned_coverage_and_a_legal_post_rewrite_gap ... ok
+test recovery_rejects_a_history_that_is_shorter_than_the_committed_binding ... ok
+test recovery_lifts_allocation_counters_above_the_recovered_state ... ok
+test recovery_rejects_a_history_that_contradicts_the_committed_binding ... ok
+test recovery_rejects_accounting_for_a_message_outside_the_binding ... ok
+test reordering_preserved_identities_invalidates_the_block ... ok
+test recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message ... ok
+test rewrite_opens_new_epoch_and_reassigns_order_tokens ... ok
+test rewritten_epoch_rejects_old_references ... ok
+test sources_must_be_declared_in_history_order ... ok
+test rewrite_transitions_are_ordered_by_commit_revision ... ok
+test retry_after_acknowledgement_loss_cannot_reapply_an_old_proposal ... ok
+test torn_or_damaged_interior_record_fails_closed ... ok
+test torn_tail_is_an_uncommitted_candidate_and_is_discarded ... ok
+test truncated_history_cannot_certify_deletion ... ok
+test transitive_coverage_crosses_child_blocks ... ok
+test two_views_over_one_history_do_not_alias_even_with_colliding_display_slots ... ok
+test unaccounted_message_is_rejected ... ok
+test unknown_view_is_not_resolvable_by_display_string ... ok
+test two_summaries_that_stand_at_one_anchor_are_refused_before_they_are_recorded ... ok
+test display_spelling_is_compatibility_only ... ok
+
+test result: ok. 67 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/durable.rs (target/debug/deps/durable-6592a889573c16c9)
+
+running 51 tests
+test a_damaged_floor_fails_closed_instead_of_reading_as_absent ... ok
+test a_commit_without_a_payload_fails_closed ... ok
+test a_checkpoint_of_a_different_state_at_the_same_revision_is_refused ... ok
+test a_checkpoint_of_any_state_but_the_tip_is_refused ... ok
+test a_floor_for_another_store_is_refused_by_the_journal ... ok
+test a_floor_ahead_of_the_journal_is_a_rollback ... ok
+test a_floor_record_with_trailing_bytes_is_refused_before_it_is_read ... ok
+test a_duplicated_commit_pair_is_refused ... ok
+test a_journal_without_a_committed_state_cannot_take_a_write ... ok
+test a_payload_sync_failure_never_leaves_a_commit_behind ... ok
+test a_journal_that_cannot_roll_back_refuses_all_further_writes ... ok
+test a_payload_without_its_commit_recovers_the_previous_commit ... ok
+test a_fresh_lifetime_is_adopted_and_the_spent_ledger_is_durable ... ok
+test a_preamble_only_journal_fails_closed_as_empty ... ok
+test a_preamble_for_another_store_is_refused_and_so_is_a_foreign_payload ... ok
+test a_persisted_floor_detects_a_restore_that_a_live_position_would_accept ... ok
+test a_replacement_whose_directory_sync_failed_is_reported_and_still_valid ... ok
+test a_reopened_journal_discharges_the_directory_sync_before_it_acknowledges ... ok
+test a_stale_checkpoint_temporary_file_is_removed_before_the_write ... ok
+test accept_is_visible_to_an_independent_reader_after_it_returns ... ok
+test an_absent_floor_means_fencing_only ... ok
+test an_append_after_a_failed_directory_sync_completes_it_before_writing ... ok
+test an_append_after_an_uncommitted_payload_truncates_to_the_last_commit_boundary ... ok
+test an_append_after_compaction_lands_in_the_replaced_file ... ok
+test an_interrupted_floor_update_keeps_the_previous_floor ... ok
+test an_unknown_kind_frame_after_damage_fails_closed ... ok
+test an_unknown_frame_kind_with_a_valid_checksum_is_refused_explicitly ... ok
+test bootstrap_then_read_recovers_the_bootstrap_state ... ok
+test an_unsupported_major_version_is_refused_explicitly ... ok
+test an_interrupted_compaction_leaves_the_journal_recoverable ... ok
+test an_invalidating_rewrite_of_a_consumer_drops_the_retired_child_and_recovers ... ok
+test compaction_replaces_the_journal_with_the_committed_state ... ok
+test compaction_keeps_the_spent_ledger_and_the_floor ... ok
+test damage_inside_the_committed_prefix_fails_closed ... ok
+test every_incompatible_format_is_refused_by_name ... ok
+test floor_write_is_atomic_and_monotone ... ok
+test injected_commit_sync_failure_reports_and_never_publishes ... ok
+test recovered_host_refuses_the_spent_incarnation ... ok
+test durable_host_matches_the_in_memory_host_commit_for_commit ... ok
+test injected_payload_sync_failure_commits_nothing ... ok
+test injected_commit_write_failure_leaves_only_an_uncommitted_candidate ... ok
+test recovery_writes_nothing ... ok
+test the_durability_gate_refuses_a_revision_that_is_not_the_next_one ... ok
+test recovery_after_compaction_writes_nothing ... ok
+test the_durability_gate_refuses_a_projection_recovery_would_reject ... ok
+test the_durability_gate_refuses_a_state_that_recovery_would_reject ... ok
+test the_streamed_scan_refuses_the_same_sequences_as_the_log ... ok
+test the_floor_is_advanced_only_after_the_commit_is_durable ... ok
+test torn_tail_is_discarded_before_the_next_append ... ok
+test truncation_at_every_frame_boundary_recovers_one_of_the_committed_states ... ok
+test the_streamed_scan_agrees_with_the_log_at_every_truncation ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.01s
+
+     Running tests/durable_crash.rs (target/debug/deps/durable_crash-40d5ee45b0c28c6c)
+
+running 2 tests
+
+running 1 test
+test a_process_aborted_during_a_burst_never_leaves_a_hybrid_state ... 
+running 1 test
+test a_process_that_aborts_after_a_durable_accept_leaves_recoverable_state ... test a_process_that_aborts_after_a_durable_accept_leaves_recoverable_state ... ok
+
+running 1 test
+test a_process_aborted_during_a_burst_never_leaves_a_hybrid_state ... 
+running 1 test
+test a_process_aborted_during_a_burst_never_leaves_a_hybrid_state ... test a_process_aborted_during_a_burst_never_leaves_a_hybrid_state ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/findings.rs (target/debug/deps/findings-1f0e95e9b78deb62)
+
+running 12 tests
+test a_durable_state_that_descends_in_tier_is_refused_at_recovery ... ok
+test a_lifetime_from_an_earlier_recovery_is_not_handed_back ... ok
+test a_block_at_the_refold_limit_is_refused_rather_than_wrapped ... ok
+test a_parent_folded_below_a_childs_tier_is_rejected ... ok
+test a_payload_whose_current_lifetime_is_unrecorded_is_refused ... ok
+test a_refold_supersedes_the_capabilities_that_named_the_old_summary ... ok
+test a_restart_refuses_a_capability_issued_by_the_dead_lifetime ... ok
+test the_tier_policy_never_lowers_a_block_and_always_clears_its_children ... ok
+test a_restart_that_reuses_the_recovered_lifetime_is_refused ... ok
+test a_restart_names_the_dead_lifetime_before_the_view_it_never_committed ... ok
+test the_trusted_assembler_route_exists ... ok
+test an_adopted_lifetime_is_only_fenced_once_it_is_written ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lifecycle.rs (target/debug/deps/lifecycle-aaf79e64eb8af067)
+
+running 30 tests
+test a_carry_disposition_cannot_also_carry_flags ... ok
+test a_declared_child_must_lie_inside_the_range ... ok
+test a_fold_cannot_reuse_a_retired_block_id ... ok
+test a_fold_nothing_covers_is_rejected_at_plan_time ... ok
+test a_range_that_spans_a_block_must_declare_it ... ok
+test a_nested_fold_retires_the_child_and_redirects_its_covers ... ok
+test a_durable_lifecycle_survives_a_crash_between_restore_and_refold ... ok
+test a_render_view_freezes_what_the_model_saw_and_stays_citable ... ok
+test a_restored_block_still_returns_every_message_it_stands_for ... ok
+test a_rollup_may_consume_blocks_without_new_material ... ok
+test carry_without_prior_state_defaults_to_retain ... ok
+test a_second_crash_does_not_revive_a_capability_from_the_first ... ok
+test an_explicit_retain_withdraws_coverage_but_never_content ... ok
+test consuming_and_acting_on_one_block_in_one_proposal_is_rejected ... ok
+test consuming_one_block_twice_is_rejected ... ok
+test carry_preserves_earlier_coverage_across_independent_folds ... ok
+test recovery_adopts_the_store_and_a_fresh_incarnation ... ok
+test recovery_refuses_a_record_from_another_store ... ok
+test recovery_refuses_the_incarnation_that_issued_the_capabilities ... ok
+test recovery_refuses_a_state_behind_the_floor_it_already_observed ... ok
+test refold_cannot_regress_the_tier ... ok
+test refold_rejects_a_summary_that_is_the_source_text ... ok
+test recovery_without_a_floor_fences_identity_only ... ok
+test refold_replaces_the_summary_in_place_and_supersedes_the_old_capability ... ok
+test refold_requires_the_block_to_be_restored_first ... ok
+test restoring_and_unfolding_one_block_in_one_proposal_is_rejected ... ok
+test restore_marks_a_block_without_moving_identity_covers_or_text ... ok
+test unfold_retires_the_block_and_stands_its_messages_again ... ok
+test unfolding_stands_every_message_again_in_the_next_render_view ... ok
+test restoration_gates_the_refold_licence_and_not_the_material ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/policy.rs (target/debug/deps/policy-f2099fa9d68ed8dc)
+
+running 30 tests
+test a_commit_that_omitted_selected_material_is_refused_before_planning ... ok
+test a_group_cut_by_the_recent_tail_does_not_starve_the_prefix ... ok
+test a_commit_that_pinned_selected_material_is_named_before_the_kernel_is_asked ... ok
+test a_dropped_message_outside_the_span_is_carried_not_resurrected ... ok
+test a_middle_span_commits_and_keeps_both_neighbours ... ok
+test a_newline_inside_a_message_is_not_a_message_boundary ... ok
+test a_moved_epoch_is_refused_rather_than_planned ... ok
+test a_moved_history_revision_is_refused_rather_than_planned ... ok
+test a_partial_group_is_never_proposed ... ok
+test a_render_view_names_the_revision_it_rendered ... ok
+test a_render_view_is_not_a_base_view ... ok
+test a_pinned_message_is_refused_and_still_renders ... ok
+test a_pinned_message_at_the_head_of_a_run_does_not_starve_the_rest_of_it ... ok
+test a_span_keeps_each_message_identity_and_group ... ok
+test a_restored_block_is_never_inside_the_proposed_span ... ok
+test a_selection_reports_the_movement_it_cannot_prevent ... ok
+test a_window_is_not_proved_by_its_endpoints_alone ... ok
+test a_view_issued_before_an_omission_does_not_still_hold_it ... ok
+test a_summary_the_kernel_would_refuse_is_refused_locally ... ok
+test an_empty_selection_proposes_nothing ... ok
+test an_independent_commit_leaves_the_selection_usable ... ok
+test material_between_two_refusals_is_still_proposed ... ok
+test a_window_that_spans_a_hidden_message_is_refused ... ok
+test the_kernel_names_a_group_cut_at_the_head ... ok
+test the_kernel_still_accepts_a_plan_that_stands_an_omitted_message_again ... ok
+test the_committed_plan_cannot_be_accepted_twice ... ok
+test the_policy_never_touches_the_kernel ... ok
+test the_policy_proposes_the_gap_between_a_summary_and_the_recent_tail ... ok
+test the_same_projection_selects_the_same_span ... ok
+test a_sparse_projection_has_no_span ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/projection_cost.rs (target/debug/deps/projection_cost-ef7653e900906c5d)
+
+running 4 tests
+test validating_a_wide_block_costs_work_proportional_to_its_width ... ok
+test validating_a_wide_block_stays_within_a_small_multiple_of_its_width ... ok
+test rendering_a_wide_block_stays_within_a_small_multiple_of_its_width ... ok
+test rendering_a_wide_block_costs_work_proportional_to_its_width ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/slice.rs (target/debug/deps/slice-c491a36ac6d3f49b)
+
+running 29 tests
+test accept_rejects_a_disposition_for_a_message_outside_the_binding ... ok
+test a_fold_prepared_before_an_append_is_rejected_and_changes_nothing ... ok
+test a_rewrite_outside_the_folded_span_keeps_the_summary ... ok
+test a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_printing_twice ... ok
+test accept_rejects_a_duplicate_disposition ... ok
+test accept_rejects_a_proposal_that_forgets_a_bound_message ... ok
+test continuation_after_fold_keeps_refs_and_shows_the_new_turn ... ok
+test fold_list_rejects_a_summary_that_is_only_whitespace ... ok
+test fold_list_rejects_a_summary_that_is_the_source_text ... ok
+test an_invalidating_rewrite_withdraws_the_summary_until_the_host_reprojects ... ok
+test fold_rejects_a_non_contiguous_span ... ok
+test fold_rejects_a_range_that_splits_a_group ... ok
+test fold_list_rejects_sources_a_committed_block_already_covers ... ok
+test fold_rejects_a_reversed_range ... ok
+test fold_rejects_a_summary_that_is_the_source_text ... ok
+test fold_rejects_an_empty_summary ... ok
+test fold_rejects_an_overlapping_range ... ok
+test recovery_refuses_two_blocks_that_claim_one_position ... ok
+test recovery_rejects_a_disposition_that_both_covers_and_omits ... ok
+test render_fails_closed_on_a_dangling_cover ... ok
+test recovery_rejects_an_omission_without_a_reason ... ok
+test render_refuses_a_history_from_a_later_epoch ... ok
+test render_fails_closed_on_unaccounted_state ... ok
+test render_keeps_a_retained_message_that_is_also_covered ... ok
+test render_replaces_the_range_with_one_summary_at_the_first_covered_position ... ok
+test rollout_parser_decodes_surrogate_pairs_and_replaces_lone_surrogates ... ok
+test render_skips_an_omitted_message_but_keeps_its_reason ... ok
+test rollout_parser_skips_unknown_records ... ok
+test rollout_parser_pairs_custom_tool_calls_into_groups ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/tail_memory.rs (target/debug/deps/tail_memory-6eaac9fe9ef16200)
+
+running 1 test
+test a_damaged_tail_cannot_make_recovery_allocate_its_declared_length ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+
+   Doc-tests acp_txn
+
+running 1 test
+test src/identity.rs - identity::adopt (line 116) - compile fail ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

@@ -962,7 +962,7 @@ fn a_sparse_projection_has_no_span() {
     // the history and no window of two or more messages is a span. This asserts the
     // answer only, at a size where the search has to examine a lot of windows to
     // reach it; what that costs is measured in
-    // `docs/evidence/2026-11-01-ct104-selection-index.md`, not here, because a test
+    // `docs/evidence/2026-11-01-selection-index.md`, not here, because a test
     // that asserts a duration fails on a loaded machine rather than on a defect.
     let h = hist(2000);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");

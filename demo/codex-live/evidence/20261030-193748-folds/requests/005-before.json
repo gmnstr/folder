@@ -35,7 +35,7 @@
       "content": [
         {
           "type": "input_text",
-          "text": "<environment_context>\n  <cwd>/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/workspace</cwd>\n  <shell>bash</shell>\n  <current_date>2026-10-30</current_date>\n  <timezone>Europe/Stockholm</timezone>\n  <filesystem><workspace_roots><root>/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/workspace</root></workspace_roots><permission_profile type=\"managed\"><file_system type=\"restricted\"><entry access=\"read\"><special>:root</special></entry></file_system></permission_profile></filesystem>\n</environment_context>"
+          "text": "<environment_context>\n  <cwd>/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/workspace</cwd>\n  <shell>bash</shell>\n  <current_date>2026-10-30</current_date>\n  <timezone>Europe/Stockholm</timezone>\n  <filesystem><workspace_roots><root>/tmp/work/acp-mock/demo/codex-live/evidence/20261030-193748-folds/workspace<<workdir>></workspace_roots><permission_profile type=\"managed\"><file_system type=\"restricted\"><entry access=\"read\"><special>:root</special></entry></file_system></permission_profile></filesystem>\n</environment_context>"
         }
       ]
     },
@@ -601,7 +601,7 @@
     "x-codex-window-id": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5:0",
     "root_turn_id": "01a18e1a-d801-7c03-bd49-e5d4e5922d3f",
     "turn_id": "01a18e1a-d801-7c03-bd49-e5d4e5922d3f",
-    "x-codex-turn-metadata": "{\"installation_id\":\"f5854966-92b3-4289-b04d-6c8da2a76f18\",\"session_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5\",\"thread_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5\",\"agent_name\":\"/root\",\"turn_id\":\"01a18e1a-d801-7c03-bd49-e5d4e5922d3f\",\"window_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5:0\",\"window_number\":0,\"context_window_id\":\"01a18e1a-a2f9-7420-aa04-192d76653cdd\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"01a18e1a-d801-7c03-bd49-e5d4e5922d3f\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seccomp\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1793385486362,\"analytics_enabled\":true,\"model\":\"openai/gpt-4o-mini\"}",
+    "x-codex-turn-metadata": "{\"installation_id\":\"f5854966-92b3-4289-b04d-6c8da2a76f18\",\"session_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5\",\"thread_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5\",\"agent_name\":\"<workdir>\",\"turn_id\":\"01a18e1a-d801-7c03-bd49-e5d4e5922d3f\",\"window_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5:0\",\"window_number\":0,\"context_window_id\":\"01a18e1a-a2f9-7420-aa04-192d76653cdd\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"01a18e1a-d801-7c03-bd49-e5d4e5922d3f\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seccomp\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1793385486362,\"analytics_enabled\":true,\"model\":\"openai/gpt-4o-mini\"}",
     "x-codex-installation-id": "f5854966-92b3-4289-b04d-6c8da2a76f18",
     "session_id": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5",
     "thread_id": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5"
