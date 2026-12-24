@@ -445,3 +445,68 @@ fn an_empty_span_or_rollup_is_not_captured() {
     let empty = Rollup { children: vec![], versions: vec![], tier: 2, covered: vec![] };
     assert!(Detached::of_rollup(&k, &h, &empty).is_none());
 }
+
+/// Capture reads the history the selection is supplied with, so it must refuse a plan
+/// that is not fresh against that history and kernel, and a history that no longer
+/// holds the planned material.
+#[test]
+fn capture_refuses_a_selection_planned_before_a_rewrite() {
+    // Discriminates: the source ids survive the rewrite, so a capture that only reads
+    // the history would bind the plan to the rewritten text. Staleness refuses it.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let view = k.issue_render_view(&h).expect("render view");
+    let policy = SelectionPolicy { keep_recent: 2, ..SelectionPolicy::default() };
+    let sel = select(&k, &h, &view, &policy).expect("selection");
+    assert!(sel.span.is_some(), "a span was planned");
+    let mut authored = h.carry_all();
+    authored[1].content = "rewritten second message".to_string();
+    h.rewrite(&authored).expect("rewrite");
+    let _ = k.reconcile(&h);
+    assert!(!sel.staleness(&k, &h).is_fresh(), "the rewrite moved the epoch");
+    assert!(Detached::of_span(&k, &h, &sel).is_none());
+}
+
+#[test]
+fn capture_refuses_a_span_whose_message_changed_without_a_revision() {
+    // Discriminates: the epoch and revision are unchanged, so staleness passes. The
+    // captured content still differs from the selection's own record, and that is
+    // what refuses the capture.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let (sel, _) = plan_span(&mut k, &h, 2);
+    let planned = sel.span.as_ref().expect("span").covered[0];
+    assert!(h.inject_host_content_deviation(planned, "changed without a rewrite"));
+    assert!(sel.staleness(&k, &h).is_fresh(), "epoch and revision are unchanged");
+    assert!(Detached::of_span(&k, &h, &sel).is_none());
+}
+
+#[test]
+fn capture_refuses_a_rollup_whose_child_was_refolded_after_it_was_picked() {
+    // Discriminates: the rollup records the child's refold count when it was picked.
+    // A refold since then means the rollup no longer describes its children.
+    let h = hist(8);
+    let mut k = kernel_for(&h);
+    let first_pair = fold_range_def(&mut k, &h, 1, 0, 1, "first pair");
+    let b1 = committed_block(commit(&mut k, &h, first_pair).expect("b1"));
+    let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
+    committed_block(commit(&mut k, &h, second_pair).expect("b2"));
+    let rollup_plan = rollup(&k, &h, &RollupPolicy::default()).expect("rollup");
+    assert!(Detached::of_rollup(&k, &h, &rollup_plan).is_some(), "fresh rollup is captured");
+
+    let restore = ProposalDef {
+        id: ProposalId(5),
+        base_view: k.issue_view(&h).expect("view"),
+        ops: vec![Op::Restore { block: k.block_ref(b1).expect("ref") }],
+        dispositions: carry_all(&h),
+    };
+    committed_block_or_noop(commit(&mut k, &h, restore));
+    let refold = ProposalDef {
+        id: ProposalId(6),
+        base_view: k.issue_view(&h).expect("view"),
+        ops: vec![Op::Refold { block: k.block_ref(b1).expect("ref"), summary: "rewritten first pair".to_string(), tier: None }],
+        dispositions: carry_all(&h),
+    };
+    committed_block_or_noop(commit(&mut k, &h, refold));
+    assert!(Detached::of_rollup(&k, &h, &rollup_plan).is_none());
+}

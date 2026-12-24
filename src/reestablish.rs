@@ -15,7 +15,7 @@ use std::fmt;
 use crate::history::History;
 use crate::kernel::fold::{summary_refusal, SummaryRefusal};
 use crate::kernel::{Accounted, Disposition, FoldRange, Kernel, Op, ProposalDef, RangePoint};
-use crate::selection::{Rollup, Selection};
+use crate::selection::{Rollup, Selection, SourceMessage};
 use crate::tiers;
 use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, StoreId, ViewId};
 
@@ -199,7 +199,13 @@ impl fmt::Display for ReestablishError {
 
 impl Detached {
     /// Capture a planned span. `None` when the selection recommends no span, names no
-    /// message, or covers one that is missing from the history it is read against.
+    /// message, is not fresh against `history` and `kernel` ([`Selection::staleness`]),
+    /// or when the history no longer holds the material the selection recorded.
+    ///
+    /// Capture is the one point where the plan is read against the history it was made
+    /// from. Appended rows are tolerated afterwards, by [`Detached::reestablish`]; a
+    /// rewrite or a changed message is refused here, so the record never describes
+    /// material the plan did not see.
     pub fn of_span(kernel: &Kernel, history: &History, selection: &Selection) -> Option<Detached> {
         let span = selection.span.as_ref()?;
         // `Selection` is a public type, so an empty span can be written by hand. A fold
@@ -207,7 +213,13 @@ impl Detached {
         if span.covered.is_empty() {
             return None;
         }
+        if !selection.staleness(kernel, history).is_fresh() {
+            return None;
+        }
         let sources = capture_sources(kernel, history, &span.covered)?;
+        if !sources_match(&sources, &span.sources, &span.accounted) {
+            return None;
+        }
         let fold = FoldId {
             store: kernel.identity().0,
             epoch: history.epoch(),
@@ -218,9 +230,13 @@ impl Detached {
     }
 
     /// Capture a planned rollup. The children are read from the kernel as it stands
-    /// now, so capture right after the rollup is picked.
+    /// now, so capture right after the rollup is picked. `None` when a child is no
+    /// longer the block that was picked, or covers other messages than it recorded.
     pub fn of_rollup(kernel: &Kernel, history: &History, rollup: &Rollup) -> Option<Detached> {
         if rollup.children.is_empty() || rollup.children.len() != rollup.versions.len() {
+            return None;
+        }
+        if !rollup_matches(kernel, history, rollup) {
             return None;
         }
         let sources = capture_sources(kernel, history, &rollup.covered)?;
@@ -411,6 +427,36 @@ fn capture_sources(kernel: &Kernel, history: &History, ids: &[MsgId]) -> Option<
             })
         })
         .collect()
+}
+
+/// Whether the captured records are exactly the material the selection recorded: the
+/// same messages in the same order, with the same position, group, content and
+/// accepted disposition. Reading the history alone would let a rewritten message that
+/// kept its identity stand in for the planned one.
+fn sources_match(captured: &[DetachedSource], planned: &[SourceMessage], accounted: &[Accounted]) -> bool {
+    captured.len() == planned.len()
+        && captured.len() == accounted.len()
+        && captured.iter().zip(planned).zip(accounted).all(|((c, p), a)| {
+            c.id == p.msg && c.seq == p.seq && c.content == p.content && c.group == p.group && c.accepted == *a
+        })
+}
+
+/// Whether a rollup still describes the kernel it is captured from: each child is an
+/// active block of the current epoch at the refold count the rollup recorded, and the
+/// children together cover exactly the rollup's messages, in order. A rollup records
+/// no epoch or history revision, so this is the freshness it can be checked for.
+fn rollup_matches(kernel: &Kernel, history: &History, rollup: &Rollup) -> bool {
+    let mut covered = Vec::new();
+    for (child, version) in rollup.children.iter().zip(&rollup.versions) {
+        let Some(block) = kernel.state().blocks.get(child) else {
+            return false;
+        };
+        if !block.is_active() || block.epoch != kernel.state().epoch || block.refolds != *version {
+            return false;
+        }
+        covered.extend(covered_by(kernel, history, *child));
+    }
+    covered == rollup.covered
 }
 
 /// The messages a block covers now, in history order.
