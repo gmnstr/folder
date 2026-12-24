@@ -1,7 +1,7 @@
 # Contract survival — claims index
 
 Subject: `docs/contract.md`. Artifact: this repository (crate
-`acp-transaction-prototype`, lib `acp_txn`, std only, no dependencies).
+`folder-core`, lib `folder_core`, std only, no dependencies).
 
 This file is an index, not a narrative. Each row names relevant tests or model
 theorems; tests and abstract proofs do not establish all implementation behavior.
