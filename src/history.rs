@@ -43,6 +43,8 @@ impl Authored {
 pub enum HistoryError {
     UnknownCarry(MsgId),
     DuplicateCarry(MsgId),
+    /// Recorded facts that no sequence of appends and rewrites leads to.
+    Unrestorable(String),
 }
 
 /// A group is complete when appended; extending it would silently invalidate
@@ -69,6 +71,50 @@ impl Default for History {
 impl History {
     pub fn new() -> History {
         History { epoch: Epoch(1), rev: HistoryRev(0), items: Vec::new(), next_id: 1 }
+    }
+
+    /// Restores a history from the facts a host recorded about it: the counters, and the items
+    /// in order. `next_id` is the first identity never given out, so the identities of dropped
+    /// items stay spent. The cost follows the items, however many rewrites came before.
+    ///
+    /// The facts have to be ones that appends and rewrites can lead to. Whether they are the
+    /// history a kernel is bound to is for `Kernel::check_binding` to say.
+    pub fn restore(
+        epoch: Epoch,
+        rev: HistoryRev,
+        next_id: u64,
+        items: Vec<(MsgId, String, Option<GroupId>)>,
+    ) -> Result<History, HistoryError> {
+        let refuse = |why: String| Err(HistoryError::Unrestorable(why));
+        if epoch.0 == 0 || next_id == 0 {
+            return refuse("epochs and message identities start at 1".to_string());
+        }
+        let (minted, rewrites) = (next_id - 1, epoch.0 - 1);
+        // An append mints one identity and advances the revision once. A rewrite advances it once
+        // and may mint identities of its own.
+        if rev.0 < rewrites || rev.0 > minted.saturating_add(rewrites) {
+            return refuse(format!("revision {} does not follow {minted} identities and {rewrites} rewrites", rev.0));
+        }
+        let mut seen: BTreeSet<MsgId> = BTreeSet::new();
+        for (id, _, _) in &items {
+            if id.0 == 0 || id.0 > minted {
+                return refuse(format!("message {} was never given out", id.0));
+            }
+            if !seen.insert(*id) {
+                return refuse(format!("message {} is there twice", id.0));
+            }
+        }
+        // Only a rewrite drops or moves an item.
+        let appended = || items.iter().zip(1..).all(|((id, _, _), at)| id.0 == at);
+        if rewrites == 0 && (items.len() as u64 != minted || rev.0 != minted || !appended()) {
+            return refuse("the first epoch holds every message in the order it was appended".to_string());
+        }
+        let items = items
+            .into_iter()
+            .zip(1..)
+            .map(|((id, content, group), at)| Message { id, seq: Seq(at), content, group })
+            .collect();
+        Ok(History { epoch, rev, items, next_id })
     }
 
     pub fn epoch(&self) -> Epoch {

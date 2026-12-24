@@ -82,6 +82,11 @@ nevertheless becomes stale: it was validated against a history revision that no
 longer exists, and must be re-prepared and re-validated
 (`an_unrelated_append_invalidates_the_prepared_candidate_but_not_the_reference`).
 
+`History::restore(epoch, rev, next_id, items)` rebuilds a history from facts a host recorded. `next_id` is
+the first identity never given out, so the identities of dropped messages stay spent. It refuses facts that
+no appends and rewrites lead to (`HistoryError::Unrestorable`), and its cost follows the items. It does not
+say that a kernel is bound to the result: `Kernel::check_binding` does.
+
 Group binding is immutable: a published group is complete, so appending a late
 member is refused at the API (`append_grouped` → `GroupError::GroupExtended`)
 and detected structurally if a host bypasses it
