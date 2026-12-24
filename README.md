@@ -1,7 +1,10 @@
-# acp-rust — transactional ACP kernel prototype
+# folder — transactional context kernel prototype
 
-Smallest executable prototype of the *transactional* half of an ACP (agent
-context protocol) kernel correctness contract: identity epochs, model-view
+Formerly `acp-rust`; the design was battle-tested in the
+[billion-context fork](https://github.com/gmnstr/billion-context).
+
+Smallest executable prototype of the *transactional* half of folder's
+context-kernel correctness contract: identity epochs, model-view
 identities, commit revisions, append-safe reference validation, rewrite
 reconciliation/invalidation, and a crash-recoverable host/kernel binding.
 
@@ -751,7 +754,7 @@ obligation, stated in `docs/kernel-v2-contract.md` §3 and pinned by
 
 ## Breaking changes in this work
 
-The crate is an unpublished prototype (`acp-transaction-prototype 0.1.0`, no
+The crate is an unpublished prototype (`folder-core 0.1.0`, no
 `publish` field), so these are recorded rather than versioned:
 
 - `Host::recover` takes `(RecoveryPoint, History, Log, Incarnation)`; the

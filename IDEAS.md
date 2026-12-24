@@ -1,16 +1,16 @@
-# acp-rust — ideas and design inheritance
+# folder — ideas and design inheritance
 
 Started 2026-12-21, from the bili campaign debrief.
 Status: idea document, not a spec. Daniel's read
-(2026-12-21): acp-rust is probably the next project
+(2026-12-21): folder is probably the next project
 to attack after FNMS.
 
-## What acp-rust is
+## What folder is
 
 Daniel's own Rust implementation of the context
 engine ideas developed and battle-tested in his
 billion-context fork (gmnstr/billion-context).
-The TypeScript fork is the prototype; acp-rust is
+The TypeScript fork is the prototype; folder is
 the product. The fork's code is disposable. Its
 contracts are the inheritance.
 
@@ -24,7 +24,7 @@ contracts are the inheritance.
   maintenance promise. A publication, not a
   project.
 - Release of the fork archive makes sense only
-  after acp-rust is out and stable. The fork then
+  after folder is out and stable. The fork then
   reads as provenance and research record, not as
   a competing project. Waiting costs nothing; the
   work is not perishable.
@@ -82,7 +82,7 @@ as contracts, not code:
 ## From upstream (the breadth)
 
 Upstream went wide where the fork went deep.
-Patterns worth adopting for acp-rust:
+Patterns worth adopting for folder:
 
 - Canonical message and session identity as
   written contracts (their MESSAGE-IDENTITY and
@@ -109,7 +109,7 @@ Patterns worth adopting for acp-rust:
   proves itself while the old stays the source of
   truth, then flips.
 
-Summary line: acp-rust wants the fork's engine
+Summary line: folder wants the fork's engine
 and upstream's governance.
 
 ## Open questions
@@ -127,6 +127,6 @@ and upstream's governance.
 - Guard spec v2 open questions, incl. whether the
   OC2 attribution patch lives upstream or as a
   local port patch.
-- What is acp-rust's first client lane? OC2 is the
+- What is folder's first client lane? OC2 is the
   incumbent; the identity contracts argue for
   deciding the multi-client shape early.

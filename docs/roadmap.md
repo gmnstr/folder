@@ -1,11 +1,11 @@
-# ACP-Rust roadmap
+# folder roadmap
 
 **Baseline:** the Phase 1 baseline review in `docs/phase1-baseline-review-7c28f19.md`
 (artifact `7c28f19`); current work is its remediation on
 `feat/kernel-reversible-lifecycle`.
 
 This is a design roadmap, not an implementation contract or a claim that the
-phases are complete. Its scope is ACP-Rust: a transactional context kernel,
+phases are complete. Its scope is folder: a transactional context kernel,
 its library interface, policy, and file-backed persistence. Existing contracts
 remain authoritative until deliberately revised. In particular, preserve
 accepted-state semantics, reversible lifecycle, provenance, recovery identity,
