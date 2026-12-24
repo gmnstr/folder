@@ -58,7 +58,7 @@
 //!   `u64::MAX × u64::MAX` fits) and every result is clamped to `u64`, so no input
 //!   can wrap a threshold to a small number.
 //! * **A shrinking projection did not grow.** [`growth`] saturates at zero, which
-//!   is how `budget::nudge_due` has always treated it.
+//!   is how `budget::nudge_due_with` treats it.
 //!
 //! ## What is deliberately not modelled
 //!
@@ -234,7 +234,7 @@ pub struct Settings {
 /// Growth since a reference point, saturating at zero.
 ///
 /// A projection that shrank did not grow, so a negative difference is no evidence
-/// for a nudge. `budget::nudge_due` has always computed growth this way.
+/// for a nudge. `budget::nudge_due_with` computes growth the same way.
 pub fn growth(tokens_now: u64, tokens_at_last: u64) -> u64 {
     tokens_now.saturating_sub(tokens_at_last)
 }
@@ -257,10 +257,9 @@ impl Settings {
     /// Whether a compaction is due: enough pending mass *and* enough growth.
     ///
     /// Both halves are the policy's. A host that sets `nudge_growth_tokens` and
-    /// `min_growth_floor` to [`crate::budget::NUDGE_GROWTH_TOKENS`] and leaves
-    /// `min_growth_ratio` at [`Ratio::ZERO`] gets exactly
-    /// [`crate::budget::nudge_due`], the flat gate this crate applied before the
-    /// type existed.
+    /// `min_growth_floor` to the same value and leaves `min_growth_ratio` at
+    /// [`Ratio::ZERO`] gets the flat gate of [`crate::budget::nudge_due_with`] with
+    /// that value.
     pub fn nudge_due(&self, pending: u64, growth: u64) -> bool {
         pending >= self.nudge_growth_tokens && self.growth_sufficient(growth)
     }
@@ -341,13 +340,14 @@ mod tests {
         assert_eq!(s.growth_floor(), 5_000);
     }
 
-    // A host that adopts the type with the shipped flat gate must get the gate this
-    // crate applied before the type existed: the same four cases `budget` asserts.
+    // A flat gate set through the type must agree with `budget::nudge_due_with` at the
+    // same threshold: the same four cases `budget` asserts.
     #[test]
-    fn the_flat_gate_matches_the_shipped_budget_wrapper() {
+    fn the_flat_gate_matches_budget_nudge_due_with() {
+        const FLAT: u64 = 50_000;
         let s = Settings {
-            nudge_growth_tokens: budget::NUDGE_GROWTH_TOKENS,
-            min_growth_floor: budget::NUDGE_GROWTH_TOKENS,
+            nudge_growth_tokens: FLAT,
+            min_growth_floor: FLAT,
             min_growth_ratio: Ratio::ZERO,
             // Irrelevant to this gate; any explicit numbers complete the value.
             tier_nudge_tokens: TierThresholds { t1: 1, t2: 2, t3: 3 },
@@ -356,11 +356,11 @@ mod tests {
             min_pressure_benefit_ratio: Ratio::ZERO,
             selection: stated_selection(),
         };
-        assert_eq!(s.growth_floor(), budget::NUDGE_GROWTH_TOKENS);
+        assert_eq!(s.growth_floor(), FLAT);
         for (now, last) in [(49_999, 0), (50_000, 0), (10_000, 9_000), (5, 9_000)] {
             assert_eq!(
                 s.nudge_due(growth(now, last), growth(now, last)),
-                budget::nudge_due(now, last),
+                budget::nudge_due_with(FLAT, now, last),
                 "settings and budget disagree at {now}/{last}"
             );
         }

@@ -64,12 +64,6 @@ impl Estimator for CharsPerToken {
     }
 }
 
-/// Growth, in estimated tokens, that makes a compaction nudge worthwhile. Flat by
-/// design: the reference implementation measured a flat 50 000-token floor as the
-/// useful threshold, and a proportional rule made small contexts nag and large ones
-/// never trigger.
-pub const NUDGE_GROWTH_TOKENS: u64 = 50_000;
-
 /// Estimated tokens in `text`, under the default [`CharsPerToken`] rule.
 ///
 /// One spelling of the rule lives in `<CharsPerToken as Estimator>::tokens`; this is
@@ -113,22 +107,15 @@ pub fn over_budget(view: &RenderView, limit: u64, estimator: &dyn Estimator) -> 
 }
 
 /// Whether enough has been appended since the last compaction to be worth another
-/// one under a host's own growth gate. `tokens_at_last` is whatever the host recorded
-/// at its last accepted commit.
+/// one under a growth gate of `threshold` tokens. `tokens_at_last` is whatever the
+/// host recorded at its last accepted commit.
 ///
 /// The comparison is at-least, and a shrinking projection is no growth at all, so the
-/// only way to reach the gate is to accumulate real tokens. [`nudge_due`] is this
-/// function with [`NUDGE_GROWTH_TOKENS`]; a host that carries typed policy passes
-/// [`crate::settings::Settings::nudge_growth_tokens`] instead.
+/// only way to reach the gate is to accumulate real tokens. The threshold is the
+/// caller's: a host passes its own policy value, typically
+/// [`crate::settings::Settings::nudge_growth_tokens`].
 pub fn nudge_due_with(threshold: u64, tokens_now: u64, tokens_at_last: u64) -> bool {
     tokens_now.saturating_sub(tokens_at_last) >= threshold
-}
-
-/// Whether enough has been appended since the last compaction to be worth another
-/// one under the crate's flat default gate. `tokens_at_last` is whatever the host
-/// recorded at its last accepted commit.
-pub fn nudge_due(tokens_now: u64, tokens_at_last: u64) -> bool {
-    nudge_due_with(NUDGE_GROWTH_TOKENS, tokens_now, tokens_at_last)
 }
 
 #[cfg(test)]
@@ -171,23 +158,22 @@ mod tests {
         assert_eq!(view_tokens(&&rendered, &CharsPerToken), estimate_tokens("short"));
     }
 
+    // The gate is at-least on growth measured between the two counts, and monotone in
+    // the threshold the caller passes.
     #[test]
-    fn the_nudge_is_flat_and_monotone() {
-        assert!(!nudge_due(49_999, 0));
-        assert!(nudge_due(50_000, 0));
-        assert!(!nudge_due(10_000, 9_000), "growth, not absolute size, triggers it");
-        assert!(!nudge_due(5, 9_000), "a shrinking context never nudges");
+    fn the_growth_gate_is_at_least_and_growth_based() {
+        assert!(!nudge_due_with(50_000, 49_999, 0));
+        assert!(nudge_due_with(50_000, 50_000, 0));
+        assert!(!nudge_due_with(50_000, 10_000, 9_000), "growth, not absolute size, triggers it");
+        assert!(!nudge_due_with(50_000, 5, 9_000), "a shrinking context never nudges");
     }
 
-    // The threshold a host configures replaces the flat default without changing the
-    // rule: at-least comparison, growth measured between the two counts.
     #[test]
-    fn a_configured_growth_gate_replaces_the_flat_default() {
+    fn a_smaller_threshold_fires_earlier() {
         assert!(!nudge_due_with(8_000, 7_999, 0));
         assert!(nudge_due_with(8_000, 8_000, 0), "a smaller gate fires earlier");
         assert!(!nudge_due_with(8_000, 10_000, 9_000), "growth, not absolute size");
         assert!(!nudge_due_with(8_000, 5, 9_000), "a shrinking context never nudges");
-        assert_eq!(nudge_due(50_000, 0), nudge_due_with(NUDGE_GROWTH_TOKENS, 50_000, 0));
     }
 
     #[test]

@@ -315,8 +315,8 @@ The kernel is authoritative over accepted state and calls none of these:
   the oldest foldable run, never cutting into the recent tail, never spanning a
   message the projection hides, and never splitting a group.
 - `src/budget.rs` — `estimate_tokens` (chars/4), `view_tokens`, `over_budget`,
-  `nudge_due` with a flat `NUDGE_GROWTH_TOKENS = 50_000`, and
-  `nudge_due_with(threshold, ..)` for a host-configured gate.
+  `nudge_due_with(threshold, ..)`, the growth gate with the threshold passed in by
+  the caller. The kernel carries no default threshold.
 - `src/tiers.rs` — `SUMMARY`/`ROLLUP`/`ARCHIVE`, `deeper`, `for_children`.
 - `src/selection.rs` — `select(kernel, history, render_view, policy)`: one advisory
   span beyond the oldest prefix, with its binding recorded and the kernel's own range
@@ -359,8 +359,8 @@ caller names every field:
 | `min_pressure_benefit_tokens`, `.ratio` | benefit floor `max(tokens, round(ratio × window))` |
 | `selection` | the `SelectionPolicy` handed to `selection::select` |
 
-`budget::nudge_due` keeps its flat `NUDGE_GROWTH_TOKENS = 50 000` behaviour. A host
-that sets `nudge_growth_tokens` and `min_growth_floor` to that constant, with a zero
+`budget::nudge_due_with(threshold, ..)` takes its threshold from the caller. A host
+that sets `nudge_growth_tokens` and `min_growth_floor` to the same value, with a zero
 `min_growth_ratio`, gets the same gate through `Settings::nudge_due`.
 
 Shares are `Ratio` values — a numerator and denominator in lowest terms, compared by
@@ -461,9 +461,6 @@ exceptions are listed because a reader will find them in the code:
   caller at every construction site, as the adapter does. Two is the smallest
   `min_covered` that saves anything, and two is the smallest `max_children` a rollup
   can have; `min_release: 0` proposes every span that passes the structural rules.
-- `budget::NUDGE_GROWTH_TOKENS` is `50_000`, the flat growth gate that
-  `budget::nudge_due` keeps for compatibility. `Settings::nudge_due` takes the number
-  from the caller instead.
 - `kernel::MAX_RETAINED_VIEWS` is `8`, the number of presentation views the kernel
   keeps before it drops the oldest. It is a bound on kernel state, not a policy
   figure, and it is a constant rather than a parameter.

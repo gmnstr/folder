@@ -64,13 +64,14 @@ fn boundary_rules_hold_through_the_public_surface() {
     assert!(s.pressure_benefit_sufficient(2_000, 40_000));
 }
 
-// A host that adopts the type and keeps the shipped flat gate gets exactly the gate
-// `budget::nudge_due` applies: the seam does not change the old behaviour.
+// A host that sets the type to a flat gate gets exactly the gate
+// `budget::nudge_due_with` applies at that threshold.
 #[test]
-fn the_flat_gate_matches_the_shipped_budget_wrapper() {
+fn the_flat_gate_matches_budget_nudge_due_with() {
+    const FLAT: u64 = 50_000;
     let s = Settings {
-        nudge_growth_tokens: budget::NUDGE_GROWTH_TOKENS,
-        min_growth_floor: budget::NUDGE_GROWTH_TOKENS,
+        nudge_growth_tokens: FLAT,
+        min_growth_floor: FLAT,
         min_growth_ratio: Ratio::ZERO,
         tier_nudge_tokens: TierThresholds { t1: 1, t2: 2, t3: 3 },
         max_context_pressure: Ratio::ONE,
@@ -81,7 +82,7 @@ fn the_flat_gate_matches_the_shipped_budget_wrapper() {
     for (now, last) in [(0, 0), (49_999, 0), (50_000, 0), (5, 9_000), (120_000, 20_000)] {
         assert_eq!(
             s.nudge_due(growth(now, last), growth(now, last)),
-            budget::nudge_due(now, last),
+            budget::nudge_due_with(FLAT, now, last),
             "settings and budget disagree at {now}/{last}"
         );
     }
