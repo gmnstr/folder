@@ -332,6 +332,7 @@ impl Selection {
         base_view: ViewId,
         summary: &str,
     ) -> Result<ProposalDef, SelectionError> {
+        same_store(self.store, kernel)?;
         let staleness = self.staleness(kernel, history);
         if !staleness.is_fresh() {
             return Err(SelectionError::Stale(staleness));
@@ -387,6 +388,8 @@ impl SelectionStaleness {
 /// one rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionError {
+    /// The plan was cut from another store. Ids and revisions of two stores can agree by chance.
+    WrongStore { expected: StoreId, found: StoreId },
     /// The render view and the history disagree about their epoch.
     StaleView { view: Epoch, history: Epoch },
     /// The render view rendered an earlier revision than the history holds.
@@ -415,9 +418,22 @@ pub enum SelectionError {
     TierExhausted,
 }
 
+/// Refuse a plan the kernel's own store did not produce.
+fn same_store(expected: StoreId, kernel: &Kernel) -> Result<(), SelectionError> {
+    let (found, _) = kernel.identity();
+    if expected == found {
+        Ok(())
+    } else {
+        Err(SelectionError::WrongStore { expected, found })
+    }
+}
+
 impl std::fmt::Display for SelectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SelectionError::WrongStore { expected, found } => {
+                write!(f, "plan was cut from store {:032x}, not {:032x}", expected.0, found.0)
+            }
             SelectionError::StaleView { view, history } => {
                 write!(f, "render view is from epoch {} but the history is at epoch {}", view.0, history.0)
             }
@@ -872,6 +888,7 @@ impl Rollup {
         base_view: ViewId,
         summary: &str,
     ) -> Result<ProposalDef, SelectionError> {
+        same_store(self.store, kernel)?;
         if self.children.len() < 2 {
             return Err(SelectionError::RollupTooSmall);
         }

@@ -208,12 +208,11 @@ The interface is a plain function or a small struct with data in and data out.
 No trait objects, no registry, no plugin loading: the kernel must stay verifiable
 by reading it, and a policy that changes behaviour is a value, not a binary.
 
-### D8 — Budget, nudge and tier are policy, and pinned to measured values
+### D8 — Budget, nudge and tier are policy, and the host states them
 
-`budget::NUDGE_GROWTH_TOKENS = 50_000` (flat, window-independent) is the
-reference's measured contract (`billion-context/AGENTS.md`, KDD 8: growth floor
-== cap == 50 000; percentage gates were removed after #379/#380). It is a
-constant here, not a re-derivation. Token estimation is `chars / 4` with an
+The kernel ships no default for the growth gate: `budget::nudge_due_with` takes the
+host's threshold. The reference measured a flat, window-independent 50 000 tokens
+as the useful value, which a host may adopt. Token estimation is `chars / 4` with an
 explicit `Estimator` value so a host can swap it; nothing in the kernel's
 correctness path depends on it.
 

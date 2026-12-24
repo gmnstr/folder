@@ -10,7 +10,7 @@ use folder_core::kernel::{
     AcceptOutcome, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, ProposalDef, RangePoint, Rendered,
 };
 use folder_core::reestablish::{CaptureError, Detached, ReestablishError};
-use folder_core::selection::{rollup, select, Rollup, RollupPolicy, Selection, SelectionPolicy};
+use folder_core::selection::{rollup, select, Rollup, RollupPolicy, Selection, SelectionError, SelectionPolicy};
 use folder_core::{BlockId, GroupId, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
 /// The numbers this file states for the selection policy. The crate supplies no
@@ -548,6 +548,8 @@ fn a_rollup_cut_from_another_store_is_not_captured() {
         Detached::of_rollup(&b, &h, &rollup_plan).unwrap_err(),
         CaptureError::WrongStore { expected: store(), found: StoreId::new(2) }
     );
+    let refused = rollup_plan.proposal(&b, &h, ProposalId(1), ViewId(1), "a summary");
+    assert!(matches!(refused, Err(SelectionError::WrongStore { .. })), "{refused:?}");
 }
 
 #[test]
@@ -576,4 +578,6 @@ fn a_span_cut_from_another_store_is_not_captured() {
     let _ = b.issue_render_view(&h).expect("render view");
     assert!(sel.staleness(&b, &h).is_fresh(), "the view and revision line up in store 2");
     assert!(Detached::of_span(&b, &h, &sel).is_none());
+    let refused = sel.proposal(&b, &h, ProposalId(1), sel.view, "a summary");
+    assert!(matches!(refused, Err(SelectionError::WrongStore { .. })), "{refused:?}");
 }
