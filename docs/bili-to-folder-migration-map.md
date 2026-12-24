@@ -121,12 +121,12 @@ Three major ground-truth corrections to `folder/IDEAS.md` (2026-12-21):
 ### 7. Working defaults, kept separate as policy, not core (20K range, 8K tail, 2K summary target, 12K output floor, looser waterlines)
 
 - Source: `src/compress-settings.ts:427-444`, `src/config.ts:247-257, 662-671`, `src/server/fold-request.ts:16-24` (`aeacf1081`), `src/fold-planner.ts:34, 392`, `folder/docs/folding.md`, an internal report, an internal report. Status: live working config in bili (`foldRangeTokens: 20_000`, `foldKeepTailTokens: 8_000`, `foldSummaryTokens: 2_000`, `foldOutputBudget: max(target+4K, 12_000)`, `foldStartTokens: 500_000`, forced slack `2_000`) vs generic repo defaults (`50_000` / `16_000` / `2_000` / `80_000`) and 40K offline replay cell.
-- What it is: Empirical tuning profile that produced 50-75:1 compression and clean 2K summaries in live DeepSeek-Flash runs, explicitly separated from kernel invariants and from bili's 50K/16K generic defaults and Vault-hardcoded `DEFAULT_VERBATIM_PATHS`.
+- What it is: Empirical tuning profile that produced 50-75:1 compression and clean 2K summaries in live DeepSeek-Flash runs, explicitly separated from kernel invariants and from bili's 50K/16K generic defaults and hardcoded `DEFAULT_VERBATIM_PATHS`.
 - Folder today: partial / in conflict.
   - `folder-core` `src/settings.rs` intentionally has zero defaults, no parser, and no profile loader (good boundary — keep it that way).
   - `folder-oc2` `project/settings-v3.json` ships `nudge_growth_tokens: 8000`, `protected_recent_tokens: 20000`, `summary_max_tokens: 4000`, `output_floor_tokens: 1024`, `max_context_pressure: 0.75`, `span_target_tokens: 0` — a different cadence from bili's validated 20K/8K/2K/12K working baseline.
 - Destination: `folder-oc2` (policy profile JSON / `config.rs` schema, NOT `folder-core`).
-- How: adapt as an explicit named policy profile in `folder-oc2` (`config.rs` + `settings-v3.json` or v4 policy file) with exact rational parsing preserved. Keep `verbatim_paths` in config, never hardcoded to Vault paths; keep `foldStartTokens` manual gate separate from automatic economic scheduling; keep 40K/50K looser waterlines as selectable profile variants rather than kernel constants.
+- How: adapt as an explicit named policy profile in `folder-oc2` (`config.rs` + `settings-v3.json` or v4 policy file) with exact rational parsing preserved. Keep `verbatim_paths` in config, never hardcoded; keep `foldStartTokens` manual gate separate from automatic economic scheduling; keep 40K/50K looser waterlines as selectable profile variants rather than kernel constants.
 - Effort: small (1-2 days).
 - Risk: low, provided writing target (2K), output allowance (12K), and acceptance bound stay separate fields and model-budget scaling (bili's `usable / 792_576` DeepSeek-Flash anchor) is made explicit rather than hidden.
 - Verification gate: Config schema validation tests refusing unknown keys and verifying exact rational round-trip, plus replay comparison between current `settings-v3.json` and the 20K/8K/2K/12K profile.
@@ -174,7 +174,7 @@ Very little TypeScript code should be ported; port only narrow, pure logic and f
 - Entire `billion-context/pi-subagents/` subtree (v0.2.2, `@earendil-works/pi-*` peer deps, `PI_ACP_FORK_HOST=1` host gate, fleet widget/footer UI, `Symbol.for("acp-delegate.embedded")` singleton).
 - Bili's synthetic `compress` tool-call round trip and `v1RuntimeCallId` tuple-matching fallback (`src/trusted-fold-apply.ts`, `opencode-native.ts`) — `folder-oc2` already has a trusted daemon `commit` protocol.
 - Bili Node HTTP proxy server, launcher, and Windows process glue (`src/server.ts`, `src/instance.ts`, `src/session-self-heal.ts`, #707, #2155, #4341, #4380).
-- Bili's `foldSessionScope` file-only rollout allowlist, `promptPack: "lean"` legacy pack indirection, `DEFAULT_VERBATIM_PATHS` Vault hardcoding, `mergeCompress` global-only bypass hacks, and `BILI_FOLD_START_TOKENS` 500K manual-compress floor inside automatic scheduling.
+- Bili's `foldSessionScope` file-only rollout allowlist, `promptPack: "lean"` legacy pack indirection, hardcoded `DEFAULT_VERBATIM_PATHS`, `mergeCompress` global-only bypass hacks, and `BILI_FOLD_START_TOKENS` 500K manual-compress floor inside automatic scheduling.
 - Bili's `BlockContent` `one`/`full` duplicate in-memory cache and preflight `MAX_TIER_DISTILL_CALLS` loop — `folder-core` already stores the provenance graph and `folder-oc2` already has `summariser_plan`.
 - Bili's `acp_cache` jargon surface (`w`, `r`, `q`, `ΔC₁`, `n*`) and `snapshot-render.ts` `#3756` proxy-only transcript renderer.
 - Unmerged dead ends: R3 `omitTools` (`01574c951`) and R4 `tool_choice: "none"` (`98c7185ec`).

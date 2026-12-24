@@ -446,7 +446,7 @@ simulations: the operating system still holds every byte the program wrote, so t
 
 These are guarantees that follow from the write and sync order, but this repository has no way to
 take the page cache away: no `dm-flakey`, no device removal, no privileged namespace (`unshare` is
-EPERM on the vault host). They must not be cited as measured.
+EPERM on the development host). They must not be cited as measured.
 
 * **Structural exclusion across process death.** Exclusion is covered by recovery,
   compaction and truncation tests, but the real-process abort tests do not exercise
@@ -458,7 +458,7 @@ EPERM on the vault host). They must not be cited as measured.
   argument about the order of the calls, not an observation of a power failure.
 * **File creation durability.** `Journal::create` syncs the file and its parent directory, so the
   name is durable on filesystems whose directory `fsync` has its POSIX meaning (ext4, XFS, btrfs).
-  The vault's ext4 mount is the target; a filesystem that ignores directory `fsync` would weaken
+  An ext4 mount is the target; a filesystem that ignores directory `fsync` would weaken
   this and is out of scope.
 * **Frame atomicity.** A single `write` of a frame is *not* assumed atomic. A partial frame is
   handled as a damaged tail; what is assumed is that the CRC and length fields let a torn frame be

@@ -27,6 +27,7 @@
 #   VERIFY_CT       id of that container on the lab host
 #   VERIFY_SSH_KEY  identity file for VERIFY_REMOTE
 # Optional:
+#   VERIFY_ELAN_HOME  elan directory inside the container (default /root/.elan)
 #   VERIFY_OC2      path to the folder-oc2 checkout      (default ../folder-oc2)
 #   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900, floor 5)
 #   ACP_ALLOW_BUSY_HOST=1  run the OC2 checks although a folder-oc2d is already
@@ -62,6 +63,8 @@ CT="${VERIFY_CT:-}"
 KEY="${VERIFY_SSH_KEY:-}"
 # The container tool of the lab host; the script names it once, here.
 LXC=pct
+# Lean toolchain directory inside the container.
+ELAN="${VERIFY_ELAN_HOME:-/root/.elan}"
 OC2="${VERIFY_OC2:-$ROOT/../folder-oc2}"
 OC2_NAME="$(basename "$OC2")"
 
@@ -76,7 +79,7 @@ for arg in "$@"; do
     --oc2) RUN_OC2=1 ;;
     --keep) KEEP=1 ;;
     --evidence) EVIDENCE=1 ;;
-    -h|--help) sed -n '2,54p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,55p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "verify.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -135,7 +138,7 @@ in_ct() {
     flags="$flags ACP_ALLOW_BUSY_HOST=1"
   fi
   ssh "${SSH_OPTS[@]}" "$REMOTE" \
-    "$LXC exec $CT -- env HOME=/root PATH=/opt/anprc-tc/elan/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=/opt/anprc-tc/elan$flags /bin/sh -s --$args"
+    "$LXC exec $CT -- env HOME=/root PATH=$ELAN/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=$ELAN$flags /bin/sh -s --$args"
 }
 
 cleanup() {
@@ -449,9 +452,9 @@ probe_daemons() {
   found=$(pgrep -x folder-oc2d 2>/dev/null)
   status=$?
   case "$status" in
-    0) printf '%s\n' "$found" ;;
-    1) : ;;
-    *)
+    (0) printf '%s\n' "$found" ;;
+    (1) : ;;
+    (*)
       echo "FAIL bound: pgrep -x folder-oc2d exited $status instead of 0 (match) or 1 (no match), so the folder-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
       return 2
       ;;

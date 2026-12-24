@@ -81,10 +81,6 @@ A useful design check is a user who says “no rm”, later permits removing exa
 
 ## Evidence boundary
 
-The design uses the gmnstr fork only, the pinned Rust and OC2 trees, the supplied IDEAS.md, and these Vault sources under `system/Meta/reports/`.
-
-- `2026-12-20-bili-phase1-canary-freeze/` — pre-canary configuration backup and rollback build identity
-- `2026-12-21-bili-lean-fold-review/REPORT.md` and `V2-REAL-MODEL-TEST.md` — revised summary guidance and limits
-- `2026-12-21-oc2-prefix-stability-plugin/SPEC.md` — proposed guard and reset semantics
+The design uses the gmnstr fork only, the pinned Rust and OC2 trees, `IDEAS.md`, and unpublished working notes on the fork's summary guidance, prefix stability and reset semantics.
 
 The published branch contents were inspected directly. No implementation, deployment, paid runs or CI were performed. The handoff's provider reuse and total cost remain open. The active-instruction treatment and adoption sequence are design proposals.
