@@ -344,9 +344,10 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Result<Vec<u8>, StoreError> {
 
 /// The payload half of a commit: the entire state, in the narrowest encoding it fits.
 ///
-/// A state that only uses what the first body encoding can express is written in
-/// that encoding, so a journal whose history never copied or decomposed anything
-/// stays byte-identical to what a build before decomposition would have written.
+/// A state whose blocks only use what the first body encoding can express is written in
+/// that encoding. The next identity follows at the end of either body as a tagged field
+/// (`codec::write_state`); a state without one stays byte-identical to what a build before
+/// decomposition would have written.
 /// Anything newer needs the second encoding, and the frame's kind is what tells a
 /// reader which body to expect.
 pub(crate) fn payload_frame(state: &State) -> Result<Vec<u8>, StoreError> {

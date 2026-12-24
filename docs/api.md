@@ -85,7 +85,8 @@ longer exists, and must be re-prepared and re-validated
 `History::restore(epoch, rev, next_id, items)` rebuilds a history from facts a host recorded. `next_id` is
 the first identity never given out, so the identities of dropped messages stay spent. It refuses facts that
 no appends and rewrites lead to (`HistoryError::Unrestorable`), and its cost follows the items. It does not
-say that a kernel is bound to the result: `Kernel::check_binding` does.
+say that a kernel is bound to the result: `Kernel::check_binding` does. The binding holds the next identity
+too, so a history that restarts below it is refused (`BindError::IdentityDiverged`).
 
 Group binding is immutable: a published group is complete, so appending a late
 member is refused at the API (`append_grouped` → `GroupError::GroupExtended`)

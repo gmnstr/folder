@@ -458,12 +458,21 @@ pub struct Applied {
 pub struct Binding {
     pub epoch: Epoch,
     pub history_rev: HistoryRev,
+    /// The first identity the history had never given out. The identities of dropped messages lie
+    /// below it, and nothing else shows them. `None`: read from a record written before it was
+    /// kept. The next commit records it.
+    pub next_id: Option<MsgId>,
     pub items: Vec<Message>,
 }
 
 impl Binding {
     pub fn of(history: &History) -> Binding {
-        Binding { epoch: history.epoch(), history_rev: history.rev(), items: history.items().to_vec() }
+        Binding {
+            epoch: history.epoch(),
+            history_rev: history.rev(),
+            next_id: Some(history.next_id()),
+            items: history.items().to_vec(),
+        }
     }
 }
 
@@ -572,6 +581,13 @@ pub enum BindError {
     /// safety: the append silently widened a published group.
     GroupExtended { group: GroupId, bound: usize, found: usize },
     HistoryRegressed { kernel: HistoryRev, history: HistoryRev },
+    /// The history gives out identities from another place than the binding left off, so one that a
+    /// dropped message had could be given out again. `kernel` is the next identity the binding
+    /// recorded, `history` the one this history states. Within an epoch only appends take identities,
+    /// one each and in order.
+    IdentityDiverged { kernel: MsgId, history: MsgId, appended: usize },
+    /// The binding holds a message whose identity it also calls the next one, or a later one.
+    IdentityUnspent(MsgId),
     /// The revision advanced by another count than the messages appended since the binding.
     /// Within an epoch only appends advance it, once each.
     RevisionDiverged { kernel: HistoryRev, history: HistoryRev, appended: usize },
@@ -963,6 +979,17 @@ impl Kernel {
         let appended = items.len() - b.items.len();
         if history.rev().0 - b.history_rev.0 != appended as u64 {
             return Err(BindError::RevisionDiverged { kernel: b.history_rev, history: history.rev(), appended });
+        }
+        // A binding written before the next identity was recorded says nothing about it. What it can
+        // still say is that the appended messages took the last identities given out, in order.
+        let next = b.next_id.map(|id| id.0).or(history.next_id().0.checked_sub(appended as u64));
+        let in_order = |next: u64| {
+            next.checked_add(appended as u64) == Some(history.next_id().0)
+                && items[b.items.len()..].iter().zip(next..).all(|(m, id)| m.id.0 == id)
+        };
+        if !next.is_some_and(in_order) {
+            let kernel = MsgId(next.unwrap_or(0));
+            return Err(BindError::IdentityDiverged { kernel, history: history.next_id(), appended });
         }
         Ok(())
     }
@@ -2394,6 +2421,11 @@ impl State {
     /// block it named. A state refused here is refused on recovery too, because both
     /// paths run this one function.
     pub fn check_recoverable(&self) -> Result<(), Fault> {
+        if let Some(next) = self.binding.next_id {
+            if let Some(message) = self.binding.items.iter().find(|m| m.id >= next) {
+                return Err(Fault::Bind(BindError::IdentityUnspent(message.id)));
+            }
+        }
         self.validate_provenance().map_err(Fault::Defect)?;
         self.check_accounting_state().map_err(Fault::Projection)
     }

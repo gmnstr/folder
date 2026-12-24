@@ -284,7 +284,7 @@ mod tests {
         // accepting kernel would produce, but `from_state` accepts it as structurally
         // valid; the read must still be complete rather than aborting.
         let mut state = k.state().clone();
-        state.binding = Binding { epoch: state.epoch, history_rev: state.history_rev, items: Vec::new() };
+        state.binding = Binding { epoch: state.epoch, history_rev: state.history_rev, next_id: None, items: Vec::new() };
         state.accounting.clear();
         let orphaned = Kernel::from_state(state).expect("structurally valid");
         let got = block(&orphaned, &h, parent, Depth::OneTierUp).expect("summary still renders");

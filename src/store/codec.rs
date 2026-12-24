@@ -1119,6 +1119,8 @@ fn read_binding(reader: &mut Reader<'_>) -> Result<Binding, CodecError> {
     Ok(Binding {
         epoch: read_epoch(reader)?,
         history_rev: read_history_rev(reader)?,
+        // Recorded at the end of the state, see `write_state`.
+        next_id: None,
         items: read_list(reader, read_message)?,
     })
 }
@@ -1152,7 +1154,16 @@ fn write_state(writer: &mut Writer, state: &State) {
             write_msg_id(writer, id);
         }
     }
+    // The next identity follows as its own tagged field, in every body encoding. A record written
+    // before it was kept ends here, and an old decoder refuses the field rather than ignoring it.
+    if let Some(next) = &state.binding.next_id {
+        writer.tag(NEXT_IDENTITY);
+        write_msg_id(writer, next);
+    }
 }
+
+/// Marks the binding's next identity at the end of a state.
+const NEXT_IDENTITY: u8 = 0xe2;
 
 fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
     let store = read_store_id(reader)?;
@@ -1164,18 +1175,15 @@ fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
     let commit_rev = read_commit_rev(reader)?;
     let next_block = reader.u64()?;
     let next_view = reader.u64()?;
-    let binding = read_binding(reader)?;
+    let mut binding = read_binding(reader)?;
     let blocks = read_map(reader, read_block_id, read_block)?;
     let views = read_map(reader, read_view_id, read_view)?;
     let rendered = read_map(reader, read_view_id, read_render_view)?;
     let applied = read_map(reader, read_proposal_id, read_applied)?;
     let accounting = read_map(reader, read_msg_id, read_accounted)?;
     let mut excluded = BTreeSet::new();
-    if reader.remaining() != 0 {
-        let (at, tag) = reader.tag()?;
-        if tag != 0xe1 {
-            return Err(CodecError::TrailingBytes { at });
-        }
+    let mut field = next_field(reader)?;
+    if let Some((at, 0xe1)) = field {
         let count = reader.count()?;
         if count == 0 {
             return Err(CodecError::NonCanonicalOrder { at });
@@ -1189,6 +1197,14 @@ fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
             excluded.insert(id);
             previous = Some(id);
         }
+        field = next_field(reader)?;
+    }
+    if let Some((_, NEXT_IDENTITY)) = field {
+        binding.next_id = Some(read_msg_id(reader)?);
+        field = next_field(reader)?;
+    }
+    if let Some((at, _)) = field {
+        return Err(CodecError::TrailingBytes { at });
     }
     let declared: BTreeSet<_> = applied.values().flat_map(|entry: &Applied| &entry.proposal.ops).filter_map(|op| {
         match op {
@@ -1217,6 +1233,14 @@ fn read_state(reader: &mut Reader<'_>) -> Result<State, CodecError> {
         accounting,
         excluded,
     })
+}
+
+/// The tag of the field that follows, if any does.
+fn next_field(reader: &mut Reader<'_>) -> Result<Option<(usize, u8)>, CodecError> {
+    if reader.remaining() == 0 {
+        return Ok(None);
+    }
+    reader.tag().map(Some)
 }
 
 /// The spent ledger is a set, so it is written as a list in ascending order and
@@ -1278,9 +1302,18 @@ mod tests {
         // would be a crash on a damaged journal, which is the one input the whole
         // module exists to survive.
         assert!(matches!(decode_state(&[]), Err(CodecError::Truncated { .. })));
-        let bytes = encode_state(&bootstrap_state());
+        let state = bootstrap_state();
+        let bytes = encode_state(&state);
         for cut in 0..bytes.len() {
             let got = decode_state(&bytes[..cut]);
+            // Without its last field, the next identity, the body is one from before that field was
+            // kept. It reads as such: the identity is unknown, not made up.
+            if cut == bytes.len() - 9 {
+                let mut older = state.clone();
+                older.binding.next_id = None;
+                assert_eq!(got, Ok(older));
+                continue;
+            }
             // Not `Truncated` for every cut: a cut that lands right after a length
             // prefix leaves a count with no bytes behind it, and no bytes is not
             // enough for even one item, so the decoder answers `LengthOverflow`
@@ -1299,7 +1332,9 @@ mod tests {
 
     #[test]
     fn exclusion_extension_rejects_noncanonical_and_unmatched_ledgers() {
-        let base = encode_state(&bootstrap_state());
+        let mut state = bootstrap_state();
+        state.binding.next_id = None;
+        let base = encode_state(&state);
         let extension = |ids: &[MsgId]| {
             let mut writer = Writer::new();
             writer.tag(0xe1);
@@ -1316,6 +1351,11 @@ mod tests {
             assert!(matches!(decode_state(&extension(&ids)), Err(CodecError::NonCanonicalOrder { .. })));
         }
         assert_eq!(decode_state(&extension(&[MsgId(1)])), Err(CodecError::ExclusionLedgerMismatch));
+        // The next identity is the last field, and it is there once.
+        let next = [&[NEXT_IDENTITY][..], &3u64.to_le_bytes()].concat();
+        assert!(decode_state(&[&base[..], &next].concat()).is_ok());
+        let twice = [&base[..], &next, &next].concat();
+        assert_eq!(decode_state(&twice), Err(CodecError::TrailingBytes { at: base.len() + next.len() }));
     }
 
     #[test]

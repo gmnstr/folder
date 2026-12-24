@@ -135,6 +135,11 @@ impl History {
         self.rev
     }
 
+    /// The first identity never given out.
+    pub fn next_id(&self) -> MsgId {
+        MsgId(self.next_id)
+    }
+
     pub fn items(&self) -> &[Message] {
         &self.items
     }

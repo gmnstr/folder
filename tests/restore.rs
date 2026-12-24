@@ -154,3 +154,65 @@ fn a_binding_refuses_a_revision_that_does_not_match_its_messages() {
         assert!(matches!(checked, Err(BindError::RevisionDiverged { .. })), "revision {rev}: {checked:?}");
     }
 }
+
+/// The identities of dropped messages show only in the next one. A history that restarts below it is
+/// possible on its own and would give a spent identity out again, so the binding refuses it. The
+/// binding keeps the fact through a store, in every body encoding.
+#[test]
+fn a_binding_refuses_a_history_that_would_reuse_an_identity() {
+    use folder_core::kernel::{BindError, Fault, Kernel};
+    use folder_core::store::codec::{
+        decode_state, decode_state_v1, decode_state_v3, encode_state, encode_state_v1, encode_state_v3,
+    };
+    let mut h = History::new();
+    let fresh = |content: &str| Authored { carry: None, content: content.into(), group: None };
+    h.rewrite(&[fresh("a"), fresh("b"), fresh("c")]).expect("rewrite");
+    h.rewrite(&h.carry_all()[..1].to_vec()).expect("drop two");
+    let kernel = Kernel::new(&h);
+    assert_eq!(kernel.state().binding.next_id, Some(MsgId(4)));
+    let mut grown = h.clone();
+    grown.append("d");
+    grown.append("e");
+
+    let state = kernel.state();
+    for bytes in [encode_state(state), encode_state_v1(state), encode_state_v3(state)] {
+        let decoded = [decode_state(&bytes), decode_state_v1(&bytes), decode_state_v3(&bytes)];
+        assert!(decoded.iter().flatten().any(|read| read == state), "the next identity survives the store");
+    }
+
+    let restore = |rev: u64, next_id: u64, items| History::restore(Epoch(3), HistoryRev(rev), next_id, items).expect("possible on its own");
+    let moved = |ids: [u64; 2]| {
+        let mut items = facts(&grown);
+        items[1].0 = MsgId(ids[0]);
+        items[2].0 = MsgId(ids[1]);
+        items
+    };
+    for (case, history) in [
+        ("restarts below", restore(2, 2, facts(&h))),
+        ("restarts above", restore(2, 5, facts(&h))),
+        ("restarted below and grew", restore(4, 4, moved([2, 3]))),
+        ("grew with a gap", restore(4, 7, moved([4, 6]))),
+        ("grew out of order", restore(4, 6, moved([5, 4]))),
+    ] {
+        let checked = kernel.check_binding(&history);
+        assert!(matches!(checked, Err(BindError::IdentityDiverged { .. })), "{case}: {checked:?}");
+    }
+    assert_eq!(kernel.check_binding(&h), Ok(()));
+    assert_eq!(kernel.check_binding(&grown), Ok(()));
+
+    // A record from before the field was kept is read, and says what it still can.
+    let mut old = state.clone();
+    old.binding.next_id = None;
+    let old = decode_state(&encode_state(&old)).expect("an old record decodes");
+    assert_eq!(old.binding.next_id, None);
+    let old = Kernel::from_state(old).expect("an old record recovers");
+    assert_eq!(old.check_binding(&grown), Ok(()));
+    let checked = old.check_binding(&restore(4, 7, moved([4, 6])));
+    assert!(matches!(checked, Err(BindError::IdentityDiverged { .. })), "{checked:?}");
+
+    // A record that calls a bound identity unspent is damage.
+    let mut damaged = state.clone();
+    damaged.binding.next_id = Some(MsgId(1));
+    let refused = Kernel::from_state(damaged);
+    assert!(matches!(refused, Err(Fault::Bind(BindError::IdentityUnspent(MsgId(1))))));
+}

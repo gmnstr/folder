@@ -199,9 +199,14 @@ fn exclusion_recovery_refuses_missing_or_unsafe_ledger() {
     let candidate = host.kernel.prepare(&h, def(1, view, vec![Op::Exclude { message }], dispositions)).unwrap();
     host.kernel.accept(&h, &candidate).unwrap();
     let bytes = folder_core::store::encode_state(host.kernel.state());
-    for cut in 0..bytes.len() {
+    // The last nine bytes are the next identity. Without them the body is one from before it was kept,
+    // and the exclusion is still in it.
+    let older = bytes.len() - 9;
+    for cut in (0..bytes.len()).filter(|cut| *cut != older) {
         assert!(folder_core::store::decode_state(&bytes[..cut]).is_err(), "truncated exclusion state decoded at {cut}");
     }
+    let read = folder_core::store::decode_state(&bytes[..older]).unwrap();
+    assert_eq!((read.binding.next_id, &read.excluded), (None, &host.kernel.state().excluded));
     let decoded = folder_core::store::decode_state(&bytes).unwrap();
     assert_eq!(decoded, *host.kernel.state());
     let mut trailing = bytes.clone();

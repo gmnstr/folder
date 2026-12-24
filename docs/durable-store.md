@@ -71,11 +71,11 @@ store is `ForeignStore`.
 
 **The writer chooses the encoding from the state.** `store::frame::payload_frame`
 writes kind 1 when no block carries a `copied` edge and no block is retired by
-decomposition or invalidation, and kind 3 otherwise. A state that uses nothing the
-first encoding cannot express therefore produces a journal byte-identical to what a
-build before frontier decomposition wrote — the older reader keeps working on it,
-which is the point of keeping the older body at all. The choice is per frame, so one
-file can hold both, and recovery classifies each frame by its own kind.
+decomposition or invalidation, and kind 3 otherwise. The choice is per frame, so one
+file can hold both, and recovery classifies each frame by its own kind. Either body
+ends with the binding's next message identity, a tagged field (§3). A journal written
+before that field existed is read as it is; a reader from that time refuses a body that
+has it.
 
 One exception is worth stating because it is not visible from the word "copy": a
 state holding only `Retirement::Invalidated` tombstones is written in kind 3 even
@@ -134,7 +134,8 @@ Deterministic by construction:
 
 The decoder treats every length field as untrusted: a length larger than the remaining buffer is
 `LengthOverflow`, and no allocation is made from it. Truncation at *any* byte offset is
-`Truncated { at, need, have }` and never a panic. The codec carries no checksum of its own; integrity
+`Truncated { at, need, have }` and never a panic, with one exception: a body cut exactly before its last
+field, the next message identity, is the body an earlier writer produced, and reads as one. The codec carries no checksum of its own; integrity
 belongs to the frame (§2.2), so a state body is only ever decoded from a frame whose CRC matched.
 
 States without structural-exclusion obligations retain the original encoding. A state with
@@ -144,6 +145,13 @@ An older reader cannot decode the new operation or the appended field: a checksu
 payload is a semantic frame error, not a discardable tail. Thus it refuses the journal rather than
 silently treating an acknowledged exclusion as absent. Older binaries cannot use such a journal;
 retain a rollback floor to detect restoration of an older, otherwise valid journal.
+
+Every state a kernel writes ends with a second tagged field (`0xe2`): the first message identity the
+bound history had not given out. The identities of dropped messages show nowhere else, so recovery
+could not otherwise refuse a history that would give one of them out again
+(`BindError::IdentityDiverged`). A record without the field decodes with `Binding::next_id` = `None`.
+Its binding check covers everything else, and that the messages appended since took the last
+identities in order. The first commit after recovery records the field.
 
 Decoding does not by itself establish that a `State` is coherent. That is `Kernel::from_state`, which
 re-validates provenance, block shape, retirement chains and accounting; recovery always runs it.
