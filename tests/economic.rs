@@ -175,14 +175,27 @@ fn a_run_too_short_in_count_is_passed_over_for_the_next_run() {
 
 #[test]
 fn a_history_too_short_in_count_is_not_due() {
-    // Discriminates: the count is a second threshold. Two rows reach 20 tokens, but three
-    // are required, so no run is due.
+    // Discriminates: the count is a second threshold. Two rows reach 20 tokens, which is the
+    // threshold, but three are required, so no run is due. The refusal is the count, not mass.
     let h = plain(2);
     let (host, view) = fixture(&h);
     let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 3 };
     assert_eq!(
         plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner"),
-        EconomicPlan::NotDue(NotDue::BelowThreshold { found: 20, needed: 10 })
+        EconomicPlan::NotDue(NotDue::TooFewMessages { found: 2, needed: 3 })
+    );
+}
+
+#[test]
+fn a_run_short_of_mass_and_count_is_refused_for_its_mass() {
+    // Discriminates: `BelowThreshold` is mass alone. Two rows hold 20 tokens, short of a
+    // 30-token range, and three messages are required too; the mass is the first failure.
+    let h = plain(2);
+    let (host, view) = fixture(&h);
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 3 };
+    assert_eq!(
+        plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner"),
+        EconomicPlan::NotDue(NotDue::BelowThreshold { found: 20, needed: 30 })
     );
 }
 

@@ -49,9 +49,13 @@ pub struct EconomicPolicy {
 /// Why no fold is due.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotDue {
-    /// Eligible mass exists but no single run reaches the threshold. `found` is the
-    /// largest run, because a fold cannot span two runs; `needed` is the threshold.
+    /// Eligible mass exists but no single run reaches the threshold by mass. `found` is the
+    /// largest run's mass, because a fold cannot span two runs; `needed` is the threshold.
     BelowThreshold { found: u64, needed: u64 },
+    /// A run reaches the threshold by mass, but no range over it holds `min_messages`
+    /// messages. `found` is the message count of the largest such run, `needed` is
+    /// `min_messages`. Mass is not the reason here, so `BelowThreshold` is not returned.
+    TooFewMessages { found: usize, needed: usize },
     /// No message is eligible at all.
     NothingEligible,
 }
@@ -177,6 +181,9 @@ pub fn plan_economic(
 
     let threshold = policy.fold_range_tokens;
     let mut best = 0u64;
+    // The largest run that reached the threshold by mass and had too few messages for any
+    // range over it, counted in messages.
+    let mut too_few: Option<usize> = None;
     let runs = adjacent_runs(&eligible);
     for &(start, end) in &runs {
         let mass = tokens[start..=end].iter().fold(0u64, |sum, &t| sum.saturating_add(t));
@@ -198,8 +205,17 @@ pub fn plan_economic(
                 }
             }
         }
+        // A run of fewer messages than the minimum can never cover enough of them, so its
+        // failure is the count, whatever its mass.
+        let messages = end - start + 1;
+        if messages < policy.min_messages {
+            too_few = Some(too_few.map_or(messages, |seen| seen.max(messages)));
+        }
     }
 
+    if let Some(found) = too_few {
+        return Ok(EconomicPlan::NotDue(NotDue::TooFewMessages { found, needed: policy.min_messages }));
+    }
     Ok(EconomicPlan::NotDue(NotDue::BelowThreshold { found: best, needed: threshold }))
 }
 

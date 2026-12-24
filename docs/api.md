@@ -389,9 +389,14 @@ group-safe run of eligible messages whose estimated mass reaches
   is never folded), and `min_messages` (the fewest messages a range covers, compared
   with `>=`; a run short of it is passed over for the next run). It has no `Default`.
 - The result is `EconomicPlan::Due(Box<Selection>)`, which goes to
-  `Selection::proposal`, or `EconomicPlan::NotDue(NotDue::BelowThreshold { found,
-  needed })` (the largest run, because a fold cannot span two runs) or
-  `NotDue::NothingEligible`.
+  `Selection::proposal`, or `EconomicPlan::NotDue(...)`:
+  - `NotDue::BelowThreshold { found, needed }`: no run reaches `fold_range_tokens` by
+    mass. `found` is the largest run's mass, because a fold cannot span two runs.
+    This is the mass refusal only.
+  - `NotDue::TooFewMessages { found, needed }`: some run reaches the mass, but no range
+    over it holds `min_messages`. `found` is the message count of the largest such run,
+    and `needed` is `min_messages`. The mass is not the reason.
+  - `NotDue::NothingEligible`: no message is eligible.
 - Eligibility, runs and group handling follow the rules in the module comment: a
   message the view does not show verbatim, a message under an accepted cover or
   omission, a message inside an active block, an excluded message, and a message in
