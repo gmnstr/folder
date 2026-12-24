@@ -145,8 +145,9 @@ explicit.
 
 These steps are open:
 
-1. Prefix-stable delivery of folds in the OpenCode 2 client, with a measured
-   cache result.
+1. Fold delivery in the OpenCode 2 client that lowers the cache cost of a fold.
+   v0.1.0 has a handoff for this. It did not lower the cost when measured, so it
+   is off by default.
 2. A written identity contract for clients whose host gives no stable message
    ids.
 3. A second harness client.
