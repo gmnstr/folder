@@ -807,3 +807,13 @@ subset of that contract; no reference source code is copied here.
 `acp-kernel` is MIT-licensed with an additional attribution term. Nothing in this
 repository is derived at the source level from it; if you build a product on both,
 check that license separately.
+
+## License
+
+Apache License 2.0 — see `LICENSE` and `NOTICE`.
+Copyright 2026 Daniel Lindqvist.
+
+## Contributing
+
+Issues are open to the public. Pull requests are accepted only from the
+maintainer account (and future maintainers).
