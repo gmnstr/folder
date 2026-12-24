@@ -403,12 +403,13 @@ group-safe run of eligible messages whose estimated mass reaches
 
 `rollup(kernel, history, &RollupPolicy)` proposes one level up: the first group of
 adjacent live blocks, at most `RollupPolicy::max_children` of them. `rollup_when_due`
-adds a host gate on top of the same scan.
+adds a host gate, and joins only blocks of one tier: a group ends where the tier changes.
 
 - `RollupGate` holds `thresholds` (absolute pending mass per tier, in estimated
   tokens) and `tier_mass_share` (a `Ratio` of the view's tokens that the children's
-  tier must hold). Both comparisons are inclusive. A tier with no threshold is never
-  due.
+  tier must hold). Both comparisons are inclusive. `leaf_tier` is the tier the host
+  stores its first summaries at; that tier is judged by `t1`, the next by `t2`. A tier
+  with no threshold is never due.
 - The result is `RollupDue::Due(Rollup)` or a refusal that carries its numbers:
   `NoCandidate`, `BelowThreshold { tier, mass, threshold }`,
   `BelowShare { tier, mass, view_tokens, share }`, or `UnnamedTier { tier }`. The

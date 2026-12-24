@@ -959,6 +959,10 @@ pub struct RollupGate {
     /// The least share of the view's tokens the children's tier must hold. Checked
     /// with [`Ratio::at_least`], so a window of zero tokens is never due.
     pub tier_mass_share: Ratio,
+    /// The tier this host stores its first summaries at. That tier is judged by `t1`,
+    /// the next one by `t2`, and so on. [`tiers::SUMMARY`] for a host that uses this
+    /// crate's scale; a host that stores its leaves at tier 0 says 0 here.
+    pub leaf_tier: u8,
 }
 
 /// What [`rollup_when_due`] found. Every refusal carries the numbers it compared, so a
@@ -1002,21 +1006,20 @@ pub fn rollup(kernel: &Kernel, history: &History, policy: &RollupPolicy) -> Opti
     if policy.max_children < 2 {
         return None;
     }
-    scan_groups(kernel, history, policy, |group| Some(build_rollup(history, group))).flatten()
+    scan_groups(kernel, history, policy, false, |group| Some(build_rollup(history, group))).flatten()
 }
 
 /// The first rollup the state allows that the gate also finds due.
 ///
-/// The groups are the same ones [`rollup`] walks, in the same order. A group is due
+/// The groups are found as in [`rollup`], in the same order, with one more cut: a group
+/// ends where the tier changes, so a merge only ever joins summaries of one tier. An
+/// older, higher block therefore never holds back the leaves behind it. A group is due
 /// when the active summaries in its tier add up to at least the tier's absolute
 /// threshold and to at least `gate.tier_mass_share` of `view_tokens`. Both comparisons
 /// are inclusive. A group that is not due does not end the scan; the next group is
 /// tried, so a large window can still merge a later stretch.
 ///
-/// A group that mixes tiers is judged by its deepest child: the tier and the mass
-/// are those of the deepest child's tier, because the rollup sits above that child
-/// and a shallower child cannot force an early merge. The rollup's own tier is one
-/// above that child, as [`Rollup::tier`] records.
+/// The rollup's own tier is one above its children, as [`Rollup::tier`] records.
 ///
 /// `view_tokens` must come from the same `estimator` ([`budget::view_tokens`]), or the
 /// share is compared across two different measures. When no group is due, the
@@ -1036,9 +1039,12 @@ pub fn rollup_when_due(
     }
     let mass = active_mass_by_tier(kernel, estimator);
     let mut first_refusal: Option<RollupDue> = None;
-    let due = scan_groups(kernel, history, policy, |group| {
-        let tier = group.iter().map(|row| row.1).max()?;
-        let Some(threshold) = gate.thresholds.for_tier(tier) else {
+    let due = scan_groups(kernel, history, policy, true, |group| {
+        let tier = group.first()?.1;
+        // The rung this crate names for the host's stored tier. A tier below the host's own
+        // leaves has no rung.
+        let rung = tier.checked_sub(gate.leaf_tier).and_then(|up| up.checked_add(tiers::SUMMARY));
+        let Some(threshold) = rung.and_then(|rung| gate.thresholds.for_tier(rung)) else {
             first_refusal.get_or_insert(RollupDue::UnnamedTier { tier });
             return None;
         };
@@ -1074,11 +1080,12 @@ type Row = (BlockId, u8, usize, usize, u32);
 ///
 /// A group is a run of adjacent live blocks, cut when the fan-in cap is reached. `visit`
 /// sees only groups of two or more. Returning `None` moves the scan on to the next group.
-/// [`rollup`] and [`rollup_when_due`] both use this, so they see the same groups.
+/// With `one_tier`, a group also ends where the tier changes.
 fn scan_groups<T>(
     kernel: &Kernel,
     history: &History,
     policy: &RollupPolicy,
+    one_tier: bool,
     mut visit: impl FnMut(&[Row]) -> Option<T>,
 ) -> Option<T> {
     let mut rows: Vec<Row> = Vec::new();
@@ -1105,7 +1112,7 @@ fn scan_groups<T>(
 
     let mut group: Vec<Row> = Vec::new();
     for row in rows {
-        let adjacent = group.last().is_some_and(|last| row.2 == last.3 + 1);
+        let adjacent = group.last().is_some_and(|last| row.2 == last.3 + 1 && (!one_tier || row.1 == last.1));
         if !group.is_empty() && (!adjacent || group.len() == policy.max_children) {
             if group.len() >= 2 {
                 if let Some(found) = visit(&group) {

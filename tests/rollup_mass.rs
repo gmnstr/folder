@@ -71,7 +71,7 @@ fn history_of(n: usize) -> History {
 /// A gate with the given tier-1 and tier-2 thresholds and a share of one in ten. Tier 3
 /// is named too, so only tier 4 and above are unnamed.
 fn gate(t1: u64, t2: u64, share: Ratio) -> RollupGate {
-    RollupGate { thresholds: TierThresholds { t1, t2, t3: u64::MAX }, tier_mass_share: share }
+    RollupGate { thresholds: TierThresholds { t1, t2, t3: u64::MAX }, tier_mass_share: share, leaf_tier: 1 }
 }
 
 /// Two adjacent tier-1 summaries of `each` tokens over messages 0 and 1 of a 2-message
@@ -183,41 +183,50 @@ fn a_first_group_that_is_not_due_does_not_end_the_scan() {
     assert_eq!(first_group.children, vec![a_first, a_second], "`rollup` keeps taking the first group");
 }
 
-// A mixed group is judged by its deepest child. Here the tier-1 child holds 100 tokens,
-// which would clear tier 1's threshold of 50. The tier-2 child holds 12 tokens, under its
-// threshold of 20. The verdict must be tier 2's, so the group is not due.
+// Neighbours of different tiers never merge, however much they hold. With one block of
+// each tier there is no group of two, so there is no candidate at all.
 #[test]
-fn a_mixed_tier_group_is_judged_by_its_deepest_child() {
+fn neighbours_of_different_tiers_are_not_a_group() {
     let history = history_of(2);
     let mut kernel = Kernel::new(&history);
-    let _shallow = fold(&mut kernel, &history, 1, (0, 0), 1, &summary_of(100));
-    let _deep = fold(&mut kernel, &history, 2, (1, 1), 2, &summary_of(12));
-
-    let gate = gate(50, 20, Ratio::ZERO);
-    let outcome = rollup_when_due(&kernel, &history, &policy(), &gate, 1_000, &ByteCount);
-    assert_eq!(
-        outcome,
-        RollupDue::BelowThreshold { tier: 2, mass: 12, threshold: 20 },
-        "the deepest child's tier and mass decide, not the shallow child's"
-    );
+    fold(&mut kernel, &history, 1, (0, 0), 1, &summary_of(100));
+    fold(&mut kernel, &history, 2, (1, 1), 2, &summary_of(100));
+    let outcome = rollup_when_due(&kernel, &history, &policy(), &gate(0, 0, Ratio::ZERO), 1_000, &ByteCount);
+    assert_eq!(outcome, RollupDue::NoCandidate);
 }
 
-// The same mixed group passes when the deepest tier clears its own threshold, and the
-// rollup sits one tier above that deepest child.
+// A merged block standing in front of two leaves must not hold them back: the leaves are
+// their own group and are judged by their own tier.
 #[test]
-fn a_mixed_tier_group_is_due_on_the_deepest_childs_mass() {
+fn a_higher_block_does_not_hold_back_the_leaves_behind_it() {
+    let history = history_of(3);
+    let mut kernel = Kernel::new(&history);
+    let _parent = fold(&mut kernel, &history, 1, (0, 0), 2, &summary_of(1));
+    let first = fold(&mut kernel, &history, 2, (1, 1), 1, &summary_of(10));
+    let second = fold(&mut kernel, &history, 3, (2, 2), 1, &summary_of(10));
+    let outcome = rollup_when_due(&kernel, &history, &policy(), &gate(15, 500, Ratio::ZERO), 1_000, &ByteCount);
+    let RollupDue::Due(due) = outcome else {
+        panic!("the two leaves hold 20 against a threshold of 15: {outcome:?}");
+    };
+    assert_eq!(due.children, vec![first, second]);
+    assert_eq!(due.tier, 2, "one tier above its children");
+}
+
+// A host may store its leaves at tier 0. Told so, the gate judges them by `t1` and their
+// merges by `t2`; told otherwise, tier 0 has no rung and is never due.
+#[test]
+fn a_host_that_stores_leaves_at_tier_zero_names_it() {
     let history = history_of(2);
     let mut kernel = Kernel::new(&history);
-    let shallow = fold(&mut kernel, &history, 1, (0, 0), 1, &summary_of(3));
-    let deep = fold(&mut kernel, &history, 2, (1, 1), 2, &summary_of(25));
-
-    let gate = gate(50, 20, Ratio::ZERO);
-    let outcome = rollup_when_due(&kernel, &history, &policy(), &gate, 1_000, &ByteCount);
-    let RollupDue::Due(due) = outcome else {
-        panic!("tier 2 holds 25 against threshold 20: {outcome:?}");
+    fold(&mut kernel, &history, 1, (0, 0), 0, &summary_of(10));
+    fold(&mut kernel, &history, 2, (1, 1), 0, &summary_of(10));
+    let ask = |t1, leaf_tier| {
+        let gate = RollupGate { leaf_tier, ..gate(t1, u64::MAX, Ratio::ZERO) };
+        rollup_when_due(&kernel, &history, &policy(), &gate, 1_000, &ByteCount)
     };
-    assert_eq!(due.children, vec![shallow, deep], "the mixed pair is one group");
-    assert_eq!(due.tier, 3, "one tier above the deepest child, which is tier 2");
+    assert!(matches!(ask(20, 0), RollupDue::Due(_)), "mass 20 reaches t1");
+    assert_eq!(ask(21, 0), RollupDue::BelowThreshold { tier: 0, mass: 20, threshold: 21 });
+    assert_eq!(ask(20, 1), RollupDue::UnnamedTier { tier: 0 });
 }
 
 // Nothing to roll up: a single block is not a group, and a cap below two switches the
