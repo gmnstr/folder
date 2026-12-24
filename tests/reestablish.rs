@@ -1,0 +1,433 @@
+//! Re-establishing a detached fold after the history has only been appended to.
+//!
+//! Each test names the rule it discriminates. The plain-proposal test proves the
+//! StaleHistory fence is unchanged; the rest prove that re-establishment refuses
+//! exactly when the plan no longer holds, and commits through the ordinary path
+//! when it does.
+
+use folder_core::history::History;
+use folder_core::kernel::{
+    AcceptOutcome, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, ProposalDef, RangePoint, Rendered,
+};
+use folder_core::reestablish::{Detached, ReestablishError};
+use folder_core::selection::{rollup, select, RollupPolicy, Selection, SelectionPolicy};
+use folder_core::{BlockId, GroupId, Incarnation, MsgId, ProposalId, StoreId, ViewId};
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn store() -> StoreId {
+    StoreId::new(1)
+}
+
+fn kernel_for(h: &History) -> Kernel {
+    Kernel::with_identity(store(), Incarnation::new(7), h)
+}
+
+fn hist(n: usize) -> History {
+    let mut h = History::new();
+    for i in 0..n {
+        h.append(format!("message {}", i + 1));
+    }
+    h
+}
+
+/// Messages 3 and 4 declared as one group, everything else plain.
+fn hist_with_pair(n: usize) -> History {
+    let mut h = History::new();
+    h.append("message 1".to_string());
+    h.append("message 2".to_string());
+    h.append_grouped(vec![("message 3".to_string(), Some(GroupId(1))), ("message 4".to_string(), Some(GroupId(1)))])
+        .expect("group");
+    for i in 5..=n {
+        h.append(format!("message {i}"));
+    }
+    h
+}
+
+/// Every message carried: the disposition set for ops that change nothing else.
+fn carry_all(h: &History) -> Vec<Disposition> {
+    h.items().iter().map(|m| Disposition::carry(m.id)).collect()
+}
+
+/// Plan the recommended span for `h` and capture it. Panics if none is recommended,
+/// because every caller here needs one.
+fn plan_span(k: &mut Kernel, h: &History, keep_recent: usize) -> (Selection, Detached) {
+    let view = k.issue_render_view(h).expect("render view");
+    let policy = SelectionPolicy { keep_recent, ..SelectionPolicy::default() };
+    let sel = select(k, h, &view, &policy).expect("selection");
+    let detached = Detached::of_span(k, h, &sel).expect("span is captured");
+    (sel, detached)
+}
+
+fn commit(k: &mut Kernel, h: &History, def: ProposalDef) -> Result<AcceptOutcome, Fault> {
+    let prepared = k.prepare(h, def)?;
+    k.accept(h, &prepared)
+}
+
+fn committed_block(outcome: AcceptOutcome) -> BlockId {
+    match outcome {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+/// A fold of the inclusive view span `start..=end`, covering exactly those messages.
+fn fold_range_def(k: &mut Kernel, h: &History, id: u64, start: usize, end: usize, summary: &str) -> ProposalDef {
+    let view = k.issue_view(h).expect("view");
+    let v = k.view(view).expect("view");
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let dispositions = h
+        .items()
+        .iter()
+        .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::carry(m.id) })
+        .collect();
+    let op = Op::FoldRange {
+        range: FoldRange {
+            start: RangePoint::Msg(v.msg_ref_at(start).expect("start")),
+            end: RangePoint::Msg(v.msg_ref_at(end).expect("end")),
+        },
+        children: vec![],
+        summary: summary.to_string(),
+        tier: 1,
+    };
+    ProposalDef { id: ProposalId(id), base_view: view, ops: vec![op], dispositions }
+}
+
+/// A fresh base view on the current history, for the re-established proposal.
+fn base_view(k: &mut Kernel, h: &History) -> ViewId {
+    k.issue_view(h).expect("view")
+}
+
+fn rendered_text(k: &Kernel, h: &History) -> Vec<String> {
+    k.render(h)
+        .expect("render")
+        .into_iter()
+        .map(|r| match r {
+            Rendered::Message { content, .. } => content,
+            Rendered::Summary { summary, .. } => format!("summary: {summary}"),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// the fence is unchanged
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_plain_old_proposal_is_still_refused_with_stale_history() {
+    // Discriminates: re-establishment is a separate path. The ordinary proposal,
+    // prepared before an append and accepted after it, is still StaleHistory.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let (sel, _) = plan_span(&mut k, &h, 2);
+    let view = base_view(&mut k, &h);
+    let def = sel.proposal(&k, &h, ProposalId(1), view, "summary").expect("plain proposal");
+    let prepared = k.prepare(&h, def).expect("prepared");
+    h.append("late turn");
+    match k.accept(&h, &prepared).unwrap_err() {
+        Fault::StaleHistory { .. } => {}
+        other => panic!("expected StaleHistory, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn append_then_commit_succeeds_and_appended_rows_stay_verbatim() {
+    // Discriminates: an append after planning does not block re-establishment, and
+    // the messages appended meanwhile are carried into the render unchanged.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    h.append("late user turn");
+    h.append("late tool result");
+    let view = base_view(&mut k, &h);
+    let def = detached.reestablish(&k, &h, ProposalId(2), view, "summary of the span").expect("re-established");
+    committed_block(commit(&mut k, &h, def).expect("commit"));
+    let text = rendered_text(&k, &h);
+    assert!(text.iter().any(|t| t == "late user turn"), "appended row is verbatim: {text:?}");
+    assert!(text.iter().any(|t| t == "late tool result"), "appended row is verbatim: {text:?}");
+}
+
+#[test]
+fn duplicate_late_reply_is_recognised_and_commits_nothing() {
+    // Discriminates: once the fold is committed, a second re-establishment of the
+    // same material answers AlreadyApplied, and nothing is prepared or committed.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    h.append("late turn");
+    let view = base_view(&mut k, &h);
+    let def = detached.reestablish(&k, &h, ProposalId(2), view, "summary").expect("re-established");
+    let block = committed_block(commit(&mut k, &h, def).expect("commit"));
+    let view = base_view(&mut k, &h);
+    let before = k.state().clone();
+    match detached.reestablish(&k, &h, ProposalId(3), view, "a late duplicate reply") {
+        Err(ReestablishError::AlreadyApplied { block: found }) => assert_eq!(found, block),
+        other => panic!("expected AlreadyApplied, got {other:?}"),
+    }
+    assert_eq!(k.state(), &before, "a late duplicate changes nothing");
+}
+
+// ---------------------------------------------------------------------------
+// refusals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rewrite_opening_a_new_epoch_is_refused() {
+    // Discriminates: order tokens from the old epoch mean nothing after a rewrite,
+    // even when the rewrite keeps every identity and content.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    let view = base_view(&mut k, &h);
+    h.rewrite(&h.carry_all()).expect("rewrite");
+    match detached.reestablish(&k, &h, ProposalId(2), view, "summary") {
+        Err(ReestablishError::EpochChanged { .. }) => {}
+        other => panic!("expected EpochChanged, got {other:?}"),
+    }
+}
+
+#[test]
+fn rewritten_content_in_a_new_epoch_is_refused() {
+    // Discriminates: a rewrite that also changes content is refused on the epoch
+    // before any content is compared, so the epoch rule is the first line of defence.
+    let mut h = hist(6);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    let view = base_view(&mut k, &h);
+    let mut authored = h.carry_all();
+    authored[0].content = "rewritten".to_string();
+    h.rewrite(&authored).expect("rewrite");
+    assert!(matches!(
+        detached.reestablish(&k, &h, ProposalId(2), view, "summary"),
+        Err(ReestablishError::EpochChanged { .. })
+    ));
+}
+
+#[test]
+fn group_extended_by_an_append_is_refused() {
+    // Discriminates: a group the fold touches that gains a member after the plan
+    // would be split by the fold, so it is refused by name.
+    let mut h = hist_with_pair(8);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 4);
+    let ids: Vec<MsgId> = detached.fold().sources().to_vec();
+    assert!(ids.contains(&MsgId(3)) && ids.contains(&MsgId(4)), "the span holds the whole group: {ids:?}");
+    let view = base_view(&mut k, &h);
+    h.inject_host_group_extension(GroupId(1), "late group member");
+    match detached.reestablish(&k, &h, ProposalId(2), view, "summary") {
+        Err(ReestablishError::GroupExtended { group, .. }) => assert_eq!(group, GroupId(1)),
+        other => panic!("expected GroupExtended, got {other:?}"),
+    }
+}
+
+#[test]
+fn source_covered_by_another_fold_meanwhile_is_refused() {
+    // Discriminates: a source another commit covered since the plan is refused by
+    // name, and the refused re-establishment changes nothing.
+    let h = hist(10);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    let first = detached.fold().sources()[0];
+    let other = fold_range_def(&mut k, &h, 5, 0, 0, "another fold of the first message");
+    committed_block(commit(&mut k, &h, other).expect("other fold commits"));
+    let view = base_view(&mut k, &h);
+    match detached.reestablish(&k, &h, ProposalId(6), view, "summary") {
+        Err(ReestablishError::SourceDispositionChanged { msg, .. }) => assert_eq!(msg, first),
+        found => panic!("expected SourceDispositionChanged, got {found:?}"),
+    }
+}
+
+#[test]
+fn source_pinned_meanwhile_is_refused() {
+    // Discriminates: a pinned source is covered and retained at once, which is a
+    // different accepted disposition from the one planned.
+    let h = hist(10);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    let first = detached.fold().sources()[0];
+    let mut def = fold_range_def(&mut k, &h, 5, 0, 0, "pin the first message");
+    def.dispositions = h
+        .items()
+        .iter()
+        .map(|m| if m.id == first { Disposition::pinned_cover(m.id, 0) } else { Disposition::carry(m.id) })
+        .collect();
+    committed_block(commit(&mut k, &h, def).expect("pin commits"));
+    let view = base_view(&mut k, &h);
+    match detached.reestablish(&k, &h, ProposalId(6), view, "summary") {
+        Err(ReestablishError::SourceDispositionChanged { msg, .. }) => assert_eq!(msg, first),
+        other => panic!("expected SourceDispositionChanged, got {other:?}"),
+    }
+}
+
+#[test]
+fn source_excluded_meanwhile_is_refused() {
+    // Discriminates: an excluded source is refused by name, before its accounting
+    // is compared.
+    let h = hist(10);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    let first = detached.fold().sources()[0];
+    let view = k.issue_view(&h).expect("view");
+    let message = k.view(view).expect("view").msg_ref(first).expect("ref");
+    let dispositions = h
+        .items()
+        .iter()
+        .map(|m| {
+            if m.id == first {
+                Disposition::omit(m.id, OmitReason::PolicyBudget)
+            } else {
+                Disposition::carry(m.id)
+            }
+        })
+        .collect();
+    let def = ProposalDef { id: ProposalId(5), base_view: view, ops: vec![Op::Exclude { message }], dispositions };
+    assert!(matches!(commit(&mut k, &h, def), Ok(AcceptOutcome::Committed { .. })), "exclude commits");
+    let view = base_view(&mut k, &h);
+    match detached.reestablish(&k, &h, ProposalId(6), view, "summary") {
+        Err(ReestablishError::SourceExcluded(msg)) => assert_eq!(msg, first),
+        other => panic!("expected SourceExcluded, got {other:?}"),
+    }
+}
+
+#[test]
+fn other_store_is_refused() {
+    // Discriminates: references never cross stores, so a fold planned in one store
+    // cannot be re-established in another, even over the same history.
+    let h = hist(6);
+    let mut k = kernel_for(&h);
+    let (_, detached) = plan_span(&mut k, &h, 2);
+    let mut other = Kernel::with_identity(StoreId::new(2), Incarnation::new(7), &h);
+    let view = base_view(&mut other, &h);
+    match detached.reestablish(&other, &h, ProposalId(2), view, "summary") {
+        Err(ReestablishError::WrongStore { expected, found }) => {
+            assert_eq!(expected, store());
+            assert_eq!(found, StoreId::new(2));
+        }
+        other => panic!("expected WrongStore, got {other:?}"),
+    }
+}
+
+#[test]
+fn child_refolded_meanwhile_is_refused() {
+    // Discriminates: a rollup child whose summary was replaced since the plan is
+    // refused, because the parent would stand on text it never saw.
+    let h = hist(8);
+    let mut k = kernel_for(&h);
+    let first_pair = fold_range_def(&mut k, &h, 1, 0, 1, "first pair");
+    let b1 = committed_block(commit(&mut k, &h, first_pair).expect("b1"));
+    let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
+    let b2 = committed_block(commit(&mut k, &h, second_pair).expect("b2"));
+    let rollup_plan = rollup(&k, &h, &RollupPolicy::default()).expect("two adjacent children make a rollup");
+    let detached = Detached::of_rollup(&k, &h, &rollup_plan).expect("rollup is captured");
+    assert_eq!(rollup_plan.children, vec![b1, b2]);
+
+    // Restore the first child inline, then refold it: its refold count moves.
+    let restore = ProposalDef {
+        id: ProposalId(5),
+        base_view: k.issue_view(&h).expect("view"),
+        ops: vec![Op::Restore { block: k.block_ref(b1).expect("ref") }],
+        dispositions: carry_all(&h),
+    };
+    committed_block_or_noop(commit(&mut k, &h, restore));
+    let refold = ProposalDef {
+        id: ProposalId(6),
+        base_view: k.issue_view(&h).expect("view"),
+        ops: vec![Op::Refold { block: k.block_ref(b1).expect("ref"), summary: "rewritten first pair".to_string(), tier: None }],
+        dispositions: carry_all(&h),
+    };
+    committed_block_or_noop(commit(&mut k, &h, refold));
+
+    let view = base_view(&mut k, &h);
+    match detached.reestablish(&k, &h, ProposalId(7), view, "the rollup") {
+        Err(ReestablishError::ChildRefolded { block, planned, found }) => {
+            assert_eq!(block, b1);
+            assert_eq!(planned, 0);
+            assert_eq!(found, 1);
+        }
+        other => panic!("expected ChildRefolded, got {other:?}"),
+    }
+}
+
+fn committed_block_or_noop(outcome: Result<AcceptOutcome, Fault>) {
+    match outcome.expect("commit") {
+        AcceptOutcome::Committed { .. } | AcceptOutcome::NoOp => {}
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// independence and identity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_unrelated_folds_commit_in_either_order() {
+    // Discriminates: a re-established fold and an unrelated fold do not interfere,
+    // whichever of them commits first.
+    for a_first in [true, false] {
+        let mut h = hist(10);
+        let mut k = kernel_for(&h);
+        let (_, detached) = plan_span(&mut k, &h, 2);
+        h.append("late turn");
+        assert!(
+            detached.fold().sources().iter().all(|m| m.0 <= 8),
+            "the span stays clear of messages 9 and 10: {:?}",
+            detached.fold().sources()
+        );
+        let unrelated = fold_range_def(&mut k, &h, 9, 8, 9, "unrelated pair");
+        if a_first {
+            let view = base_view(&mut k, &h);
+            let def = detached.reestablish(&k, &h, ProposalId(2), view, "span").expect("re-established");
+            committed_block(commit(&mut k, &h, def).expect("span commits"));
+            committed_block(commit(&mut k, &h, unrelated).expect("unrelated commits"));
+        } else {
+            committed_block(commit(&mut k, &h, unrelated).expect("unrelated commits"));
+            let view = base_view(&mut k, &h);
+            let def = detached.reestablish(&k, &h, ProposalId(2), view, "span").expect("re-established");
+            committed_block(commit(&mut k, &h, def).expect("span commits"));
+        }
+        let text = rendered_text(&k, &h);
+        assert!(text.iter().any(|t| t == "late turn"), "order {a_first}: {text:?}");
+    }
+}
+
+#[test]
+fn the_same_material_gives_the_same_fold_id_and_different_material_does_not() {
+    // Discriminates: FoldId is structural. Planning twice gives equal ids; a
+    // different span, or the same span in a later epoch, gives a different one.
+    let h = hist(10);
+    let mut k = kernel_for(&h);
+    let (_, first) = plan_span(&mut k, &h, 2);
+    let (_, again) = plan_span(&mut k, &h, 2);
+    assert_eq!(first.fold(), again.fold());
+    let (_, other) = plan_span(&mut k, &h, 4);
+    assert_ne!(first.fold(), other.fold());
+    let rendered = first.fold().to_string();
+    assert!(rendered.contains("sources"), "readable display: {rendered}");
+    assert_eq!(first.planned_rev(), h.rev());
+}
+
+#[test]
+fn a_rollup_re_establishes_after_an_append_and_commits() {
+    // Discriminates: the children path. Two adjacent children, an append meanwhile,
+    // and the rollup commits through the ordinary path with the append carried.
+    let mut h = hist(8);
+    let mut k = kernel_for(&h);
+    let first_pair = fold_range_def(&mut k, &h, 1, 0, 1, "first pair");
+    committed_block(commit(&mut k, &h, first_pair).expect("b1"));
+    let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
+    committed_block(commit(&mut k, &h, second_pair).expect("b2"));
+    let rollup_plan = rollup(&k, &h, &RollupPolicy::default()).expect("rollup");
+    let detached = Detached::of_rollup(&k, &h, &rollup_plan).expect("captured");
+    h.append("late turn");
+    let view = base_view(&mut k, &h);
+    let def = detached.reestablish(&k, &h, ProposalId(3), view, "the rolled up span").expect("re-established");
+    committed_block(commit(&mut k, &h, def).expect("rollup commits"));
+    let text = rendered_text(&k, &h);
+    assert!(text.iter().any(|t| t == "late turn"), "appended row is verbatim: {text:?}");
+}
