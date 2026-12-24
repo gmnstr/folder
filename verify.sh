@@ -515,7 +515,7 @@ fi
 probe=
 t0=$(date +%s%N 2>/dev/null)
 case "$t0" in
-  ''|*[!0-9]*) probe="date +%s%N printed no nanosecond count" ;;
+  (''|*[!0-9]*) probe="date +%s%N printed no nanosecond count" ;;
 esac
 if [ -z "$probe" ]; then
   sleep 0.1 2>/dev/null || probe="sleep 0.1 failed (status $?)"
@@ -524,7 +524,7 @@ t1=
 if [ -z "$probe" ]; then
   t1=$(date +%s%N 2>/dev/null)
   case "$t1" in
-    ''|*[!0-9]*) probe="date +%s%N printed no nanosecond count" ;;
+    (''|*[!0-9]*) probe="date +%s%N printed no nanosecond count" ;;
   esac
 fi
 if [ -n "$probe" ]; then
@@ -655,16 +655,16 @@ for f in "$@"; do
   else
     status=$?
     case "$status" in
-      124)
+      (124)
         echo "FAIL $f: the check did not finish within ${budget}s (status 124: the bound expired); this is a hang, not a verdict — a budget under which any check expires is suspect before the check is" >&2
         ;;
-      137)
+      (137)
         echo "FAIL $f: the check or the bound was killed with SIGKILL from outside this script (status 137: the bound's own expiry, including its -k escalation, exits 124, so this was no expiry of this bound); no verdict was produced" >&2
         ;;
-      125 | 126 | 127)
+      (125 | 126 | 127)
         echo "FAIL $f: the bound could not run the check (status $status: the timing tool or the interpreter refused the invocation); this is not the check's verdict" >&2
         ;;
-      *)
+      (*)
         if [ "$status" -ge 128 ]; then
           echo "FAIL $f: the check died from signal $((status - 128)) (status $status: 128 + the signal, a death by signal and not an exit); this is not the check's own verdict" >&2
         else
@@ -696,7 +696,7 @@ SH
       *"host-dirty: "*)
         HOST_DIRTY=1
         ;;
-      *)
+      (*)
         die "oc2: the child exited 3 without reporting a host condition; this is not the checks' verdict"
         ;;
     esac
