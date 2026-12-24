@@ -147,6 +147,11 @@ use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId}
 
 /// What to protect. Every field is a preference: the kernel has no opinion about any
 /// of them, and a host that wants a different span does not need this module.
+/// The crate supplies no default for this policy, so a caller names every field.
+///
+/// ```compile_fail,E0599
+/// let _ = folder_core::selection::SelectionPolicy::default();
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionPolicy {
     /// Projection slots at the end that are never proposed. They are the context
@@ -157,9 +162,9 @@ pub struct SelectionPolicy {
     /// saves nothing, and a two-message span is the smallest that can. Counted in
     /// messages, which is what the span covers and what the summary replaces.
     pub min_covered: usize,
-    /// Estimated **gross** tokens a span must release to be proposed. Zero — the
-    /// default — proposes every span that passes the structural rules, which is what
-    /// this layer did before the floor existed.
+    /// Estimated **gross** tokens a span must release to be proposed. Zero proposes
+    /// every span that passes the structural rules, which is what this layer did
+    /// before the floor existed.
     ///
     /// The figure compared against it is [`SelectedSpan::estimated_release`]: every
     /// covered message's content as the caller's estimator measures it. Nothing is
@@ -169,12 +174,6 @@ pub struct SelectionPolicy {
     /// the same way every other refusal here works — silently, by not being a span —
     /// and a run where nothing reaches it yields an empty selection, never an error.
     pub min_release: u64,
-}
-
-impl Default for SelectionPolicy {
-    fn default() -> SelectionPolicy {
-        SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
-    }
 }
 
 /// One message the span replaces, as the history holds it: its identity, its
@@ -786,18 +785,17 @@ fn whole_groups(index: &RunIndex<'_>, span: &[Message], first: usize, last: usiz
 /// value below two can never make a rollup — two children are the smallest that
 /// can — so a cap of zero and a cap of one both mean "no rollup selection at all".
 /// That is a legitimate way to switch the policy off, and it is the only one.
+/// The crate supplies no default for this policy, so a caller names its fan-in.
+///
+/// ```compile_fail,E0599
+/// let _ = folder_core::selection::RollupPolicy::default();
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RollupPolicy {
     /// Blocks a single rollup may consume. The scan stops at the cap and leaves
     /// the rest for the next call, so a host that wants a wider fan-in raises it
     /// rather than waiting for the policy to grow one on its own.
     pub max_children: usize,
-}
-
-impl Default for RollupPolicy {
-    fn default() -> Self {
-        RollupPolicy { max_children: 2 }
-    }
 }
 
 /// One level up: a block that consumes blocks instead of messages.

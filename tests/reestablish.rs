@@ -13,6 +13,17 @@ use folder_core::reestablish::{Detached, ReestablishError};
 use folder_core::selection::{rollup, select, Rollup, RollupPolicy, Selection, SelectionPolicy};
 use folder_core::{BlockId, GroupId, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
+/// The numbers this file states for the selection policy. The crate supplies no
+/// default policy, so each test names its values here rather than relying on one.
+fn stated_selection() -> SelectionPolicy {
+    SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
+}
+
+/// The fan-in this file states for a rollup policy; see `stated_selection`.
+fn stated_rollup() -> RollupPolicy {
+    RollupPolicy { max_children: 2 }
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
@@ -55,7 +66,7 @@ fn carry_all(h: &History) -> Vec<Disposition> {
 /// because every caller here needs one.
 fn plan_span(k: &mut Kernel, h: &History, keep_recent: usize) -> (Selection, Detached) {
     let view = k.issue_render_view(h).expect("render view");
-    let policy = SelectionPolicy { keep_recent, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent, ..stated_selection() };
     let sel = select(k, h, &view, &policy).expect("selection");
     let detached = Detached::of_span(k, h, &sel).expect("span is captured");
     (sel, detached)
@@ -323,7 +334,7 @@ fn child_refolded_meanwhile_is_refused() {
     let b1 = committed_block(commit(&mut k, &h, first_pair).expect("b1"));
     let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
     let b2 = committed_block(commit(&mut k, &h, second_pair).expect("b2"));
-    let rollup_plan = rollup(&k, &h, &RollupPolicy::default()).expect("two adjacent children make a rollup");
+    let rollup_plan = rollup(&k, &h, &stated_rollup()).expect("two adjacent children make a rollup");
     let detached = Detached::of_rollup(&k, &h, &rollup_plan).expect("rollup is captured");
     assert_eq!(rollup_plan.children, vec![b1, b2]);
 
@@ -422,7 +433,7 @@ fn a_rollup_re_establishes_after_an_append_and_commits() {
     committed_block(commit(&mut k, &h, first_pair).expect("b1"));
     let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
     committed_block(commit(&mut k, &h, second_pair).expect("b2"));
-    let rollup_plan = rollup(&k, &h, &RollupPolicy::default()).expect("rollup");
+    let rollup_plan = rollup(&k, &h, &stated_rollup()).expect("rollup");
     let detached = Detached::of_rollup(&k, &h, &rollup_plan).expect("captured");
     h.append("late turn");
     let view = base_view(&mut k, &h);
@@ -456,7 +467,7 @@ fn capture_refuses_a_selection_planned_before_a_rewrite() {
     let mut h = hist(6);
     let mut k = kernel_for(&h);
     let view = k.issue_render_view(&h).expect("render view");
-    let policy = SelectionPolicy { keep_recent: 2, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 2, ..stated_selection() };
     let sel = select(&k, &h, &view, &policy).expect("selection");
     assert!(sel.span.is_some(), "a span was planned");
     let mut authored = h.carry_all();
@@ -491,7 +502,7 @@ fn capture_refuses_a_rollup_whose_child_was_refolded_after_it_was_picked() {
     let b1 = committed_block(commit(&mut k, &h, first_pair).expect("b1"));
     let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
     committed_block(commit(&mut k, &h, second_pair).expect("b2"));
-    let rollup_plan = rollup(&k, &h, &RollupPolicy::default()).expect("rollup");
+    let rollup_plan = rollup(&k, &h, &stated_rollup()).expect("rollup");
     assert!(Detached::of_rollup(&k, &h, &rollup_plan).is_some(), "fresh rollup is captured");
 
     let restore = ProposalDef {

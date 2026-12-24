@@ -205,8 +205,8 @@ impl TierThresholds {
 ///
 /// Every field is policy: the kernel neither reads nor validates any of it, and this
 /// type has no default. A policy that was never chosen is not a policy, so a caller
-/// names every value — for [`Settings::selection`] that may be
-/// [`SelectionPolicy::default()`], the advisory layer's own pre-existing default.
+/// names every value — for [`Settings::selection`] that is a [`SelectionPolicy`]
+/// with each field written out.
 /// Which numbers an adapter runs with, and where it reads them from, belongs to the
 /// adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,6 +305,11 @@ mod tests {
     use super::*;
     use crate::budget;
 
+    /// The selection numbers these tests state. The crate supplies no default policy.
+    fn stated_selection() -> SelectionPolicy {
+        SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
+    }
+
     /// A complete policy, written out by hand with synthetic numbers. The crate
     /// supplies no defaults, so each test starts from explicit numbers it can reason
     /// about; every figure here is a property of the fixture, not of the crate, and
@@ -318,7 +323,7 @@ mod tests {
             max_context_pressure: Ratio::new(2, 5),
             min_pressure_benefit_tokens: 2_000,
             min_pressure_benefit_ratio: Ratio::new(1, 20),
-            selection: SelectionPolicy::default(),
+            selection: stated_selection(),
         }
     }
 
@@ -332,7 +337,7 @@ mod tests {
         assert_eq!(s.max_context_pressure, Ratio::new(2, 5));
         assert_eq!(s.min_pressure_benefit_tokens, 2_000);
         assert_eq!(s.min_pressure_benefit_ratio, Ratio::new(1, 20));
-        assert_eq!(s.selection, SelectionPolicy::default());
+        assert_eq!(s.selection, stated_selection());
         assert_eq!(s.growth_floor(), 5_000);
     }
 
@@ -349,7 +354,7 @@ mod tests {
             max_context_pressure: Ratio::ONE,
             min_pressure_benefit_tokens: 0,
             min_pressure_benefit_ratio: Ratio::ZERO,
-            selection: SelectionPolicy::default(),
+            selection: stated_selection(),
         };
         assert_eq!(s.growth_floor(), budget::NUDGE_GROWTH_TOKENS);
         for (now, last) in [(49_999, 0), (50_000, 0), (10_000, 9_000), (5, 9_000)] {

@@ -41,6 +41,12 @@ use folder_core::selection::{rollup, select_with, RollupPolicy, SelectionPolicy}
 use folder_core::tiers;
 use folder_core::{BlockId, MsgId, ProposalId, ViewId};
 
+/// The numbers this file states for the selection policy. The crate supplies no
+/// default policy, so each test names its values here rather than relying on one.
+fn stated_selection() -> SelectionPolicy {
+    SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
+}
+
 // ---------------------------------------------------------------------------
 // fixture
 // ---------------------------------------------------------------------------
@@ -215,7 +221,7 @@ fn the_library_scenario_end_to_end() {
     //    longest span it can in the run the tail leaves standing — messages
     //    three to six, not the oldest prefix it has already been spared.
     // -----------------------------------------------------------------------
-    let policy = SelectionPolicy { keep_recent: 6, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 6, ..stated_selection() };
     let rendered = host.kernel.issue_render_view(&h).expect("render view");
     let selection =
         select_with(&host.kernel, &h, &rendered, &policy, &CharsPerToken).expect("selection");
@@ -239,7 +245,7 @@ fn the_library_scenario_end_to_end() {
     // is kept rather than withheld. Refusal is silent and local: the answer is an
     // empty selection, not an error, and it proposes nothing.
     let floor = span.estimated_release;
-    let too_high = SelectionPolicy { keep_recent: 6, min_release: floor + 1, ..SelectionPolicy::default() };
+    let too_high = SelectionPolicy { keep_recent: 6, min_release: floor + 1, ..stated_selection() };
     let withheld =
         select_with(&host.kernel, &h, &rendered, &too_high, &CharsPerToken).expect("selection");
     assert!(
@@ -256,7 +262,7 @@ fn the_library_scenario_end_to_end() {
         "and an empty selection proposes no operations at all"
     );
 
-    let at_the_floor = SelectionPolicy { keep_recent: 6, min_release: floor, ..SelectionPolicy::default() };
+    let at_the_floor = SelectionPolicy { keep_recent: 6, min_release: floor, ..stated_selection() };
     let at_the_floor =
         select_with(&host.kernel, &h, &rendered, &at_the_floor, &CharsPerToken).expect("selection");
     assert_eq!(

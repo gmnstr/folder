@@ -11,6 +11,12 @@ use folder_core::selection::SelectionPolicy;
 use folder_core::settings::{growth, Ratio, Settings, TierThresholds};
 use folder_core::tiers;
 
+/// The numbers this file states for the selection policy. The crate supplies no
+/// default policy, so each test names its values here rather than relying on one.
+fn stated_selection() -> SelectionPolicy {
+    SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
+}
+
 /// A policy as an adapter would build one: every field named, nothing defaulted, and
 /// synthetic numbers that belong to this test rather than to any host.
 fn policy() -> Settings {
@@ -22,7 +28,7 @@ fn policy() -> Settings {
         max_context_pressure: Ratio::new(2, 5),
         min_pressure_benefit_tokens: 2_000,
         min_pressure_benefit_ratio: Ratio::new(1, 20),
-        selection: SelectionPolicy::default(),
+        selection: stated_selection(),
     }
 }
 
@@ -35,7 +41,7 @@ fn a_complete_policy_is_built_from_explicit_values() {
     assert_eq!(s.min_growth_floor, 1_000);
     assert_eq!(s.min_growth_ratio, Ratio::new(1, 2));
     assert_eq!(s.max_context_pressure, Ratio::new(2, 5));
-    assert_eq!(s.selection, SelectionPolicy::default());
+    assert_eq!(s.selection, stated_selection());
     // The floor is derived from the two halves the caller gave, not from a default:
     // ceil(0.5 × 10 000) = 5 000 beats the absolute 1 000.
     assert_eq!(s.growth_floor(), 5_000);
@@ -70,7 +76,7 @@ fn the_flat_gate_matches_the_shipped_budget_wrapper() {
         max_context_pressure: Ratio::ONE,
         min_pressure_benefit_tokens: 0,
         min_pressure_benefit_ratio: Ratio::ZERO,
-        selection: SelectionPolicy::default(),
+        selection: stated_selection(),
     };
     for (now, last) in [(0, 0), (49_999, 0), (50_000, 0), (5, 9_000), (120_000, 20_000)] {
         assert_eq!(

@@ -17,6 +17,17 @@ use folder_core::selection::{
 use folder_core::tiers;
 use folder_core::{BlockId, GroupId, MsgId, ProposalId, ViewId};
 
+/// The numbers this file states for the selection policy. The crate supplies no
+/// default policy, so each test names its values here rather than relying on one.
+fn stated_selection() -> SelectionPolicy {
+    SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 }
+}
+
+/// The fan-in this file states for a rollup policy; see `stated_selection`.
+fn stated_rollup() -> RollupPolicy {
+    RollupPolicy { max_children: 2 }
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
@@ -103,7 +114,7 @@ fn the_policy_never_touches_the_kernel() {
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let before = host.kernel.clone();
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert!(selection.span.is_some(), "the fixture is meant to yield a span");
     assert_eq!(host.kernel, before);
 }
@@ -116,7 +127,7 @@ fn a_render_view_is_not_a_base_view() {
     // issue a `View` for `base_view`.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let p = selection.proposal(&host.kernel, &h, ProposalId(2), view.id, "messages three to six").expect("proposal");
     let err = host.kernel.prepare(&h, p).unwrap_err();
     assert_eq!(err, Fault::Defect(Defect::UnknownBaseView(view.id)));
@@ -135,7 +146,7 @@ fn the_policy_proposes_the_gap_between_a_summary_and_the_recent_tail() {
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
     assert!(matches!(view.slots[0], RenderSlot::Summary { .. }), "the fixture starts with a block");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let span = selection.span.expect("a span");
 
     assert_eq!(span.covered, vec![MsgId(3), MsgId(4), MsgId(5), MsgId(6)]);
@@ -163,7 +174,7 @@ fn a_middle_span_commits_and_keeps_both_neighbours() {
     // either side still render.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert!(selection.staleness(&host.kernel, &h).is_fresh());
 
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -190,7 +201,7 @@ fn the_committed_plan_cannot_be_accepted_twice() {
     // second time without any help from it.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let base = host.kernel.issue_view(&h).expect("base view");
     let p = selection.proposal(&host.kernel, &h, ProposalId(2), base, "messages three to six").expect("proposal");
     let prepared = host.kernel.prepare(&h, p).expect("prepared");
@@ -225,7 +236,7 @@ fn an_empty_selection_proposes_nothing() {
     let h = hist(2);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert!(selection.is_empty());
 
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -248,7 +259,7 @@ fn a_moved_history_revision_is_refused_rather_than_planned() {
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let mut h = h;
     h.append("message nine".to_string());
-    let err = select(&host.kernel, &h, &view, &SelectionPolicy::default()).unwrap_err();
+    let err = select(&host.kernel, &h, &view, &stated_selection()).unwrap_err();
     assert_eq!(err, SelectionError::StaleRevision { view: view.history_rev, history: h.rev() });
 }
 
@@ -262,7 +273,7 @@ fn a_moved_epoch_is_refused_rather_than_planned() {
     let mut authored: Vec<Authored> = h.carry_all();
     authored[0].content = "message 1, corrected".to_string();
     h.rewrite(&authored).expect("rewrite");
-    let err = select(&host.kernel, &h, &view, &SelectionPolicy::default()).unwrap_err();
+    let err = select(&host.kernel, &h, &view, &stated_selection()).unwrap_err();
     assert_eq!(err, SelectionError::StaleView { view: view.epoch, history: h.epoch() });
 }
 
@@ -274,7 +285,7 @@ fn a_selection_reports_the_movement_it_cannot_prevent() {
     // commit may land without touching the span.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert_eq!(selection.staleness(&host.kernel, &h), SelectionStaleness::Fresh);
 
     let mut h = h;
@@ -296,7 +307,7 @@ fn a_selection_whose_projection_was_evicted_reports_a_dropped_view() {
     // knows the first two would treat an evicted selection as fresh.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     for _ in 0..(MAX_RETAINED_VIEWS + 1) {
         host.kernel.issue_render_view(&h).expect("a projection is issued");
     }
@@ -321,7 +332,7 @@ fn a_group_cut_by_the_recent_tail_does_not_starve_the_prefix() {
     let h = hist_with_pair(6);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let policy = SelectionPolicy { keep_recent: 3, min_covered: 2, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 3, min_covered: 2, ..stated_selection() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.as_ref().expect("the prefix before the cut group is foldable");
     assert_eq!(span.covered, vec![MsgId(1), MsgId(2)], "the span ends before the group it cannot take");
@@ -377,7 +388,7 @@ fn material_between_two_refusals_is_still_proposed() {
         "the restored block renders inline, so one run reaches from message one to the cut group"
     );
 
-    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, ..stated_selection() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.as_ref().expect("the material between the two refusals is foldable");
     assert_eq!(
@@ -408,7 +419,7 @@ fn a_partial_group_is_never_proposed() {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
     for keep_recent in 0..=6 {
-        let policy = SelectionPolicy { keep_recent, min_covered: 2, ..SelectionPolicy::default() };
+        let policy = SelectionPolicy { keep_recent, min_covered: 2, ..stated_selection() };
         let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
         if let Some(span) = selection.span {
             let has_three = span.covered.contains(&MsgId(3));
@@ -471,7 +482,7 @@ fn a_pinned_message_is_refused_and_still_renders() {
         matches!(view.slots[1], RenderSlot::Message { ref msg } if msg.id == MsgId(2)),
         "a pinned message is still shown"
     );
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert!(selection.is_empty(), "the run starts on pinned material, so it is refused");
 
     let rendered = host.kernel.render(&h).expect("render");
@@ -495,7 +506,7 @@ fn the_same_projection_selects_the_same_span() {
     // so a host that retries gets the same answer instead of drifting.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let policy = SelectionPolicy::default();
+    let policy = stated_selection();
     let a = select(&host.kernel, &h, &view, &policy).expect("selection");
     let b = select(&host.kernel, &h, &view, &policy).expect("selection");
     assert_eq!(a, b);
@@ -508,7 +519,7 @@ fn a_summary_the_kernel_would_refuse_is_refused_locally() {
     // spending a proposal id.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let base = host.kernel.issue_view(&h).expect("base view");
     assert_eq!(selection.proposal(&host.kernel, &h, ProposalId(2), base, "   ").unwrap_err(), SelectionError::EmptySummary);
     let source = selection.span.as_ref().expect("span").source_text.clone();
@@ -549,7 +560,7 @@ fn a_commit_that_omitted_selected_material_is_refused_before_planning() {
     let h = hist(8);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert_eq!(
         selection.span.as_ref().expect("span").covered,
         (1..=6).map(MsgId).collect::<Vec<_>>()
@@ -594,7 +605,7 @@ fn a_commit_that_pinned_selected_material_is_named_before_the_kernel_is_asked() 
     let h = hist(8);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
 
     let base = host.kernel.issue_view(&h).expect("base view");
     let ops = vec![range_op(host.kernel.view(base).expect("view"), 2, 3, "messages three and four")];
@@ -670,7 +681,7 @@ fn a_pinned_message_at_the_head_of_a_run_does_not_starve_the_rest_of_it() {
         .collect();
     assert_eq!(slots, ["summary", "message", "message", "message", "message", "message"]);
 
-    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, ..stated_selection() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.as_ref().expect("the intact pair behind the pin");
     assert_eq!(span.covered, vec![MsgId(3), MsgId(4)], "the span starts after the refusal");
@@ -733,7 +744,7 @@ fn a_restored_block_is_never_inside_the_proposed_span() {
         "the restored text stands inline"
     );
 
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let span = selection.span.as_ref().expect("the material behind the restored block");
     assert_eq!(
         span.covered.first().copied(),
@@ -775,7 +786,7 @@ fn an_independent_commit_leaves_the_selection_usable() {
     // assertion after the commit is what makes the difference visible.
     let (h, mut host) = summarized_host();
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert_eq!(
         selection.span.as_ref().expect("span").covered,
         (3..=6).map(MsgId).collect::<Vec<_>>()
@@ -831,7 +842,7 @@ fn a_dropped_message_outside_the_span_is_carried_not_resurrected() {
     let h = hist(8);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert_eq!(
         selection.span.as_ref().expect("span").covered,
         (1..=6).map(MsgId).collect::<Vec<_>>()
@@ -872,7 +883,7 @@ fn a_dropped_message_outside_the_span_is_carried_not_resurrected() {
 fn span_of(h: &History) -> folder_core::selection::SelectedSpan {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(h).expect("render view");
-    let selection = select(&host.kernel, h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, h, &view, &stated_selection()).expect("selection");
     selection.span.expect("a span")
 }
 
@@ -949,7 +960,7 @@ fn a_window_that_spans_a_hidden_message_is_refused() {
     restate(&mut host, &h, 1, &|id| (id == MsgId(3)).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
 
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let span = selection.span.expect("the material after the omission is still foldable");
     assert_eq!(span.covered, vec![MsgId(4), MsgId(5), MsgId(6)], "a span may not reach across a message the projection cannot show");
     assert_eq!(span.sources.len(), 3);
@@ -969,7 +980,7 @@ fn a_sparse_projection_has_no_span() {
     restate(&mut host, &h, 1, &|id| (id.0 % 2 == 0).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
 
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert!(selection.is_empty(), "no window spans an omission, so there is nothing to propose");
 }
 
@@ -988,7 +999,7 @@ fn a_window_is_not_proved_by_its_endpoints_alone() {
         other => panic!("expected a message slot, got {other:?}"),
     }
 
-    let policy = SelectionPolicy { keep_recent: 0, min_covered: 2, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 0, min_covered: 2, ..stated_selection() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("selection");
     let span = selection.span.expect("the located material is still foldable");
     assert_eq!(
@@ -1021,7 +1032,7 @@ fn a_view_issued_before_an_omission_does_not_still_hold_it() {
     let view = host.kernel.issue_render_view(&h).expect("render view");
     restate(&mut host, &h, 1, &|id| (id == MsgId(3)).then(|| Disposition::omit(id, OmitReason::PolicyBudget)));
 
-    let selection = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let selection = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let span = selection.span.expect("the material after the omission is still foldable");
     assert_eq!(
         span.covered,
@@ -1122,7 +1133,7 @@ fn an_adjacent_pair_of_blocks_rolls_up() {
     let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
     assert_eq!((first, second), (BlockId(1), BlockId(2)));
 
-    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a rollup");
+    let picked = rollup(&host.kernel, &h, &stated_rollup()).expect("a rollup");
     assert_eq!(picked.children, vec![BlockId(1), BlockId(2)]);
     assert_eq!(picked.covered, vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)]);
     assert_eq!(picked.tier, tiers::deeper(tiers::SUMMARY), "one level above the children");
@@ -1165,7 +1176,7 @@ fn a_rollup_asks_for_the_level_its_children_justify() {
     commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
     commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
 
-    let first_level = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a rollup");
+    let first_level = rollup(&host.kernel, &h, &stated_rollup()).expect("a rollup");
     let base = host.kernel.issue_view(&h).expect("base view");
     let p = first_level
         .proposal(&host.kernel, &h, ProposalId(3), base, "the first four messages")
@@ -1178,7 +1189,7 @@ fn a_rollup_asks_for_the_level_its_children_justify() {
     let rolled = BlockId(3);
 
     let tail = commit_block(&mut host, &h, 4, 4, 5, "messages five and six");
-    let second_level = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a second rollup");
+    let second_level = rollup(&host.kernel, &h, &stated_rollup()).expect("a second rollup");
     assert_eq!(second_level.children, vec![rolled, tail]);
     assert_eq!(
         second_level.tier,
@@ -1197,7 +1208,7 @@ fn a_rollup_at_the_top_of_the_scale_is_refused() {
     let next = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
 
     assert_eq!(
-        rollup(&host.kernel, &h, &RollupPolicy::default()),
+        rollup(&host.kernel, &h, &stated_rollup()),
         None,
         "no level exists above u8::MAX, so nothing is picked"
     );
@@ -1275,7 +1286,7 @@ fn a_rollup_over_non_adjacent_blocks_is_refused() {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
     let second = commit_block(&mut host, &h, 2, 4, 5, "messages five and six");
-    assert_eq!(rollup(&host.kernel, &h, &RollupPolicy::default()), None, "nothing adjacent to pair up");
+    assert_eq!(rollup(&host.kernel, &h, &stated_rollup()), None, "nothing adjacent to pair up");
 
     let spanned = Rollup {
         children: vec![first, second],
@@ -1400,7 +1411,7 @@ fn a_top_of_scale_block_does_not_starve_later_pairs() {
     let first = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
     let second = commit_block(&mut host, &h, 3, 4, 5, "messages five and six");
 
-    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("the pair behind it");
+    let picked = rollup(&host.kernel, &h, &stated_rollup()).expect("the pair behind it");
     assert_eq!(
         picked.children,
         vec![first, second],
@@ -1423,7 +1434,7 @@ fn a_refolded_child_refuses_the_stale_rollup() {
     let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
     let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
 
-    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a pair to roll up");
+    let picked = rollup(&host.kernel, &h, &stated_rollup()).expect("a pair to roll up");
     assert_eq!(picked.children, vec![first, second]);
     assert_eq!(picked.versions, vec![0, 0], "neither child has been rewritten yet");
 
@@ -1458,7 +1469,7 @@ fn a_refolded_child_refuses_the_stale_rollup() {
         "the child's summary was replaced since the rollup was picked"
     );
 
-    let fresh = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a pair to roll up");
+    let fresh = rollup(&host.kernel, &h, &stated_rollup()).expect("a pair to roll up");
     assert_eq!(fresh.versions, vec![1, 0], "the rewritten child is named with its new version");
     let base = host.kernel.issue_view(&h).expect("base view");
     assert!(
@@ -1479,7 +1490,7 @@ fn a_rollup_with_versions_of_the_wrong_length_is_refused_as_moved() {
     let first = commit_block(&mut host, &h, 1, 0, 1, "messages one and two");
     let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
 
-    let picked = rollup(&host.kernel, &h, &RollupPolicy::default()).expect("a pair to roll up");
+    let picked = rollup(&host.kernel, &h, &stated_rollup()).expect("a pair to roll up");
     assert_eq!(picked.versions.len(), picked.children.len());
 
     let short = Rollup { versions: vec![0], ..picked.clone() };
@@ -1538,14 +1549,14 @@ fn the_callers_estimator_decides_the_release_and_so_the_floor() {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
 
-    let shipped = select(&host.kernel, &h, &view, &SelectionPolicy::default())
+    let shipped = select(&host.kernel, &h, &view, &stated_selection())
         .expect("selection")
         .span
         .expect("a span");
     assert_eq!(shipped.covered.len(), 6, "the six messages before the recent tail");
     assert_eq!(shipped.estimated_release, 18, "six messages of nine characters, four characters per token");
 
-    let measured = select_with(&host.kernel, &h, &view, &SelectionPolicy::default(), &OnePerChar)
+    let measured = select_with(&host.kernel, &h, &view, &stated_selection(), &OnePerChar)
         .expect("selection")
         .span
         .expect("a span");
@@ -1553,7 +1564,7 @@ fn the_callers_estimator_decides_the_release_and_so_the_floor() {
     assert_eq!(measured.source_text, shipped.source_text);
     assert_eq!(measured.estimated_release, 54, "six messages of nine characters, one token per character");
 
-    let policy = SelectionPolicy { min_release: 30, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { min_release: 30, ..stated_selection() };
     assert!(
         select(&host.kernel, &h, &view, &policy).expect("selection").is_empty(),
         "18 estimated tokens do not clear a floor of 30"
@@ -1578,7 +1589,7 @@ fn a_span_below_the_release_floor_is_simply_not_proposed() {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
 
-    let policy = SelectionPolicy { min_release: 19, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { min_release: 19, ..stated_selection() };
     let selection = select(&host.kernel, &h, &view, &policy).expect("an empty selection is not an error");
     assert!(selection.is_empty());
     assert!(selection.span.is_none());
@@ -1590,7 +1601,7 @@ fn a_span_below_the_release_floor_is_simply_not_proposed() {
     let prepared = host.kernel.prepare(&h, p).expect("prepared");
     assert_eq!(host.kernel.accept(&h, &prepared).expect("accepted"), AcceptOutcome::NoOp);
 
-    let ungated = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let ungated = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     assert_eq!(ungated.span.expect("a span").estimated_release, 18);
 }
 
@@ -1603,7 +1614,7 @@ fn a_span_at_exactly_the_release_floor_is_proposed() {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
 
-    let policy = SelectionPolicy { min_release: 18, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { min_release: 18, ..stated_selection() };
     let span = select(&host.kernel, &h, &view, &policy)
         .expect("selection")
         .span
@@ -1638,11 +1649,11 @@ fn the_floor_removes_candidates_and_never_reorders_them() {
     host.kernel.accept(&h, &prepared).expect("accept");
     let view = host.kernel.issue_render_view(&h).expect("render view");
 
-    let ungated = select(&host.kernel, &h, &view, &SelectionPolicy::default()).expect("selection");
+    let ungated = select(&host.kernel, &h, &view, &stated_selection()).expect("selection");
     let before = ungated.span.expect("the material between the two refusals is foldable");
     assert_eq!(before.estimated_release, 12, "four messages of nine characters");
 
-    let policy = SelectionPolicy { min_release: 12, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { min_release: 12, ..stated_selection() };
     let gated = select(&host.kernel, &h, &view, &policy).expect("selection");
     let after = gated.span.expect("the first candidate clears the floor and is kept");
     assert_eq!(after.start, before.start);
@@ -1655,7 +1666,7 @@ fn the_floor_removes_candidates_and_never_reorders_them() {
     // One token higher and this window — the only four-message one in the run — is gone,
     // which is refusal, not substitution: no shorter window is promoted in its place,
     // because every shorter window is smaller still.
-    let policy = SelectionPolicy { min_release: 13, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { min_release: 13, ..stated_selection() };
     assert!(select(&host.kernel, &h, &view, &policy).expect("selection").is_empty());
 }
 
@@ -1695,7 +1706,7 @@ fn a_tie_between_equal_release_windows_keeps_the_earlier_one() {
     host.kernel.accept(&h, &prepared).expect("accept");
 
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let policy = SelectionPolicy { keep_recent: 0, ..SelectionPolicy::default() };
+    let policy = SelectionPolicy { keep_recent: 0, ..stated_selection() };
     let span = select(&host.kernel, &h, &view, &policy)
         .expect("selection")
         .span

@@ -454,12 +454,11 @@ exceptions are listed because a reader will find them in the code:
 
 - No economic or budget default exists. `EconomicPolicy`, `RollupGate`, `Settings`
   and `TierThresholds` have no `Default`, so a caller must name every figure.
-- `SelectionPolicy::default()` is `keep_recent: 2, min_covered: 2, min_release: 0`.
-  These are structural counts for the advisory span selector (two messages is the
-  smallest span that saves anything), not economic policy. `min_release: 0` proposes
-  every span that passes the structural rules.
-- `RollupPolicy::default()` is `max_children: 2`, the smallest fan-in a rollup can
-  have.
+- `SelectionPolicy` and `RollupPolicy` have no `Default`. Their structural counts
+  (`keep_recent`, `min_covered`, `min_release`, `max_children`) are written out by the
+  caller at every construction site, as the adapter does. Two is the smallest
+  `min_covered` that saves anything, and two is the smallest `max_children` a rollup
+  can have; `min_release: 0` proposes every span that passes the structural rules.
 - `budget::NUDGE_GROWTH_TOKENS` is `50_000`, the flat growth gate that
   `budget::nudge_due` keeps for compatibility. `Settings::nudge_due` takes the number
   from the caller instead.
