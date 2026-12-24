@@ -133,12 +133,15 @@
 //! earlier structure — a message an earlier block still covers outside the span
 //! keeps that coverage instead of being restated by this proposal.
 
+use std::collections::BTreeMap;
+
 use crate::budget::{self, Estimator};
 use crate::history::{History, Message};
 use crate::kernel::fold::{self, SummaryRefusal};
 use crate::kernel::{
     Accounted, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef, RangePoint, RenderSlot, RenderView, State,
 };
+use crate::settings::{Ratio, TierThresholds};
 use crate::tiers;
 use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId};
 
@@ -943,6 +946,37 @@ impl Rollup {
     }
 }
 
+/// When a rollup is worth making, on top of the policy that says what it may consume.
+///
+/// Both numbers are the host's: the kernel and this module name the tier scale, not
+/// the sizes that trigger a merge. So there is no default, and a gate that was never
+/// chosen is not a gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollupGate {
+    /// Absolute pending mass per tier, in estimated tokens. A tier this does not name
+    /// is never due.
+    pub thresholds: TierThresholds,
+    /// The least share of the view's tokens the children's tier must hold. Checked
+    /// with [`Ratio::at_least`], so a window of zero tokens is never due.
+    pub tier_mass_share: Ratio,
+}
+
+/// What [`rollup_when_due`] found. Every refusal carries the numbers it compared, so a
+/// host can log why a merge was held back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RollupDue {
+    /// The first candidate group that passes the gate.
+    Due(Rollup),
+    /// No two adjacent live blocks to roll up, or the policy is switched off.
+    NoCandidate,
+    /// The children's tier is named, but its active mass is short of the threshold.
+    BelowThreshold { tier: u8, mass: u64, threshold: u64 },
+    /// The threshold is met, but the tier holds less than the share of the view.
+    BelowShare { tier: u8, mass: u64, view_tokens: u64, share: Ratio },
+    /// The children's tier has no threshold in the gate, so it is never due.
+    UnnamedTier { tier: u8 },
+}
+
 /// The first rollup the state allows, if any.
 ///
 /// One ordered pass over the live blocks: each is measured by the messages it
@@ -968,7 +1002,86 @@ pub fn rollup(kernel: &Kernel, history: &History, policy: &RollupPolicy) -> Opti
     if policy.max_children < 2 {
         return None;
     }
-    let mut rows: Vec<(BlockId, u8, usize, usize, u32)> = Vec::new();
+    scan_groups(kernel, history, policy, |group| Some(build_rollup(history, group))).flatten()
+}
+
+/// The first rollup the state allows that the gate also finds due.
+///
+/// The groups are the same ones [`rollup`] walks, in the same order. A group is due
+/// when the active summaries in its tier add up to at least the tier's absolute
+/// threshold and to at least `gate.tier_mass_share` of `view_tokens`. Both comparisons
+/// are inclusive. A group that is not due does not end the scan; the next group is
+/// tried, so a large window can still merge a later stretch.
+///
+/// A group that mixes tiers is judged by its deepest child: the tier and the mass
+/// are those of the deepest child's tier, because the rollup sits above that child
+/// and a shallower child cannot force an early merge. The rollup's own tier is one
+/// above that child, as [`Rollup::tier`] records.
+///
+/// `view_tokens` must come from the same `estimator` ([`budget::view_tokens`]), or the
+/// share is compared across two different measures. When no group is due, the
+/// refusal reported is the first candidate group's, so the numbers describe the
+/// group the scan would have taken first.
+pub fn rollup_when_due(
+    kernel: &Kernel,
+    history: &History,
+    policy: &RollupPolicy,
+    gate: &RollupGate,
+    view_tokens: u64,
+    estimator: &dyn Estimator,
+) -> RollupDue {
+    // The same switch as `rollup`: a cap below two means no rollup selection at all.
+    if policy.max_children < 2 {
+        return RollupDue::NoCandidate;
+    }
+    let mass = active_mass_by_tier(kernel, estimator);
+    let mut first_refusal: Option<RollupDue> = None;
+    let due = scan_groups(kernel, history, policy, |group| {
+        let tier = group.iter().map(|row| row.1).max()?;
+        let Some(threshold) = gate.thresholds.for_tier(tier) else {
+            first_refusal.get_or_insert(RollupDue::UnnamedTier { tier });
+            return None;
+        };
+        let tier_mass = mass.get(&tier).copied().unwrap_or(0);
+        if tier_mass < threshold {
+            first_refusal.get_or_insert(RollupDue::BelowThreshold { tier, mass: tier_mass, threshold });
+            return None;
+        }
+        if !gate.tier_mass_share.at_least(tier_mass, view_tokens) {
+            first_refusal.get_or_insert(RollupDue::BelowShare {
+                tier,
+                mass: tier_mass,
+                view_tokens,
+                share: gate.tier_mass_share,
+            });
+            return None;
+        }
+        // `build_rollup` fails only at the top of the tier scale, which no named
+        // threshold reaches, so a due group is always built.
+        build_rollup(history, group).map(RollupDue::Due)
+    });
+    match due {
+        Some(outcome) => outcome,
+        None => first_refusal.unwrap_or(RollupDue::NoCandidate),
+    }
+}
+
+/// A candidate block: its id, tier, first and last covered message index, and refold count.
+type Row = (BlockId, u8, usize, usize, u32);
+
+/// Walks the candidate groups in history order and returns the first answer `visit`
+/// gives for a group.
+///
+/// A group is a run of adjacent live blocks, cut when the fan-in cap is reached. `visit`
+/// sees only groups of two or more. Returning `None` moves the scan on to the next group.
+/// [`rollup`] and [`rollup_when_due`] both use this, so they see the same groups.
+fn scan_groups<T>(
+    kernel: &Kernel,
+    history: &History,
+    policy: &RollupPolicy,
+    mut visit: impl FnMut(&[Row]) -> Option<T>,
+) -> Option<T> {
+    let mut rows: Vec<Row> = Vec::new();
     for (id, block) in &kernel.state().blocks {
         if !block.is_active() {
             continue;
@@ -990,28 +1103,38 @@ pub fn rollup(kernel: &Kernel, history: &History, policy: &RollupPolicy) -> Opti
     }
     rows.sort_by_key(|row| (row.2, row.0.0));
 
-    let mut group: Vec<(BlockId, u8, usize, usize, u32)> = Vec::new();
+    let mut group: Vec<Row> = Vec::new();
     for row in rows {
         let adjacent = group.last().is_some_and(|last| row.2 == last.3 + 1);
         if !group.is_empty() && (!adjacent || group.len() == policy.max_children) {
             if group.len() >= 2 {
-                return build_rollup(history, &group);
+                if let Some(found) = visit(&group) {
+                    return Some(found);
+                }
             }
             group.clear();
         }
         group.push(row);
-        if group.len() >= 2 && group.len() == policy.max_children {
-            return build_rollup(history, &group);
-        }
     }
     if group.len() >= 2 {
-        build_rollup(history, &group)
+        visit(&group)
     } else {
         None
     }
 }
 
-fn build_rollup(history: &History, group: &[(BlockId, u8, usize, usize, u32)]) -> Option<Rollup> {
+/// Total estimated tokens of the active summaries, keyed by tier. One pass, so the
+/// scan does not re-read every summary for every group it tries.
+fn active_mass_by_tier(kernel: &Kernel, estimator: &dyn Estimator) -> BTreeMap<u8, u64> {
+    let mut mass: BTreeMap<u8, u64> = BTreeMap::new();
+    for block in kernel.state().blocks.values().filter(|block| block.is_active()) {
+        let entry = mass.entry(block.tier).or_insert(0);
+        *entry = entry.saturating_add(estimator.tokens(&block.summary));
+    }
+    mass
+}
+
+fn build_rollup(history: &History, group: &[Row]) -> Option<Rollup> {
     let tiers_of_children: Vec<u8> = group.iter().map(|row| row.1).collect();
     let tier = tiers::for_children_checked(&tiers_of_children)?;
     let children = group.iter().map(|row| row.0).collect();
