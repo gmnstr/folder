@@ -433,10 +433,14 @@ instead:
   `Detached::of_rollup(kernel, history, &Rollup)` capture a `Detached` record when the
   fold is planned. Its `FoldId` names the fold by store, epoch, planned revision, tier,
   exact ordered sources, and the children with their refold counts. It is structural
-  data, not a hash. Capture refuses (returns `None`) a span whose selection is not
-  fresh against the supplied history and kernel, and a span or rollup whose captured
-  records differ from the material the plan recorded. Appended rows are tolerated only
-  after capture, by `reestablish`.
+  data, not a hash. A `Selection` and a `Rollup` each record the store they were cut
+  from. Capture refuses a span (returns `None`) from another store, or one whose
+  selection is not fresh against the supplied history and kernel, or whose captured
+  records differ from the material the plan recorded. `of_rollup` returns
+  `Result<Detached, CaptureError>`: `WrongStore` for another store, `ChildrenDiffer`
+  when a child's refold count, summary text or covered messages differ, and `Malformed`
+  for a rollup whose parallel lists disagree. Appended rows are tolerated only after
+  capture, by `reestablish`.
 - `Detached::reestablish(kernel, history, ProposalId, base_view, summary)` returns a
   fresh `ProposalDef` on the current view, but only when every fact still holds. It
   refuses with a `ReestablishError` that names the failed rule and message or block:

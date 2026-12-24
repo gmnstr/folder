@@ -103,6 +103,33 @@ pub struct Detached {
     children: Vec<DetachedChild>,
 }
 
+/// Why a planned rollup cannot be captured. Each variant names the rule that failed
+/// and the store or block it failed on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    /// The rollup was cut from another store: references never cross stores.
+    WrongStore { expected: StoreId, found: StoreId },
+    /// The rollup's parallel lists do not agree, or it names no children.
+    Malformed,
+    /// A child is no longer the block the rollup picked: it is gone, retired, refolded,
+    /// covers other messages, or its summary text is not the text the rollup recorded.
+    ChildrenDiffer { block: BlockId },
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CaptureError::WrongStore { expected, found } => {
+                write!(f, "rollup was cut from store {:032x}, not {:032x}", expected.0, found.0)
+            }
+            CaptureError::Malformed => write!(f, "rollup records do not agree on its children"),
+            CaptureError::ChildrenDiffer { block } => {
+                write!(f, "block {} is not the block this rollup was picked from", block.0)
+            }
+        }
+    }
+}
+
 /// Why a detached fold cannot be re-established. Each variant names the rule that
 /// failed and the message or block it failed on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,15 +225,19 @@ impl fmt::Display for ReestablishError {
 }
 
 impl Detached {
-    /// Capture a planned span. `None` when the selection recommends no span, names no
-    /// message, is not fresh against `history` and `kernel` ([`Selection::staleness`]),
-    /// or when the history no longer holds the material the selection recorded.
+    /// Capture a planned span. `None` when the selection recommends no span, was cut from
+    /// another store, names no message, is not fresh against `history` and `kernel`
+    /// ([`Selection::staleness`]), or when the history no longer holds the material the
+    /// selection recorded.
     ///
     /// Capture is the one point where the plan is read against the history it was made
     /// from. Appended rows are tolerated afterwards, by [`Detached::reestablish`]; a
     /// rewrite or a changed message is refused here, so the record never describes
     /// material the plan did not see.
     pub fn of_span(kernel: &Kernel, history: &History, selection: &Selection) -> Option<Detached> {
+        if selection.store != kernel.identity().0 {
+            return None;
+        }
         let span = selection.span.as_ref()?;
         // `Selection` is a public type, so an empty span can be written by hand. A fold
         // of nothing has no endpoints to re-establish.
@@ -230,16 +261,22 @@ impl Detached {
     }
 
     /// Capture a planned rollup. The children are read from the kernel as it stands
-    /// now, so capture right after the rollup is picked. `None` when a child is no
-    /// longer the block that was picked, or covers other messages than it recorded.
-    pub fn of_rollup(kernel: &Kernel, history: &History, rollup: &Rollup) -> Option<Detached> {
-        if rollup.children.is_empty() || rollup.children.len() != rollup.versions.len() {
-            return None;
+    /// now, so capture right after the rollup is picked. Refused when the rollup was cut
+    /// from another store, or when a child is no longer the block that was picked: its
+    /// refold count, summary text or covered messages differ from what the rollup recorded.
+    pub fn of_rollup(kernel: &Kernel, history: &History, rollup: &Rollup) -> Result<Detached, CaptureError> {
+        let (store, _) = kernel.identity();
+        if rollup.store != store {
+            return Err(CaptureError::WrongStore { expected: rollup.store, found: store });
         }
-        if !rollup_matches(kernel, history, rollup) {
-            return None;
+        if rollup.children.is_empty()
+            || rollup.children.len() != rollup.versions.len()
+            || rollup.children.len() != rollup.summaries.len()
+        {
+            return Err(CaptureError::Malformed);
         }
-        let sources = capture_sources(kernel, history, &rollup.covered)?;
+        check_children(kernel, history, rollup)?;
+        let sources = capture_sources(kernel, history, &rollup.covered).ok_or(CaptureError::Malformed)?;
         let children: Vec<DetachedChild> = rollup
             .children
             .iter()
@@ -256,7 +293,7 @@ impl Detached {
             sources: rollup.covered.clone(),
             children: children.iter().map(|c| (c.block, c.version)).collect(),
         };
-        Some(Detached { fold, planned_rev: history.rev(), tier: rollup.tier, sources, children })
+        Ok(Detached { fold, planned_rev: history.rev(), tier: rollup.tier, sources, children })
     }
 
     pub fn fold(&self) -> &FoldId {
@@ -442,21 +479,28 @@ fn sources_match(captured: &[DetachedSource], planned: &[SourceMessage], account
 }
 
 /// Whether a rollup still describes the kernel it is captured from: each child is an
-/// active block of the current epoch at the refold count the rollup recorded, and the
-/// children together cover exactly the rollup's messages, in order. A rollup records
-/// no epoch or history revision, so this is the freshness it can be checked for.
-fn rollup_matches(kernel: &Kernel, history: &History, rollup: &Rollup) -> bool {
+/// active block of the current epoch at the refold count and summary text the rollup
+/// recorded, and the children together cover exactly the rollup's messages, in order.
+/// A rollup records no epoch or history revision, so this is the freshness it can be
+/// checked for.
+fn check_children(kernel: &Kernel, history: &History, rollup: &Rollup) -> Result<(), CaptureError> {
     let mut covered = Vec::new();
-    for (child, version) in rollup.children.iter().zip(&rollup.versions) {
-        let Some(block) = kernel.state().blocks.get(child) else {
-            return false;
-        };
-        if !block.is_active() || block.epoch != kernel.state().epoch || block.refolds != *version {
-            return false;
+    for (at, child) in rollup.children.iter().enumerate() {
+        let differ = CaptureError::ChildrenDiffer { block: *child };
+        let block = kernel.state().blocks.get(child).ok_or_else(|| differ.clone())?;
+        if !block.is_active()
+            || block.epoch != kernel.state().epoch
+            || block.refolds != rollup.versions[at]
+            || block.summary != rollup.summaries[at]
+        {
+            return Err(differ);
         }
         covered.extend(covered_by(kernel, history, *child));
     }
-    covered == rollup.covered
+    if covered != rollup.covered {
+        return Err(CaptureError::ChildrenDiffer { block: rollup.children[0] });
+    }
+    Ok(())
 }
 
 /// The messages a block covers now, in history order.

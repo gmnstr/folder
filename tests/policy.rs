@@ -1213,9 +1213,11 @@ fn a_rollup_at_the_top_of_the_scale_is_refused() {
         "no level exists above u8::MAX, so nothing is picked"
     );
     let hand_built = Rollup {
+        store: host.kernel.identity().0,
         children: vec![top, next],
         covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
         versions: vec![0, 0],
+        summaries: vec![String::new(); 2],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1238,9 +1240,11 @@ fn a_rollup_over_a_block_that_is_gone_is_refused() {
     let second = commit_block(&mut host, &h, 2, 2, 3, "messages three and four");
 
     let missing = Rollup {
+        store: host.kernel.identity().0,
         children: vec![first, BlockId(99)],
         covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
         versions: vec![0, 0],
+        summaries: vec![String::new(); 2],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1263,9 +1267,11 @@ fn a_rollup_over_a_block_that_is_gone_is_refused() {
     assert_eq!(status_of(&host, second), BlockStatus::Retired(Retirement::Unfolded));
 
     let retired = Rollup {
+        store: host.kernel.identity().0,
         children: vec![first, second],
         covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
         versions: vec![0, 0],
+        summaries: vec![String::new(); 2],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");
@@ -1289,9 +1295,11 @@ fn a_rollup_over_non_adjacent_blocks_is_refused() {
     assert_eq!(rollup(&host.kernel, &h, &stated_rollup()), None, "nothing adjacent to pair up");
 
     let spanned = Rollup {
+        store: host.kernel.identity().0,
         children: vec![first, second],
         covered: vec![MsgId(1), MsgId(2), MsgId(5), MsgId(6)],
         versions: vec![0, 0],
+        summaries: vec![String::new(); 2],
         tier: tiers::ROLLUP,
     };
     let base = host.kernel.issue_view(&h).expect("base view");

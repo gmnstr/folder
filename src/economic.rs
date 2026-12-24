@@ -281,6 +281,7 @@ fn selection(
         .collect();
     let source_text = span.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
     Some(Selection {
+        store: kernel.identity().0,
         view: view.id,
         epoch: view.epoch,
         history_rev: view.history_rev,

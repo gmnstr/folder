@@ -9,7 +9,7 @@ use folder_core::history::History;
 use folder_core::kernel::{
     AcceptOutcome, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, ProposalDef, RangePoint, Rendered,
 };
-use folder_core::reestablish::{Detached, ReestablishError};
+use folder_core::reestablish::{CaptureError, Detached, ReestablishError};
 use folder_core::selection::{rollup, select, Rollup, RollupPolicy, Selection, SelectionPolicy};
 use folder_core::{BlockId, GroupId, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
@@ -453,8 +453,8 @@ fn an_empty_span_or_rollup_is_not_captured() {
     selection.span.as_mut().expect("a span was planned").covered.clear();
     assert!(Detached::of_span(&k, &h, &selection).is_none());
 
-    let empty = Rollup { children: vec![], versions: vec![], tier: 2, covered: vec![] };
-    assert!(Detached::of_rollup(&k, &h, &empty).is_none());
+    let empty = Rollup { store: store(), children: vec![], versions: vec![], summaries: vec![], tier: 2, covered: vec![] };
+    assert!(Detached::of_rollup(&k, &h, &empty).is_err());
 }
 
 /// Capture reads the history the selection is supplied with, so it must refuse a plan
@@ -503,7 +503,7 @@ fn capture_refuses_a_rollup_whose_child_was_refolded_after_it_was_picked() {
     let second_pair = fold_range_def(&mut k, &h, 2, 2, 3, "second pair");
     committed_block(commit(&mut k, &h, second_pair).expect("b2"));
     let rollup_plan = rollup(&k, &h, &stated_rollup()).expect("rollup");
-    assert!(Detached::of_rollup(&k, &h, &rollup_plan).is_some(), "fresh rollup is captured");
+    assert!(Detached::of_rollup(&k, &h, &rollup_plan).is_ok(), "fresh rollup is captured");
 
     let restore = ProposalDef {
         id: ProposalId(5),
@@ -519,5 +519,61 @@ fn capture_refuses_a_rollup_whose_child_was_refolded_after_it_was_picked() {
         dispositions: carry_all(&h),
     };
     committed_block_or_noop(commit(&mut k, &h, refold));
-    assert!(Detached::of_rollup(&k, &h, &rollup_plan).is_none());
+    assert!(matches!(
+        Detached::of_rollup(&k, &h, &rollup_plan),
+        Err(CaptureError::ChildrenDiffer { .. })
+    ));
+}
+
+/// Two stores with the same two folds, the same blocks, versions and covered messages,
+/// but different summary text. The rollup picked in one is refused by the other.
+fn two_pairs_in(store_id: u128, summaries: [&str; 2], h: &History) -> Kernel {
+    let mut k = Kernel::with_identity(StoreId::new(store_id), Incarnation::new(7), h);
+    let first = fold_range_def(&mut k, h, 1, 0, 1, summaries[0]);
+    commit(&mut k, h, first).expect("first pair");
+    let second = fold_range_def(&mut k, h, 2, 2, 3, summaries[1]);
+    commit(&mut k, h, second).expect("second pair");
+    k
+}
+
+#[test]
+fn a_rollup_cut_from_another_store_is_not_captured() {
+    // Discriminates: the store a rollup was cut from. Store 2 holds the same blocks at
+    // the same versions over the same messages, so only the store identity differs.
+    let h = hist(8);
+    let a = two_pairs_in(1, ["first pair", "second pair"], &h);
+    let rollup_plan = rollup(&a, &h, &stated_rollup()).expect("rollup in store 1");
+    let b = two_pairs_in(2, ["first pair", "second pair"], &h);
+    assert_eq!(
+        Detached::of_rollup(&b, &h, &rollup_plan).unwrap_err(),
+        CaptureError::WrongStore { expected: store(), found: StoreId::new(2) }
+    );
+}
+
+#[test]
+fn a_rollup_whose_child_summaries_differ_is_not_captured() {
+    // Discriminates: the summary text of each child. The same store with the same blocks,
+    // versions and messages, but different summaries, must not take the rollup.
+    let h = hist(8);
+    let a = two_pairs_in(1, ["first pair", "second pair"], &h);
+    let rollup_plan = rollup(&a, &h, &stated_rollup()).expect("rollup");
+    let rewritten = two_pairs_in(1, ["another first pair", "second pair"], &h);
+    assert!(matches!(
+        Detached::of_rollup(&rewritten, &h, &rollup_plan),
+        Err(CaptureError::ChildrenDiffer { block }) if block == rollup_plan.children[0]
+    ));
+}
+
+#[test]
+fn a_span_cut_from_another_store_is_not_captured() {
+    // Discriminates: a leaf span records its store too. Store 2 issues the same view,
+    // at the same epoch and revision, over the same messages, so staleness passes and
+    // only the store identity refuses it.
+    let h = hist(6);
+    let mut a = kernel_for(&h);
+    let (sel, _) = plan_span(&mut a, &h, 2);
+    let mut b = Kernel::with_identity(StoreId::new(2), Incarnation::new(7), &h);
+    let _ = b.issue_render_view(&h).expect("render view");
+    assert!(sel.staleness(&b, &h).is_fresh(), "the view and revision line up in store 2");
+    assert!(Detached::of_span(&b, &h, &sel).is_none());
 }

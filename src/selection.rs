@@ -143,7 +143,7 @@ use crate::kernel::{
 };
 use crate::settings::{Ratio, TierThresholds};
 use crate::tiers;
-use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, ViewId};
+use crate::{BlockId, Epoch, GroupId, HistoryRev, MsgId, ProposalId, Seq, StoreId, ViewId};
 
 /// What to protect. Every field is a preference: the kernel has no opinion about any
 /// of them, and a host that wants a different span does not need this module.
@@ -243,6 +243,9 @@ pub struct SelectedSpan {
 /// What a policy recommends, bound to the state it was planned against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
+    /// The store the span was read from. Capture refuses a selection against any
+    /// other store, even one that holds the same messages.
+    pub store: StoreId,
     /// The render view the span was read from.
     pub view: ViewId,
     /// Epoch of that view and of the history it described.
@@ -522,6 +525,7 @@ pub fn select_with(
         span = run_candidate(&ctx, &run);
     }
     Ok(Selection {
+        store: kernel.identity().0,
         view: view.id,
         epoch: view.epoch,
         history_rev: view.history_rev,
@@ -807,6 +811,8 @@ pub struct RollupPolicy {
 /// carries them and restates nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rollup {
+    /// The store the children belong to. Capture refuses the rollup against any other store.
+    pub store: StoreId,
     /// The blocks to consume, in history order.
     pub children: Vec<BlockId>,
     /// The messages those blocks cover, in history order.
@@ -818,6 +824,10 @@ pub struct Rollup {
     /// its material, so nothing else here moves. The count is what moves, and it is
     /// the only trace that the text this rollup would stand on top of is gone.
     pub versions: Vec<u32>,
+    /// Each child's summary text when the rollup was picked, in the same order as
+    /// `children`. Two stores can hold the same blocks, versions and messages with
+    /// different summaries, so capture compares this text as well.
+    pub summaries: Vec<String>,
     /// One tier above the deepest child, as `tiers::for_children_checked` says.
     pub tier: u8,
 }
@@ -1004,7 +1014,7 @@ pub fn rollup(kernel: &Kernel, history: &History, policy: &RollupPolicy) -> Opti
     if policy.max_children < 2 {
         return None;
     }
-    scan_groups(kernel, history, policy, false, |group| Some(build_rollup(history, group))).flatten()
+    scan_groups(kernel, history, policy, false, |group| Some(build_rollup(kernel, history, group))).flatten()
 }
 
 /// The first rollup the state allows that the gate also finds due.
@@ -1062,7 +1072,7 @@ pub fn rollup_when_due(
         }
         // `build_rollup` fails only at the top of the tier scale, which no named
         // threshold reaches, so a due group is always built.
-        build_rollup(history, group).map(RollupDue::Due)
+        build_rollup(kernel, history, group).map(RollupDue::Due)
     });
     match due {
         Some(outcome) => outcome,
@@ -1139,16 +1149,20 @@ fn active_mass_by_tier(kernel: &Kernel, estimator: &dyn Estimator) -> BTreeMap<u
     mass
 }
 
-fn build_rollup(history: &History, group: &[Row]) -> Option<Rollup> {
+fn build_rollup(kernel: &Kernel, history: &History, group: &[Row]) -> Option<Rollup> {
     let tiers_of_children: Vec<u8> = group.iter().map(|row| row.1).collect();
     let tier = tiers::for_children_checked(&tiers_of_children)?;
     let children = group.iter().map(|row| row.0).collect();
     let versions = group.iter().map(|row| row.4).collect();
+    let summaries = group
+        .iter()
+        .map(|row| kernel.state().blocks.get(&row.0).map(|block| block.summary.clone()))
+        .collect::<Option<Vec<String>>>()?;
     let mut covered = Vec::new();
     for row in group {
         covered.extend(history.items()[row.2..=row.3].iter().map(|m| m.id));
     }
-    Some(Rollup { children, covered, versions, tier })
+    Some(Rollup { store: kernel.identity().0, children, covered, versions, summaries, tier })
 }
 
 /// Where a block's material starts and ends in the history, when it covers one
