@@ -572,6 +572,9 @@ pub enum BindError {
     /// safety: the append silently widened a published group.
     GroupExtended { group: GroupId, bound: usize, found: usize },
     HistoryRegressed { kernel: HistoryRev, history: HistoryRev },
+    /// The revision advanced by another count than the messages appended since the binding.
+    /// Within an epoch only appends advance it, once each.
+    RevisionDiverged { kernel: HistoryRev, history: HistoryRev, appended: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -956,6 +959,10 @@ impl Kernel {
         }
         if history.rev().0 < b.history_rev.0 {
             return Err(BindError::HistoryRegressed { kernel: b.history_rev, history: history.rev() });
+        }
+        let appended = items.len() - b.items.len();
+        if history.rev().0 - b.history_rev.0 != appended as u64 {
+            return Err(BindError::RevisionDiverged { kernel: b.history_rev, history: history.rev(), appended });
         }
         Ok(())
     }

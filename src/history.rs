@@ -54,6 +54,9 @@ pub enum GroupError {
     GroupExtended(GroupId),
 }
 
+/// A counter that has run out ends the process rather than give a name out twice.
+const EXHAUSTED: &str = "identifier space exhausted";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History {
     epoch: Epoch,
@@ -164,8 +167,8 @@ impl History {
     /// order tokens are untouched. The revision advances through `HistoryRev::next`,
     /// which panics (`identifier space exhausted`) once the space is spent instead
     /// of wrapping — a wrapped revision would name a history state this one has
-    /// already been. The panic lands after the message is in place, and nothing
-    /// catches it.
+    /// already been. Message identities end the same way. The panic comes before
+    /// anything is added, and nothing catches it.
     pub fn append(&mut self, content: impl Into<String>) -> MsgId {
         self.push_item(content.into(), None)
     }
@@ -186,15 +189,19 @@ impl History {
                 }
             }
         }
+        // The whole batch has room, or none of it is added.
+        let more = batch.len() as u64;
+        self.next_id.checked_add(more).and(self.rev.0.checked_add(more)).expect(EXHAUSTED);
         Ok(batch.into_iter().map(|(content, group)| self.push_item(content, group)).collect())
     }
 
     fn push_item(&mut self, content: String, group: Option<GroupId>) -> MsgId {
         let id = MsgId(self.next_id);
-        self.next_id += 1;
+        let (next_id, rev) = (self.next_id.checked_add(1).expect(EXHAUSTED), self.rev.next());
         let seq = Seq(self.items.len() as u64 + 1);
         self.items.push(Message { id, seq, content, group });
-        self.rev = self.rev.next();
+        self.next_id = next_id;
+        self.rev = rev;
         id
     }
 
@@ -213,8 +220,8 @@ impl History {
     ///
     /// Both counters advance through `Epoch::next` and `HistoryRev::next`, which
     /// panic (`identifier space exhausted`) at the end of the space instead of
-    /// wrapping; the panic lands after the rewritten items are in place, and
-    /// nothing catches it.
+    /// wrapping, and so does a fresh message identity. The panic comes before
+    /// anything is changed, and nothing catches it.
     pub fn rewrite(&mut self, authored: &[Authored]) -> Result<(), HistoryError> {
         let mut seen: BTreeSet<MsgId> = BTreeSet::new();
         let mut next_id = self.next_id;
@@ -232,16 +239,17 @@ impl History {
                 }
                 None => {
                     let id = MsgId(next_id);
-                    next_id += 1;
+                    next_id = next_id.checked_add(1).expect(EXHAUSTED);
                     id
                 }
             };
             items.push(Message { id, seq: Seq(index as u64 + 1), content: a.content.clone(), group: a.group });
         }
+        let (epoch, rev) = (self.epoch.next(), self.rev.next());
         self.items = items;
         self.next_id = next_id;
-        self.epoch = self.epoch.next();
-        self.rev = self.rev.next();
+        self.epoch = epoch;
+        self.rev = rev;
         Ok(())
     }
 

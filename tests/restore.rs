@@ -106,3 +106,51 @@ fn refuses_facts_no_history_leads_to() {
         assert!(matches!(restored, Err(HistoryError::Unrestorable(_))), "{case}: {restored:?}");
     }
 }
+
+/// The counters end instead of starting over, and what was there stays as it was.
+#[test]
+fn a_spent_identity_space_ends_before_anything_changes() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // The first rewrite may have given every identity out, and the second dropped them.
+    let full = |next_id: u64| History::restore(Epoch(3), HistoryRev(2), next_id, vec![]).expect("restored");
+    let fresh = || Authored { carry: None, content: "x".into(), group: None };
+    type Step = (&'static str, u64, Box<dyn Fn(&mut History)>);
+    let steps: Vec<Step> = vec![
+        ("append", 1, Box::new(|h| {
+            h.append("x");
+        })),
+        ("append a group", 2, Box::new(|h| drop(h.append_grouped(vec![("x".into(), Some(GroupId(1))), ("y".into(), Some(GroupId(1)))])))),
+        ("rewrite", 2, Box::new(move |h| drop(h.rewrite(&[fresh(), fresh()])))),
+    ];
+    for (case, mints, step) in steps {
+        let mut last = full(u64::MAX - mints);
+        step(&mut last);
+        assert_eq!(last.items().last().map(|m| m.id), Some(MsgId(u64::MAX - 1)), "{case}: the last ones are given out");
+        let mut h = full(u64::MAX - mints + 1);
+        let before = h.clone();
+        assert!(catch_unwind(AssertUnwindSafe(|| step(&mut h))).is_err(), "{case}: there is none left");
+        assert_eq!(h, before, "{case}: nothing changed");
+    }
+}
+
+/// Within an epoch the revision and the messages advance together, so a history that states one
+/// without the other is not a continuation of what the kernel is bound to.
+#[test]
+fn a_binding_refuses_a_revision_that_does_not_match_its_messages() {
+    use folder_core::kernel::{BindError, Kernel};
+    let mut h = History::new();
+    h.append("one");
+    let mut authored = h.carry_all();
+    authored.push(Authored { carry: None, content: "two".into(), group: None });
+    h.rewrite(&authored).expect("rewrite");
+    let kernel = Kernel::new(&h);
+    assert_eq!(kernel.check_binding(&h), Ok(()));
+    let mut grown = h.clone();
+    grown.append("three");
+    assert_eq!(kernel.check_binding(&grown), Ok(()));
+    for (history, rev, next_id) in [(&h, 3, 3), (&grown, 2, 4), (&grown, 4, 4)] {
+        let stated = History::restore(Epoch(2), HistoryRev(rev), next_id, facts(history)).expect("possible on its own");
+        let checked = kernel.check_binding(&stated);
+        assert!(matches!(checked, Err(BindError::RevisionDiverged { .. })), "revision {rev}: {checked:?}");
+    }
+}
