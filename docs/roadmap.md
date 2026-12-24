@@ -1,8 +1,7 @@
 # folder roadmap
 
 **Baseline:** the Phase 1 baseline review in `docs/phase1-baseline-review-7c28f19.md`
-(artifact `7c28f19`); current work is its remediation on
-`feat/kernel-reversible-lifecycle`.
+(commit `7c28f19`). Phase 1 remediation is in progress.
 
 This is a design roadmap, not an implementation contract or a claim that the
 phases are complete. Its scope is folder: a transactional context kernel,
@@ -124,9 +123,8 @@ justify its additional recovery and compatibility obligations.
 state sizes, limits, checkpoint cadence, and observed time, memory, and disk
 growth. Improvements preserve recovery, provenance, and transaction guarantees.
 The existing full-state write path and journal processing do not establish
-constant cost for indefinitely growing histories. Prior baseline measurements
-were made in the local session container, not CT 104; do not label them as CT
-104 results. Future Rust tests and compilation run on CT 104.
+constant cost for indefinitely growing histories. Every reported measurement
+names the machine it was taken on.
 
 ## 5. Public API authority and hardening
 
@@ -145,11 +143,50 @@ published guarantees through supported APIs, and discriminating tests exercise
 those boundaries. Any remaining escape hatches and compatibility breaks are
 explicit.
 
+## Next
+
+These steps come first, in order. Each one must pass its acceptance check
+above before the next one is treated as settled.
+
+1. Finish the Phase 1 remediation of the baseline review findings.
+2. Obtain an independent check of the pinned baseline commit.
+3. Document the identifier and capability distinction, and the
+   snapshot, borrowed-view or live-handle semantics of inspection values.
+4. Enforce exclusive writer ownership for file-backed stores, and reject
+   a second writer.
+5. Define the Phase 2 discovery scopes and disclosure rules in writing.
+6. Implement deterministic, read-only lexical search and inspection
+   against those rules.
+
+## What 1.0 means
+
+1.0 is a goal, not a schedule. It needs three things:
+
+- **Phase 5 hardening.** Validated transactions, identity-fenced recovery,
+  read-only inspection, and constrained construction are the normal supported
+  paths, and the adversarial tests in Phase 5 pass against the public boundary.
+- **Wider distribution.** folder is published for use beyond source checkouts
+  on GitHub. Until that decision is made, the crate is not published to a
+  package registry.
+- **Harness goals.** Each harness below is a goal, not a promise. Each one
+  depends on a seam good enough to support it.
+
+Harness goals:
+
+- OpenCode 2: done.
+- Claude Code.
+- Codex.
+- DSH.
+- Hermes.
+- Gemini CLI.
+- Goose.
+- pi: experimental.
+
 ## Out of scope
 
 Model inference and summary generation, agent-facing tools and prompts,
-provider token accounting and cache statistics, OC2/Codex lifecycle wiring,
-semantic correctness certification, and distributed multi-writer
+provider token accounting and cache statistics, OpenCode 2 and Codex lifecycle
+wiring, semantic correctness certification, and distributed multi-writer
 coordination belong outside this roadmap. Provenance alone cannot certify the
 semantic quality of a summary. The goal is useful equivalent capabilities,
 not feature-for-feature replication of a reference implementation.
