@@ -4,6 +4,8 @@
 //! Every test names the rule it discriminates in its first line, so a red test points
 //! at one rule.
 
+use std::collections::HashSet;
+
 use folder_core::budget::Estimator;
 use folder_core::economic::{plan_economic, EconomicPlan, EconomicPolicy, NotDue};
 use folder_core::history::History;
@@ -60,7 +62,7 @@ fn fixture(h: &History) -> (Host, RenderView) {
 
 fn plan(host: &Host, h: &History, view: &RenderView, fold: u64, keep: u64) -> EconomicPlan {
     let policy = EconomicPolicy { fold_range_tokens: fold, fold_keep_tail_tokens: keep };
-    plan_economic(&host.kernel, h, view, &policy, &Chars).expect("planner accepts a current view")
+    plan_economic(&host.kernel, h, view, &policy, &HashSet::new(), &Chars).expect("planner accepts a current view")
 }
 
 fn covered(plan: &EconomicPlan) -> Vec<MsgId> {
@@ -84,6 +86,34 @@ fn range_op(view: &View, start: usize, end: usize, summary: &str) -> Op {
         summary: summary.to_string(),
         tier: tiers::SUMMARY,
     }
+}
+
+// ---------------------------------------------------------------------------
+// walls
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_wall_ends_a_run_and_the_next_run_is_still_found() {
+    // Discriminates: the host's walls. Without them the oldest run is planned on every
+    // call, however often the host has to refuse it, and nothing behind it is reached.
+    let h = plain(6);
+    let (host, view) = fixture(&h);
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0 };
+    let walls: HashSet<MsgId> = ids(&h, 1..2).into_iter().collect();
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
+    assert_eq!(covered(&plan), ids(&h, 2..5));
+}
+
+#[test]
+fn a_wall_inside_a_group_keeps_the_whole_group() {
+    // Discriminates: group safety around a wall. Positions 1 and 2 are one exchange, and
+    // the wall is only its second half.
+    let h = with_groups(&[None, Some(1), Some(1), None, None, None]);
+    let (host, view) = fixture(&h);
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0 };
+    let walls: HashSet<MsgId> = ids(&h, 2..3).into_iter().collect();
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
+    assert_eq!(covered(&plan), ids(&h, 3..6));
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +261,7 @@ fn a_view_from_an_earlier_revision_is_refused() {
     let (host, view) = fixture(&h);
     h.append(ten(3));
     let policy = EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 0 };
-    let err = plan_economic(&host.kernel, &h, &view, &policy, &Chars).unwrap_err();
+    let err = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).unwrap_err();
     assert!(matches!(err, SelectionError::StaleRevision { .. }));
 }
 
@@ -247,7 +277,7 @@ fn overflowing_mass_saturates_and_does_not_wrap() {
     let h = plain(2);
     let (host, view) = fixture(&h);
     let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0 };
-    let plan = plan_economic(&host.kernel, &h, &view, &policy, &Huge).expect("planner");
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Huge).expect("planner");
     let EconomicPlan::Due(sel) = plan else { panic!("saturated mass must be due") };
     let span = sel.span.expect("span");
     assert_eq!(span.covered, ids(&h, 0..1));
@@ -268,7 +298,7 @@ fn a_planned_range_is_accepted_by_the_kernel_through_proposal_prepare_and_accept
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
     let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 20 };
-    let plan = plan_economic(&host.kernel, &h, &view, &policy, &Chars).expect("planner");
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner");
     let EconomicPlan::Due(sel) = plan else { panic!("expected a due plan") };
     assert_eq!(sel.span.as_ref().expect("span").covered, ids(&h, 0..3));
 
@@ -304,6 +334,6 @@ fn an_accumulator_that_overflows_still_reaches_the_threshold() {
     let h = plain(3);
     let (host, view) = fixture(&h);
     let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0 };
-    let plan = plan_economic(&host.kernel, &h, &view, &policy, &Edge).expect("planner");
+    let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Edge).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 0..2));
 }

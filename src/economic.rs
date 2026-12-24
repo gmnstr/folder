@@ -21,7 +21,7 @@
 //! * The planner returns the oldest run whose mass reaches `fold_range_tokens`, cut at
 //!   the first group-safe position at or after the point where the mass is reached.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::budget::Estimator;
 use crate::history::History;
@@ -61,6 +61,12 @@ pub enum EconomicPlan {
 
 /// Plan the oldest group-safe fold whose eligible mass reaches `policy.fold_range_tokens`.
 ///
+/// `walls` names messages the host cannot let a fold cover, for example a row it cannot
+/// address or a tool call still running. A wall is never eligible, so a run stops in front of
+/// it and the next one starts behind it, and a group with a wall in it is kept whole. Pass an
+/// empty set when there are none. Without it a host that has to refuse the oldest run would
+/// be given the same run again on every call.
+///
 /// `view` must describe the same epoch and revision as `history`; anything else is
 /// refused with the same errors [`crate::selection::select`] gives. Masses are
 /// measured with `estimator` and summed with saturation, so an overflowing sum
@@ -70,6 +76,7 @@ pub fn plan_economic(
     history: &History,
     view: &RenderView,
     policy: &EconomicPolicy,
+    walls: &HashSet<MsgId>,
     estimator: &dyn Estimator,
 ) -> Result<EconomicPlan, SelectionError> {
     if view.epoch != history.epoch() {
@@ -116,6 +123,7 @@ pub fn plan_economic(
         eligible[at] = refs[at].is_some()
             && at < tail
             && accounted_ok
+            && !walls.contains(&m.id)
             && !state.excluded.contains(&m.id)
             && !extents.iter().any(|&(lo, hi)| m.seq.0 >= lo && m.seq.0 <= hi);
     }

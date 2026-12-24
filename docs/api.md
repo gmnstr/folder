@@ -380,7 +380,7 @@ plan through the ordinary `prepare` and `accept` path, so none of them can commi
 
 ### `src/economic.rs`: which range is worth folding
 
-`plan_economic(kernel, history, view, &EconomicPolicy, estimator)` returns the oldest
+`plan_economic(kernel, history, view, &EconomicPolicy, &walls, estimator)` returns the oldest
 group-safe run of eligible messages whose estimated mass reaches
 `EconomicPolicy::fold_range_tokens`, or the reason no fold is due.
 
@@ -395,6 +395,8 @@ group-safe run of eligible messages whose estimated mass reaches
   message the view does not show verbatim, a message under an accepted cover or
   omission, a message inside an active block, an excluded message, and a message in
   the protected tail are all ineligible, and an ineligible message ends a run.
+- `walls` names messages the host cannot let a fold cover, such as a row it cannot address.
+  They are ineligible too, so a run the host would refuse does not hide the runs behind it.
 - A view from another epoch or revision is refused with the same `SelectionError`
   values `selection::select` returns.
 - Tests: `tests/economic.rs`.
