@@ -10,7 +10,7 @@ use folder_core::kernel::{
     AcceptOutcome, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, ProposalDef, RangePoint, Rendered,
 };
 use folder_core::reestablish::{Detached, ReestablishError};
-use folder_core::selection::{rollup, select, RollupPolicy, Selection, SelectionPolicy};
+use folder_core::selection::{rollup, select, Rollup, RollupPolicy, Selection, SelectionPolicy};
 use folder_core::{BlockId, GroupId, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
@@ -430,4 +430,18 @@ fn a_rollup_re_establishes_after_an_append_and_commits() {
     committed_block(commit(&mut k, &h, def).expect("rollup commits"));
     let text = rendered_text(&k, &h);
     assert!(text.iter().any(|t| t == "late turn"), "appended row is verbatim: {text:?}");
+}
+
+/// `Selection` and `Rollup` are public types, so a caller can hand over an empty one. Neither
+/// names a fold, and capturing it must say so instead of failing later.
+#[test]
+fn an_empty_span_or_rollup_is_not_captured() {
+    let h = hist(6);
+    let mut k = kernel_for(&h);
+    let (mut selection, _) = plan_span(&mut k, &h, 2);
+    selection.span.as_mut().expect("a span was planned").covered.clear();
+    assert!(Detached::of_span(&k, &h, &selection).is_none());
+
+    let empty = Rollup { children: vec![], versions: vec![], tier: 2, covered: vec![] };
+    assert!(Detached::of_rollup(&k, &h, &empty).is_none());
 }

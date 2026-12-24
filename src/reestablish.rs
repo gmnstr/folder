@@ -198,10 +198,15 @@ impl fmt::Display for ReestablishError {
 }
 
 impl Detached {
-    /// Capture a planned span. `None` when the selection recommends no span or a
-    /// covered message is missing from the history it is read against.
+    /// Capture a planned span. `None` when the selection recommends no span, names no
+    /// message, or covers one that is missing from the history it is read against.
     pub fn of_span(kernel: &Kernel, history: &History, selection: &Selection) -> Option<Detached> {
         let span = selection.span.as_ref()?;
+        // `Selection` is a public type, so an empty span can be written by hand. A fold
+        // of nothing has no endpoints to re-establish.
+        if span.covered.is_empty() {
+            return None;
+        }
         let sources = capture_sources(kernel, history, &span.covered)?;
         let fold = FoldId {
             store: kernel.identity().0,
@@ -215,7 +220,7 @@ impl Detached {
     /// Capture a planned rollup. The children are read from the kernel as it stands
     /// now, so capture right after the rollup is picked.
     pub fn of_rollup(kernel: &Kernel, history: &History, rollup: &Rollup) -> Option<Detached> {
-        if rollup.children.len() != rollup.versions.len() {
+        if rollup.children.is_empty() || rollup.children.len() != rollup.versions.len() {
             return None;
         }
         let sources = capture_sources(kernel, history, &rollup.covered)?;
