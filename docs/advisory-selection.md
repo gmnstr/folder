@@ -23,7 +23,8 @@ it does not replace `next_fold`: a host that wants the prefix strategy keeps cal
 
 ```rust
 let view = kernel.issue_render_view(&history)?;                 // what the model saw
-let sel  = selection::select(&kernel, &history, &view, &SelectionPolicy::default())?;
+let policy = SelectionPolicy { keep_recent: 2, min_covered: 2, min_release: 0 };        // the caller names every number
+let sel  = selection::select(&kernel, &history, &view, &policy)?;
 // or, with a size model of the host's own, and a floor to go with it:
 let sel  = selection::select_with(&kernel, &history, &view, &policy, &MyEstimator)?;
 let base = kernel.issue_view(&history)?;                         // a View, not a RenderView
