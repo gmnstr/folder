@@ -532,14 +532,14 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "01a18d7f-d2aa-7c63-9091-682e6cd8da5f",
+  "prompt_cache_key": "00000000-0000-7000-8000-000000000025",
   "client_metadata": {
-    "thread_id": "01a18d7f-d2aa-7c63-9091-682e6cd8da5f",
-    "x-codex-window-id": "01a18d7f-d2aa-7c63-9091-682e6cd8da5f:0",
-    "turn_id": "01a18d7f-d556-7de3-9149-a131ac82190d",
-    "x-codex-turn-metadata": "{\"installation_id\":\"55e7a994-f015-48d5-9cf4-6ae1b2fd4540\",\"session_id\":\"01a18d7f-d2aa-7c63-9091-682e6cd8da5f\",\"thread_id\":\"01a18d7f-d2aa-7c63-9091-682e6cd8da5f\",\"agent_name\":\"<workdir>\",\"turn_id\":\"01a18d7f-d556-7de3-9149-a131ac82190d\",\"window_id\":\"01a18d7f-d2aa-7c63-9091-682e6cd8da5f:0\",\"window_number\":0,\"context_window_id\":\"01a18d7f-d2bf-7a21-b244-aea75a393b9c\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"01a18d7f-d556-7de3-9149-a131ac82190d\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"none\",\"sandbox_mode\":\"danger-full-access\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1793375327605,\"analytics_enabled\":true,\"model\":\"mock-1\"}",
-    "session_id": "01a18d7f-d2aa-7c63-9091-682e6cd8da5f",
-    "x-codex-installation-id": "55e7a994-f015-48d5-9cf4-6ae1b2fd4540",
-    "root_turn_id": "01a18d7f-d556-7de3-9149-a131ac82190d"
+    "thread_id": "00000000-0000-7000-8000-000000000025",
+    "x-codex-window-id": "00000000-0000-7000-8000-000000000025:0",
+    "turn_id": "00000000-0000-7000-8000-000000000026",
+    "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-4000-8000-000000000027\",\"session_id\":\"00000000-0000-7000-8000-000000000025\",\"thread_id\":\"00000000-0000-7000-8000-000000000025\",\"agent_name\":\"<workdir>\",\"turn_id\":\"00000000-0000-7000-8000-000000000026\",\"window_id\":\"00000000-0000-7000-8000-000000000025:0\",\"window_number\":0,\"context_window_id\":\"00000000-0000-7000-8000-000000000028\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"00000000-0000-7000-8000-000000000026\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"none\",\"sandbox_mode\":\"danger-full-access\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1793375327605,\"analytics_enabled\":true,\"model\":\"mock-1\"}",
+    "session_id": "00000000-0000-7000-8000-000000000025",
+    "x-codex-installation-id": "00000000-0000-4000-8000-000000000027",
+    "root_turn_id": "00000000-0000-7000-8000-000000000026"
   }
 }

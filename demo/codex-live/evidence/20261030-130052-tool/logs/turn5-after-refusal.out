@@ -1,4 +1,4 @@
-{"type":"thread.started","thread_id":"01a18ce6-1cd9-7b22-8dc0-d1bfd8714d6e"}
+{"type":"thread.started","thread_id":"00000000-0000-7000-8000-000000000001"}
 {"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `mock-1` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
 {"type":"turn.started"}
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"ack six"}}

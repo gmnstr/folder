@@ -495,14 +495,14 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5",
+  "prompt_cache_key": "00000000-0000-7000-8000-000000000033",
   "client_metadata": {
-    "session_id": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5",
-    "root_turn_id": "01a18e1a-af77-7083-a507-7693d2265d34",
-    "thread_id": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5",
-    "x-codex-window-id": "01a18e1a-a2ee-7b23-ad32-1545b86d43e5:0",
-    "x-codex-installation-id": "f5854966-92b3-4289-b04d-6c8da2a76f18",
-    "x-codex-turn-metadata": "{\"installation_id\":\"f5854966-92b3-4289-b04d-6c8da2a76f18\",\"session_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5\",\"thread_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5\",\"agent_name\":\"<workdir>\",\"turn_id\":\"01a18e1a-af77-7083-a507-7693d2265d34\",\"window_id\":\"01a18e1a-a2ee-7b23-ad32-1545b86d43e5:0\",\"window_number\":0,\"context_window_id\":\"01a18e1a-a2f9-7420-aa04-192d76653cdd\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"01a18e1a-af77-7083-a507-7693d2265d34\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seccomp\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"workspaces\":{\"/tmp/work/acp-mock\":{\"associated_remote_urls\":{\"origin\":\"https://github.com/gmnstr/acp-rust.git\"},\"latest_git_commit_hash\":\"51c59beb0902adee78655937f212aadd4e8e7231\",\"has_changes\":true}},\"turn_started_at_unix_ms\":1793385476004,\"analytics_enabled\":true,\"model\":\"openai/gpt-4o-mini\"}",
-    "turn_id": "01a18e1a-af77-7083-a507-7693d2265d34"
+    "session_id": "00000000-0000-7000-8000-000000000033",
+    "root_turn_id": "00000000-0000-7000-8000-000000000037",
+    "thread_id": "00000000-0000-7000-8000-000000000033",
+    "x-codex-window-id": "00000000-0000-7000-8000-000000000033:0",
+    "x-codex-installation-id": "00000000-0000-4000-8000-000000000035",
+    "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-4000-8000-000000000035\",\"session_id\":\"00000000-0000-7000-8000-000000000033\",\"thread_id\":\"00000000-0000-7000-8000-000000000033\",\"agent_name\":\"<workdir>\",\"turn_id\":\"00000000-0000-7000-8000-000000000037\",\"window_id\":\"00000000-0000-7000-8000-000000000033:0\",\"window_number\":0,\"context_window_id\":\"00000000-0000-7000-8000-000000000036\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"00000000-0000-7000-8000-000000000037\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seccomp\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"workspaces\":{\"/tmp/work/acp-mock\":{\"associated_remote_urls\":{\"origin\":\"https://github.com/gmnstr/acp-rust.git\"},\"latest_git_commit_hash\":\"51c59beb0902adee78655937f212aadd4e8e7231\",\"has_changes\":true}},\"turn_started_at_unix_ms\":1793385476004,\"analytics_enabled\":true,\"model\":\"openai/gpt-4o-mini\"}",
+    "turn_id": "00000000-0000-7000-8000-000000000037"
   }
 }

@@ -1,4 +1,4 @@
-//! Minimal executable ACP transactional state machine prototype.
+//! folder: a transactional context kernel.
 //!
 //! Scope: transaction *metadata* and a reversible projection over it — history
 //! epochs, presented-view identity, reference validation, rewrite reconciliation,
@@ -6,7 +6,7 @@
 //! policy, budgeting, tiers and retrieval are downstream modules in this crate;
 //! there is no wire adapter and no general ACP claim.
 //!
-//! Declared model (see README for the full list of limits):
+//! Declared model (see `docs/api.md` for the full list of limits):
 //!
 //! * History is authoritative and immutable within an epoch. Appends extend it;
 //!   a rewrite opens a new epoch and reassigns order tokens.

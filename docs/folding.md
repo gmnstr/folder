@@ -6,7 +6,7 @@ Exploration · 21 December 2026 · OC2 as the first client
 
 ## The baseline to carry forward
 
-I used the archived production settings before the async canary and the corresponding [pre-async implementation](https://github.com/gmnstr/billion-context/tree/cd857d90b1e8eb42387dd6be6c2f76a0cb5fccd2). The values below combine those settings with the newer [lean prompt](https://github.com/gmnstr/billion-context/tree/aeacf1081d17f6652df0962525f4a04c68edc986) and the [stacked handoff](https://github.com/gmnstr/billion-context/tree/9fff7c3ecb416b6f1f1ba4f3ea8bb78c5371434d). This is a proposed Rust profile.
+I used the archived production settings before the async canary and the corresponding pre-async implementation. The values below combine those settings with the newer lean prompt and the stacked handoff. This is a proposed Rust profile.
 
 | Decision | Working baseline | Rust starting point |
 |---|---|---|
@@ -16,11 +16,11 @@ I used the archived production settings before the async canary and the correspo
 | How much output to allow | 8,000 plus 4,000 headroom | Where supported, request at least the larger of 12,000 and target + 4,000. Preserve a larger caller allowance. Reasoning shares this budget. |
 | When a model can request compression | Separate 500,000-token anchor with near-window escape | Only relevant if the client exposes manual compression. Keep it out of automatic scheduling. |
 
-The fork's [generic defaults](https://github.com/gmnstr/billion-context/blob/9fff7c3ecb416b6f1f1ba4f3ea8bb78c5371434d/src/compress-settings.ts#L427-L489) are 50K range and 16K tail. Using them would change the working cadence. The old file also has a 13% nudge setting, growth and tier knobs, and a lean prompt pack. These belong to other mechanisms. The old pack name alone does not select the new fold instruction.
+The fork's generic defaults are 50K range and 16K tail. Using them would change the working cadence. The old file also has a 13% nudge setting, growth and tier knobs, and a lean prompt pack. These belong to other mechanisms. The old pack name alone does not select the new fold instruction.
 
 **A concrete boundary.** With 28K eligible tokens, a clean cut at 20K leaves 8K recent. If that cut splits a tool exchange and the previous safe cut is 19K, defer. A 6K protected document inside the history adds nothing to either counter. It still consumes space in the actual request. This is why a single “percent full” test cannot serve both purposes.
 
-[Forced recovery](https://github.com/gmnstr/billion-context/blob/cd857d90b1e8eb42387dd6be6c2f76a0cb5fccd2/src/fold-planner.ts#L379-L405) asks whether projected input plus the fold instruction, planned output budget and 2,000 slack exceeds the usable budget. It wins on pressure even with economic folding disabled. In OC2, keep the host's final dispatch limit as well. A valid ready result can help immediately. Otherwise recovery may still need foreground work.
+Forced recovery asks whether projected input plus the fold instruction, planned output budget and 2,000 slack exceeds the usable budget. It wins on pressure even with economic folding disabled. In OC2, keep the host's final dispatch limit as well. A valid ready result can help immediately. Otherwise recovery may still need foreground work.
 
 ## Where the behavior belongs
 
@@ -50,9 +50,9 @@ This separates a durable decision about history from a transient decision about 
 
 ### Two ways to align the prefix
 
-**Move the endpoint carefully.** The [shipping fork](https://github.com/gmnstr/billion-context/blob/8d587e6166b7089316dd3828320aff4e64ef7f91/THRESHOLD_FOLDING_SPEC.md) first requires an ordinary economic trigger. Only then may the background job include one additional completed exchange. The preceding two turns must each have added enough to refill the shortfall. No speculative tools, media or opaque rows. Recheck the entire tail in raw and rendered history at delivery and again at receipt. Give that endpoint at most two further user turns. Fall back to the ordinary range if needed. Never trim a summary to fit a different range.
+**Move the endpoint carefully.** The shipping fork first requires an ordinary economic trigger. Only then may the background job include one additional completed exchange. The preceding two turns must each have added enough to refill the shortfall. No speculative tools, media or opaque rows. Recheck the entire tail in raw and rendered history at delivery and again at receipt. Give that endpoint at most two further user turns. Fall back to the ordinary range if needed. Never trim a summary to fit a different range.
 
-**Move the visible switch.** With the [new handoff](https://github.com/gmnstr/billion-context/blob/9fff7c3ecb416b6f1f1ba4f3ea8bb78c5371434d/src/server/snapshot-render.ts#L678-L740), fold A commits while the foreground still shows its originals. When fold B independently becomes due, its background request uses the compact view containing A. A valid prefill signal on the current ticket permits the next foreground to switch to that prefix. No warming request. A later preparation supersedes the old ticket. Keep originals for at most 24 foreground requests across [all commits joining that handoff](https://github.com/gmnstr/billion-context/blob/9fff7c3ecb416b6f1f1ba4f3ea8bb78c5371434d/src/trusted-fold-apply.ts#L450-L461). If still unprimed, the next request switches cold. Pressure, restart, route changes or invalid history can end the hold earlier.
+**Move the visible switch.** With the new handoff, fold A commits while the foreground still shows its originals. When fold B independently becomes due, its background request uses the compact view containing A. A valid prefill signal on the current ticket permits the next foreground to switch to that prefix. No warming request. A later preparation supersedes the old ticket. Keep originals for at most 24 foreground requests across all commits joining that handoff. If still unprimed, the next request switches cold. Pressure, restart, route changes or invalid history can end the hold earlier.
 
 The two bounds count different events. Two user turns limit speculative tail refill. Twenty-four foreground requests bound how long already-covered material stays visible. Neither is permission to delay acceptance of an otherwise valid fold.
 
@@ -62,7 +62,7 @@ At final serialization, compare the frozen regions with the last eligible reques
 
 ## What cannot depend on summary quality
 
-The [v2 instruction](https://github.com/gmnstr/billion-context/blob/9fff7c3ecb416b6f1f1ba4f3ea8bb78c5371434d/src/server/fold-request.ts#L120-L131) asks for goals, unresolved work, decisions, exact critical values and search cues into originals. The later Vault report supports the smaller writing target. It also records one lost “no rm” constraint. Correct continuation was outside that test.
+The v2 instruction asks for goals, unresolved work, decisions, exact critical values and search cues into originals. The later Vault report supports the smaller writing target. It also records one lost “no rm” constraint. Correct continuation was outside that test.
 
 I would keep three kinds of material separate.
 

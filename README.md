@@ -1,7 +1,8 @@
 # folder
 
-folder is a transactional context kernel. folder-oc2 is its working OpenCode 2 client.
-The design was battle-tested in the billion-context fork.
+folder is a transactional context kernel. [folder-oc2](https://github.com/gmnstr/folder-oc2) is its working
+OpenCode 2 client. The design was battle-tested in the
+billion-context fork.
 
 ## What it is
 
