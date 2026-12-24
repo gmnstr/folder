@@ -109,6 +109,13 @@ impl History {
         if rewrites == 0 && (items.len() as u64 != minted || rev.0 != minted || !appended()) {
             return refuse("the first epoch holds every message in the order it was appended".to_string());
         }
+        // The first rewrite starts from messages in the order they were appended, and nothing after it
+        // drops or moves one. So with a single rewrite, every identity beyond the appends is still
+        // there, in the order it was given out.
+        let appends = rev.0 - rewrites;
+        if rewrites == 1 && !items.iter().map(|(id, _, _)| id.0).filter(|id| *id > appends).eq(appends + 1..next_id) {
+            return refuse(format!("one rewrite keeps the messages from {} on, in order", appends + 1));
+        }
         let items = items
             .into_iter()
             .zip(1..)
