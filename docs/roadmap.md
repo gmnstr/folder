@@ -42,10 +42,8 @@ the existing identity decisions rather than reopening them.
 
 **Writer ownership:** the file-backed store takes an exclusive writer lock on
 a sidecar file and refuses a second writer with `WriterBusy`
-(`src/store/file.rs`). Still open: `docs/durable-store.md` still describes the
-single-writer rule as unenforced and needs correcting, and the lock's behaviour
-on network filesystems is not documented. Any new storage path must keep the
-lock.
+(`src/store/file.rs`). Still open: the lock's behaviour on network filesystems
+has not been tested. Any new storage path must keep the lock.
 
 **Acceptance:** the pinned tree has independently checked correctness claims,
 no unresolved material findings, a versioned contract, and explicit authority
@@ -145,7 +143,7 @@ explicit.
 
 ## Next
 
-These steps are open, in no fixed date order:
+These steps are open:
 
 1. Prefix-stable delivery of folds in the OpenCode 2 client, with a measured
    cache result.

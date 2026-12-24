@@ -464,11 +464,11 @@ EPERM on the vault host). They must not be cited as measured.
   handled as a damaged tail; what is assumed is that the CRC and length fields let a torn frame be
   recognised as torn rather than as a shorter valid frame. A one-in-2^32 checksum collision would
   break that, which is why the checksum is integrity and not authentication.
-* **Cross-process exclusion.** Nothing prevents two processes from opening the same journal; the
-  store assumes one writer per store. Two writers would each append frames with the same revision
-  and recovery would fail closed (`PayloadMismatch`) rather than merge them, but the last writer's
-  `valid_len` view could truncate a concurrent tail. This is a documented single-writer assumption,
-  not an enforced lock.
+* **Cross-process exclusion.** The file store takes an exclusive, non-blocking `flock` on a
+  `.lock` file beside the journal and holds it for the life of the handle. A second writer is
+  refused with `StoreError::WriterBusy`. The lock is advisory: it stops writers that go through
+  this crate, not another program that writes the file directly, and its behaviour on network
+  filesystems has not been tested.
 * **Acceptance moves the commit revision.** The durable host reports "nothing new became durable"
   when an accept left `commit_rev` where it was, and it checks that with `debug_assert!` — absent in
   a release build. The premise, that a commit reaching history always advanced the revision, is
@@ -574,9 +574,10 @@ multiplies by the width of the block it walks.
   measured from two records to a thousand, 5.52× for the read pass alone and 5.54× once the host
   adopts its result — independent of the number of commits the file holds. It is no longer
   proportional to file size, but it is not constant in store size either.
-* **No lock, no lease, no fencing token.** Two live hosts cannot share a store safely; the identity
-  contract assumes the dead host is dead. Compaction inherits that assumption: it refuses to run for
-  any state that is not the tip *this handle* sees, which is only meaningful for a single writer.
+* **A lock, but no lease and no fencing token.** One live host owns a store through the writer lock,
+  and a second is refused. Nothing takes the lock from a host that hangs while holding it.
+  Compaction refuses to run for any state that is not the tip *this handle* sees, which is only
+  meaningful for a single writer.
 * **The floor is only as fresh as the host writes it.** A host that never calls `persist_floor`
   cannot detect a rollback; a host that calls it after every commit narrows the window to one commit.
   Losing the floor file means losing rollback detection, which is why a damaged floor is an error and
