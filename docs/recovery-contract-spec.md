@@ -1,4 +1,4 @@
-# ACP recovery contract — identity, rollback sequence, and the host/kernel boundary
+# folder recovery contract — identity, rollback sequence, and the host/kernel boundary
 
 **Status:** specification, 2026-10-30. Nothing here is implemented. PR #1
 (`feat/store-identity-and-incarnation-fencing`, head `c0d8507`) is unmodified by this

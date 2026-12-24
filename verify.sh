@@ -30,7 +30,7 @@
 #   VERIFY_ELAN_HOME  elan directory inside the container (default /root/.elan)
 #   VERIFY_OC2      path to the folder-oc2 checkout      (default ../folder-oc2)
 #   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900, floor 5)
-#   ACP_ALLOW_BUSY_HOST=1  run the OC2 checks although a folder-oc2d is already
+#   FOLDER_ALLOW_BUSY_HOST=1  run the OC2 checks although a folder-oc2d is already
 #                   alive: diagnostic only, never evidence
 #
 # What an OC2 check's status means, never a verdict: 124 the bound expired (a hang —
@@ -85,7 +85,7 @@ for arg in "$@"; do
 done
 
 SSH_OPTS=(-o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=no -i "$KEY")
-STAGE="/tmp/work/acp-verify-$$"
+STAGE="/tmp/work/folder-verify-$$"
 STEP=0
 START=$(date +%s)
 
@@ -131,11 +131,11 @@ in_ct() {
   flags=
   # Both spellings go across: a folder-oc2 checkout from before the rename reads
   # only the former one.
-  if [ "${FOLDER_OC2_ALLOW_DIRTY:-${ACP_OC2_ALLOW_DIRTY:-}}" = 1 ]; then
+  if [ "${FOLDER_OC2_ALLOW_DIRTY-${ACP_OC2_ALLOW_DIRTY-}}" = 1 ]; then
     flags="$flags FOLDER_OC2_ALLOW_DIRTY=1 ACP_OC2_ALLOW_DIRTY=1"
   fi
-  if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
-    flags="$flags ACP_ALLOW_BUSY_HOST=1"
+  if [ "${FOLDER_ALLOW_BUSY_HOST:-}" = 1 ]; then
+    flags="$flags FOLDER_ALLOW_BUSY_HOST=1"
   fi
   ssh "${SSH_OPTS[@]}" "$REMOTE" \
     "$LXC exec $CT -- env HOME=/root PATH=$ELAN/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin ELAN_HOME=$ELAN$flags /bin/sh -s --$args"
@@ -475,16 +475,16 @@ count_pids() {
 }
 # Pre-flight, before the first check: a daemon already alive here was started by
 # something else, so a check this run makes would observe it and no verdict from
-# that check would be its own. ACP_ALLOW_BUSY_HOST=1 is the named downgrade to a
+# that check would be its own. FOLDER_ALLOW_BUSY_HOST=1 is the named downgrade to a
 # diagnostic run; there is no silent one.
 if ! alive=$(probe_daemons); then
   exit 1
 fi
 if [ -n "$alive" ]; then
   count_pids "$alive"
-  if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
+  if [ "${FOLDER_ALLOW_BUSY_HOST:-}" = 1 ]; then
     host_dirty=1
-    echo "host-dirty: $count folder-oc2d process(es) were already alive before this run (pids: $pids) — ACP_ALLOW_BUSY_HOST=1, so this run is diagnostic, not evidence"
+    echo "host-dirty: $count folder-oc2d process(es) were already alive before this run (pids: $pids) — FOLDER_ALLOW_BUSY_HOST=1, so this run is diagnostic, not evidence"
   else
     echo "FAIL bound: $count folder-oc2d process(es) are already alive before this run (pids: $pids): a check would observe a daemon this run did not start, so no check verdict from it is a verdict" >&2
     exit 1
@@ -618,7 +618,7 @@ leftover_fail() {
   # A run that already declared itself diagnostic has no evidence to withdraw, and
   # the survivor may be the daemon the operator accepted as pre-existing: the note
   # stays informative and the exit status is unchanged.
-  if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
+  if [ "${FOLDER_ALLOW_BUSY_HOST:-}" = 1 ]; then
     return 0
   fi
   echo "FAIL bound: $count folder-oc2d process(es) survived the checks (pids: $pids), still alive ${alive_for}ms after the last check returned: this run's verdicts are not evidence until the host is cleared" >&2

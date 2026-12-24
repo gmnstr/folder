@@ -1,4 +1,4 @@
-# Rust ACP — minimal correctness contract
+# folder: minimal correctness contract
 
 **Reference:** `acp-kernel@0.0.170`, commit `09a5b5b777feb78081b2a5d429d9826b333aa79c` in `ranxianglei/billion-context/kernel`.
 

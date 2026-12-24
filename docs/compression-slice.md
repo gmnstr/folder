@@ -15,7 +15,7 @@ transcript. It is a slice, not a compression subsystem.
 | `Kernel::render` (the model-visible projection) | `src/kernel/fold.rs` |
 | `ProjectionError::DuplicateBlockPosition` | `src/kernel.rs` |
 | Codex rollout loader (JSON reader + record mapping + grouping) | `src/rollout.rs` |
-| `acp-fold-demo` end-to-end driver | `src/bin/acp-fold-demo.rs` |
+| `fold-demo` end-to-end driver | `src/bin/fold-demo.rs` |
 | Synthetic fixture and summary | `demo/codex-rollout-sample.jsonl`, `demo/summary.txt` |
 
 ## Rules the kernel enforces
@@ -104,7 +104,7 @@ leaves state untouched.
 ## The demo
 
 ```
-acp-fold-demo --transcript <rollout.jsonl> [--from N] [--to M] [--summary <file>] [--append <text>]
+fold-demo --transcript <rollout.jsonl> [--from N] [--to M] [--summary <file>] [--append <text>]
 ```
 
 Parses a Codex rollout JSONL with a real JSON value reader (string escapes,

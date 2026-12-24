@@ -265,11 +265,11 @@ Full rules, non-goals and gaps: [`docs/compression-slice.md`](compression-slice.
   (`ProjectionError::StaleEpoch`): a rewrite has to be reconciled first, and an
   invalidating rewrite withdraws the summary instead of printing it.
 - `src/rollout.rs` reads a Codex rollout JSONL (`response_item` messages and
-  paired tool calls via `call_id`); `src/bin/acp-fold-demo.rs` runs the whole
+  paired tool calls via `call_id`); `src/bin/fold-demo.rs` runs the whole
   loop and prints machine-checkable `OK` / `FAIL` lines:
 
 ```
-cargo run --offline --bin acp-fold-demo -- \
+cargo run --offline --bin fold-demo -- \
   --transcript demo/codex-rollout-sample.jsonl \
   --summary demo/summary.txt \
   --append "Thanks - now summarize the tool output briefly."
@@ -602,8 +602,8 @@ src/settings.rs   typed host settings: input surface only, no defaults (pure)
 src/retrieval.rs  read-only expansion of a summary to one tier up or full
 src/discovery.rs  read-only description of what a projection discloses
 src/rollout.rs    Codex rollout JSONL reader (JSON values, records, grouping)
-src/bin/acp-fold-demo.rs  end-to-end fold/commit/render/continuation driver
-src/bin/acp-lifecycle-demo.rs  fold/restore/refold/unfold/rollup transcript
+src/bin/fold-demo.rs  end-to-end fold/commit/render/continuation driver
+src/bin/lifecycle-demo.rs  fold/restore/refold/unfold/rollup transcript
 examples/store_scale.rs  file-backed store scale harness (measurement, not a guard)
 tests/                 integration suites; each file names what it discriminates
 demo/codex-rollout-sample.jsonl  demo/summary.txt

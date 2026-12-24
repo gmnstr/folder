@@ -480,7 +480,7 @@ src/budget.rs         estimator, growth, nudge threshold
 src/tiers.rs          tier assignment
 src/retrieval.rs      read-only block expansion
 src/rollout.rs        transcript -> history
-src/bin/acp-fold-demo.rs   host adapter over the above
+src/bin/fold-demo.rs   host adapter over the above
 ```
 
 `identity.rs` keeps the recovery surface out of `kernel.rs`, which stays about
@@ -638,8 +638,8 @@ evidence in `MUTATION-EVIDENCE.log`); the tables in `README.md` name each disabl
 and the tests that catch it.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
 `366c7fe` and passes here.
-`cargo run --bin acp-lifecycle-demo` prints the lifecycle end to end
-(`src/bin/acp-lifecycle-demo.rs`); the host adapter carries the same transitions
+`cargo run --bin lifecycle-demo` prints the lifecycle end to end
+(`src/bin/lifecycle-demo.rs`); the host adapter carries the same transitions
 over the line protocol (`demo/codex-live/project/src/main.rs`, `{"type":"lifecycle"}`).
 
 ## 7. Review round (first blind review, commit `05ea6d0`)

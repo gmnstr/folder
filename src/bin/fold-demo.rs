@@ -26,8 +26,8 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("acp-fold-demo: {e}");
-            eprintln!("usage: acp-fold-demo --transcript <rollout.jsonl> [--from N] [--to M] [--summary <file>] [--append <text>]");
+            eprintln!("fold-demo: {e}");
+            eprintln!("usage: fold-demo --transcript <rollout.jsonl> [--from N] [--to M] [--summary <file>] [--append <text>]");
             return ExitCode::from(2);
         }
     };
@@ -38,19 +38,19 @@ fn main() -> ExitCode {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("acp-fold-demo: cannot read {path}: {e}");
+            eprintln!("fold-demo: cannot read {path}: {e}");
             return ExitCode::from(2);
         }
     };
     match run(&args, &text) {
         Ok(failures) if failures == 0 => ExitCode::SUCCESS,
         Ok(failures) => {
-            eprintln!("acp-fold-demo: {failures} check(s) failed");
+            eprintln!("fold-demo: {failures} check(s) failed");
             ExitCode::FAILURE
         }
         Err(e) => {
             println!("FAIL {e}");
-            eprintln!("acp-fold-demo: {e}");
+            eprintln!("fold-demo: {e}");
             ExitCode::FAILURE
         }
     }

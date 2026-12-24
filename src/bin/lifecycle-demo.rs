@@ -6,7 +6,7 @@
 //! kernel may refuse, and the transcript prints the projection after each accept so
 //! the model-visible result is what is being demonstrated.
 //!
-//! Run with `cargo run --bin acp-lifecycle-demo`.
+//! Run with `cargo run --bin lifecycle-demo`.
 
 use folder_core::budget::{estimate_tokens, headroom, view_tokens, CharsPerToken};
 use folder_core::history::History;
