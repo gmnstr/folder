@@ -26,14 +26,14 @@
 //!    splits an indivisible group is refused, while the legal rollup that names
 //!    sources and children together is not.
 
-use acp_txn::history::{Authored, History};
-use acp_txn::journal::{Host, HostError};
-use acp_txn::kernel::{
+use folder_core::history::{Authored, History};
+use folder_core::journal::{Host, HostError};
+use folder_core::kernel::{
     AcceptOutcome, BlockStatus, Defect, Disposition, Fault, MsgRef, Op, Prepared, ProposalDef,
     RangeError, Reconciliation, Rendered, Retirement,
 };
-use acp_txn::tiers;
-use acp_txn::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
+use folder_core::tiers;
+use folder_core::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
 
 /// A host plus the history it was bootstrapped over, and the next proposal token.
 ///

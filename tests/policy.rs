@@ -4,18 +4,18 @@
 //! One file, one binary, no filesystem access. Every test names the behaviour it
 //! discriminates in the comment above it, so a red test points at one rule.
 
-use acp_txn::budget;
-use acp_txn::history::{Authored, History};
-use acp_txn::journal::Host;
-use acp_txn::kernel::{
+use folder_core::budget;
+use folder_core::history::{Authored, History};
+use folder_core::journal::Host;
+use folder_core::kernel::{
     AcceptOutcome, Accounted, BlockStatus, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef,
     RangeError, RangePoint, Rendered, RenderSlot, Retirement, MAX_RETAINED_VIEWS,
 };
-use acp_txn::selection::{
+use folder_core::selection::{
     rollup, select, select_with, Rollup, RollupPolicy, SelectionError, SelectionPolicy, SelectionStaleness,
 };
-use acp_txn::tiers;
-use acp_txn::{BlockId, GroupId, MsgId, ProposalId, ViewId};
+use folder_core::tiers;
+use folder_core::{BlockId, GroupId, MsgId, ProposalId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -56,7 +56,7 @@ fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> P
 }
 
 /// A range fold over the inclusive 0-based view span `start..=end`.
-fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
+fn range_op(view: &folder_core::kernel::View, start: usize, end: usize, summary: &str) -> Op {
     Op::FoldRange {
         range: FoldRange {
             start: view.msg_ref_at(start).expect("start ref").into(),
@@ -869,7 +869,7 @@ fn a_dropped_message_outside_the_span_is_carried_not_resurrected() {
 // ---------------------------------------------------------------------------
 
 /// The span a default policy finds over `h`.
-fn span_of(h: &History) -> acp_txn::selection::SelectedSpan {
+fn span_of(h: &History) -> folder_core::selection::SelectedSpan {
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(h).expect("render view");
     let selection = select(&host.kernel, h, &view, &SelectionPolicy::default()).expect("selection");

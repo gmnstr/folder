@@ -20,18 +20,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use acp_txn::history::History;
-use acp_txn::journal::{Host, HostError};
-use acp_txn::kernel::{
+use folder_core::history::History;
+use folder_core::journal::{Host, HostError};
+use folder_core::kernel::{
     AcceptOutcome, Accounted, BlockStatus, Defect, Disposition, Fault, FrontierPart, Kernel, MsgRef, OmitReason,
     Op, ProjectionError, ProposalDef, RenderSlot, Rendered, Retirement, State,
 };
-use acp_txn::discovery::{self, Query};
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::kernel::{MAX_RETAINED_VIEWS, RefError};
-use acp_txn::store::{decode_state, encode_state};
-use acp_txn::store::codec::{decode_state_v1, encode_state_v1};
-use acp_txn::{BlockId, MsgId, ProposalId, Seq, ViewId};
+use folder_core::discovery::{self, Query};
+use folder_core::retrieval::{self, Depth};
+use folder_core::kernel::{MAX_RETAINED_VIEWS, RefError};
+use folder_core::store::{decode_state, encode_state};
+use folder_core::store::codec::{decode_state_v1, encode_state_v1};
+use folder_core::{BlockId, MsgId, ProposalId, Seq, ViewId};
 
 struct Fx {
     host: Host,
@@ -65,7 +65,7 @@ impl Fx {
         self.host.kernel.view(view).unwrap().msg_ref_at(index).unwrap()
     }
 
-    fn block(&self, id: BlockId) -> &acp_txn::kernel::Block {
+    fn block(&self, id: BlockId) -> &folder_core::kernel::Block {
         &self.host.kernel.state().blocks[&id]
     }
 
@@ -815,7 +815,7 @@ fn reconciliation_drops_copies_with_what_they_copied() {
     fx.rewrite(1, "message two, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let invalidated = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        folder_core::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.contains(&created[0]), "the copy of the rewritten block drops");
@@ -836,7 +836,7 @@ fn reconciliation_keeps_a_decomposition_whose_parts_survive() {
     fx.rewrite(0, "lead-in, rewritten");
     let (outcome, _) = fx.host.reconcile().unwrap();
     match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { kept, .. } => {
+        folder_core::kernel::Reconciliation::Reconciled { kept, .. } => {
             assert!(kept.contains(&created[0]));
             assert!(kept.contains(&created[1]));
         }
@@ -1006,7 +1006,7 @@ fn a_chain_of_copies_drops_with_the_material_at_its_root() {
     fx.rewrite(0, "message one, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let (kept, invalidated) = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        folder_core::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.contains(&left), "the rewritten original drops");
@@ -1324,7 +1324,7 @@ fn b_prime_survives_a_rewrite_that_invalidates_its_producer() {
     fx.rewrite(0, "message one, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let (kept, invalidated) = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        folder_core::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.contains(&producer), "the producer's own provenance changed");
@@ -1370,7 +1370,7 @@ fn a_live_block_may_name_a_retired_intermediate() {
     fx.rewrite(4, "message five, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let invalidated = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        folder_core::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.is_empty(), "nothing depended on the rewritten message yet");
@@ -1451,7 +1451,7 @@ fn a_copy_of_an_invalidated_block_is_invalidated() {
     fx.rewrite(0, "message one, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let (kept, invalidated) = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        folder_core::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.contains(&left));
@@ -1508,7 +1508,7 @@ fn a_second_reconciliation_reports_nothing_newly_invalidated() {
     fx.rewrite(0, "message one, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let invalidated = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        folder_core::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert_eq!(invalidated, vec![left], "the block over the rewritten message is newly invalid");
@@ -1516,7 +1516,7 @@ fn a_second_reconciliation_reports_nothing_newly_invalidated() {
     fx.rewrite(4, "message five, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs again");
     let (kept, invalidated) = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
+        folder_core::kernel::Reconciliation::Reconciled { kept, invalidated, .. } => (kept, invalidated),
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert!(invalidated.is_empty(), "a tombstone is already invalid, not newly so");
@@ -1640,7 +1640,7 @@ fn recovery_accepts_retired_intermediates_whose_dependencies_are_valid() {
     fx.rewrite(2, "message three, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     let invalidated = match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
+        folder_core::kernel::Reconciliation::Reconciled { invalidated, .. } => invalidated,
         other => panic!("expected a reconciliation, got {other:?}"),
     };
     assert_eq!(invalidated, vec![other], "only the rewritten block is invalidated");
@@ -1794,7 +1794,7 @@ fn recovery_refuses_a_live_child_under_a_retired_parent() {
     fx.rewrite(0, "message one, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => {
+        folder_core::kernel::Reconciliation::Reconciled { invalidated, .. } => {
             assert!(invalidated.contains(&left), "the child is invalidated with its parent");
             assert!(invalidated.contains(&rollup), "the parent is invalidated");
         }
@@ -1873,7 +1873,7 @@ fn a_copy_of_an_invalidated_block_is_refused_as_foreign() {
     fx.rewrite(0, "message one, rewritten");
     let (outcome, _) = fx.host.reconcile().expect("reconciliation runs");
     match outcome {
-        acp_txn::kernel::Reconciliation::Reconciled { invalidated, .. } => {
+        folder_core::kernel::Reconciliation::Reconciled { invalidated, .. } => {
             assert!(invalidated.contains(&left) && invalidated.contains(&wrapped));
         }
         other => panic!("expected a reconciliation, got {other:?}"),
@@ -1967,7 +1967,7 @@ fn a_reference_to_an_invalidated_block_is_refused() {
     assert!(fx.host.kernel.block_ref(left).is_none(), "a tombstone has no capability");
 
     match fx.host.kernel.validate_block_ref(&stale) {
-        Err(acp_txn::kernel::RefError::WrongEpoch { found, .. }) => {
+        Err(folder_core::kernel::RefError::WrongEpoch { found, .. }) => {
             assert_eq!(found, stale.epoch, "the stale reference kept the old epoch");
         }
         other => panic!("expected a wrong-epoch refusal, got {other:?}"),
@@ -1978,7 +1978,7 @@ fn a_reference_to_an_invalidated_block_is_refused() {
     let mut forged = stale.clone();
     forged.epoch = fx.host.kernel.state().epoch;
     match fx.host.kernel.validate_block_ref(&forged) {
-        Err(acp_txn::kernel::RefError::WrongEpoch { .. }) => {}
+        Err(folder_core::kernel::RefError::WrongEpoch { .. }) => {}
         other => panic!("expected a wrong-epoch refusal for a re-stamped reference, got {other:?}"),
     }
 }

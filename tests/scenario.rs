@@ -9,12 +9,12 @@
 //! The chain, in order:
 //!
 //! 1. discovery: search the current projection, recheck a hit, read the structural
-//!    status ([`acp_txn::discovery`]);
+//!    status ([`folder_core::discovery`]);
 //! 2. a non-prefix compression the *selector* chooses, committed through
-//!    `Kernel::prepare` / `Kernel::accept` ([`acp_txn::selection`]);
+//!    `Kernel::prepare` / `Kernel::accept` ([`folder_core::selection`]);
 //! 3. retrieval of the material behind each block, while the blocks are still
 //!    active — after a rollup the children are retired and can no longer be read
-//!    ([`acp_txn::retrieval`]);
+//!    ([`folder_core::retrieval`]);
 //! 4. several independent blocks from separate commits, then a hierarchical
 //!    rollup, then a rollup of the rollup;
 //! 5. a `History::rewrite` followed by `Kernel::reconcile`, and what the library
@@ -26,20 +26,20 @@
 //! would: no `&mut Kernel` poking, no test-only hooks, and no production change
 //! was needed to make it pass.
 
-use acp_txn::budget::{self, CharsPerToken};
-use acp_txn::discovery::{
+use folder_core::budget::{self, CharsPerToken};
+use folder_core::discovery::{
     self, BlockCounts, Disclosure, Freshness, Query, Scope, StaleReason, Status,
 };
-use acp_txn::history::{Authored, History};
-use acp_txn::journal::Host;
-use acp_txn::kernel::{
+use folder_core::history::{Authored, History};
+use folder_core::journal::Host;
+use folder_core::kernel::{
     AcceptOutcome, BlockStatus, Disposition, FoldRange, Op, ProjectionError, ProposalDef,
     Reconciliation, Retirement, View,
 };
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::selection::{rollup, select_with, RollupPolicy, SelectionPolicy};
-use acp_txn::tiers;
-use acp_txn::{BlockId, MsgId, ProposalId, ViewId};
+use folder_core::retrieval::{self, Depth};
+use folder_core::selection::{rollup, select_with, RollupPolicy, SelectionPolicy};
+use folder_core::tiers;
+use folder_core::{BlockId, MsgId, ProposalId, ViewId};
 
 // ---------------------------------------------------------------------------
 // fixture

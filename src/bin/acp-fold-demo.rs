@@ -8,11 +8,11 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use acp_txn::history::{History, Message};
-use acp_txn::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef, Rendered};
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::rollout::{self, Built, Role};
-use acp_txn::{BlockId, GroupId, MsgId, ProposalId, ViewId};
+use folder_core::history::{History, Message};
+use folder_core::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef, Rendered};
+use folder_core::retrieval::{self, Depth};
+use folder_core::rollout::{self, Built, Role};
+use folder_core::{BlockId, GroupId, MsgId, ProposalId, ViewId};
 
 struct Args {
     transcript: Option<String>,
@@ -152,7 +152,7 @@ fn run_fold(
     let prepared = kernel.prepare(&history, def).map_err(|e| format!("prepare: {e:?}"))?;
     let outcome = kernel.accept(&history, &prepared).map_err(|e| format!("accept: {e:?}"))?;
     let block = match outcome {
-        acp_txn::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        folder_core::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
         other => return Err(format!("accept did not commit: {other:?}")),
     };
     println!("block: {}", block.0);
@@ -299,7 +299,7 @@ fn check(name: &str, result: Result<(), String>) -> usize {
 
 /// Every reference the pre-fold view handed out must still validate: a fold
 /// changes what the model sees, never what a reference means.
-fn surviving_refs(kernel: &Kernel, history: &History, view: acp_txn::ViewId) -> Result<(), String> {
+fn surviving_refs(kernel: &Kernel, history: &History, view: folder_core::ViewId) -> Result<(), String> {
     let v = kernel.view(view).ok_or("view vanished")?;
     for item in &v.items {
         let r = v.msg_ref(item.id).ok_or_else(|| format!("no ref for {}", item.id.0))?;
@@ -509,7 +509,7 @@ mod tests {
         let prepared = kernel.prepare(&history, def).expect("prepare");
         let outcome = kernel.accept(&history, &prepared).expect("accept");
         let block = match outcome {
-            acp_txn::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
+            folder_core::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
             other => panic!("accept did not commit: {other:?}"),
         };
         (kernel, history, block, fold_layout(&built, 1, 2))

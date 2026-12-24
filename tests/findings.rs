@@ -5,11 +5,11 @@
 //! retry idempotency) are pinned in `demo/codex-live/checks/lifecycle.ts`, because
 //! they are host guarantees the kernel deliberately does not carry.
 
-use acp_txn::history::History;
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::journal::{Host, HostError, Kind, RecoverError};
-use acp_txn::kernel::{AcceptOutcome, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RefError, View};
-use acp_txn::{tiers, BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId};
+use folder_core::history::History;
+use folder_core::identity::RecoveryPoint;
+use folder_core::journal::{Host, HostError, Kind, RecoverError};
+use folder_core::kernel::{AcceptOutcome, Defect, Disposition, Fault, FoldRange, Op, ProposalDef, RefError, View};
+use folder_core::{tiers, BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -23,7 +23,7 @@ fn hist(n: usize) -> History {
     h
 }
 
-fn def(id: u64, base: acp_txn::ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
+fn def(id: u64, base: folder_core::ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
     ProposalDef {
         id: ProposalId(id),
         base_view: base,
@@ -620,7 +620,7 @@ fn the_trusted_assembler_route_exists() {
 
     let mut forged = host.kernel.state().clone();
     forged.incarnation = first;
-    let assembled = acp_txn::kernel::Kernel::from_state(forged)
+    let assembled = folder_core::kernel::Kernel::from_state(forged)
         .expect("from_state is the trusted assembler: it adopts the state it is given");
     let capability = assembled.block_ref(block).expect("the block is live");
     assert_eq!(

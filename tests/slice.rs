@@ -4,14 +4,14 @@
 //! One file, one binary, no filesystem access. Every test names the behaviour it
 //! discriminates in the comment above it, so a red test points at one rule.
 
-use acp_txn::history::{Authored, History};
-use acp_txn::journal::Host;
-use acp_txn::kernel::{
+use folder_core::history::{Authored, History};
+use folder_core::journal::Host;
+use folder_core::kernel::{
     AcceptOutcome, Accounted, CommitError, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
     ProjectionError, ProposalDef, RangeError, Reconciliation, RefError, Rendered, State, ViewItem,
 };
-use acp_txn::rollout::{build, parse_rollout};
-use acp_txn::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
+use folder_core::rollout::{build, parse_rollout};
+use folder_core::{BlockId, GroupId, MsgId, ProposalId, Seq, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -52,7 +52,7 @@ fn def(id: u64, base: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> P
 }
 
 /// A range fold over the inclusive 0-based view span `start..=end`.
-fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
+fn range_op(view: &folder_core::kernel::View, start: usize, end: usize, summary: &str) -> Op {
     Op::FoldRange {
         range: FoldRange {
             start: view.msg_ref_at(start).expect("start ref").into(),
@@ -372,7 +372,7 @@ fn render_skips_an_omitted_message_but_keeps_its_reason() {
     let mut host = Host::bootstrap(h.clone()).unwrap();
     let dispositions = vec![
         Disposition::retain(MsgId(1)),
-        Disposition::omit(MsgId(2), acp_txn::kernel::OmitReason::PolicyBudget),
+        Disposition::omit(MsgId(2), folder_core::kernel::OmitReason::PolicyBudget),
         Disposition::retain(MsgId(3)),
         Disposition::retain(MsgId(4)),
     ];
@@ -382,7 +382,7 @@ fn render_skips_an_omitted_message_but_keeps_its_reason() {
     let out = host.kernel.render(&h).unwrap();
     assert_eq!(out.len(), 3);
     assert!(out.iter().all(|r| !matches!(r, Rendered::Message { msg, .. } if *msg == MsgId(2))));
-    assert_eq!(host.kernel.state().accounting[&MsgId(2)].omit, Some(acp_txn::kernel::OmitReason::PolicyBudget));
+    assert_eq!(host.kernel.state().accounting[&MsgId(2)].omit, Some(folder_core::kernel::OmitReason::PolicyBudget));
 }
 
 #[test]
@@ -557,7 +557,7 @@ fn render_refuses_a_history_from_a_later_epoch() {
     rewrite_message(&mut h, 2, "message 3, corrected");
     assert_eq!(
         host.kernel.render(&h).unwrap_err(),
-        ProjectionError::StaleEpoch { expected: acp_txn::Epoch(1), found: h.epoch() }
+        ProjectionError::StaleEpoch { expected: folder_core::Epoch(1), found: h.epoch() }
     );
 }
 

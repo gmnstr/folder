@@ -114,7 +114,7 @@ pub fn check(
 /// compiles only while the function stays unexported.
 ///
 /// ```compile_fail
-/// let _adopt = acp_txn::identity::adopt;
+/// let _adopt = folder_core::identity::adopt;
 /// ```
 fn adopt(kernel: Kernel, incarnation: Incarnation) -> Result<Kernel, RecoverError> {
     let mut state = kernel.state().clone();

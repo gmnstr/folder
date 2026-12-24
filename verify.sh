@@ -24,9 +24,9 @@
 #   VERIFY_REMOTE   ssh target of the Proxmox node   (default root@10.250.250.6)
 #   VERIFY_CT       LXC id to run inside              (default 104)
 #   VERIFY_SSH_KEY  identity file                     (default the vault key)
-#   VERIFY_OC2      path to the acp-oc2 checkout      (default ../acp-oc2)
+#   VERIFY_OC2      path to the folder-oc2 checkout      (default ../folder-oc2)
 #   CHECK_BUDGET_S  wall-clock bound per OC2 check    (default 900, floor 5)
-#   ACP_ALLOW_BUSY_HOST=1  run the OC2 checks although an acp-oc2d is already
+#   ACP_ALLOW_BUSY_HOST=1  run the OC2 checks although a folder-oc2d is already
 #                   alive: diagnostic only, never evidence
 #
 # What an OC2 check's status means, never a verdict: 124 the bound expired (a hang —
@@ -35,7 +35,7 @@
 # was killed with SIGKILL from outside this script, because GNU timeout's own expiry,
 # including its `-k` escalation, exits 124; any other status >= 128 the check died
 # from that signal; anything else the check's own failure. A daemon outside the
-# process group survives the bound, so the OC2 step probes for acp-oc2d before its
+# process group survives the bound, so the OC2 step probes for folder-oc2d before its
 # first check, after every check that passes, and again after its last: a daemon
 # already alive, one that a check left behind, a probe that cannot answer, or a
 # survivor fails the run (R54).
@@ -56,7 +56,7 @@ NAME="$(basename "$ROOT")"
 REMOTE="${VERIFY_REMOTE:-root@10.250.250.6}"
 CT="${VERIFY_CT:-104}"
 KEY="${VERIFY_SSH_KEY:-/mnt/vault/.private/ssh-keys/active/id_ed25519_proxmox}"
-OC2="${VERIFY_OC2:-$ROOT/../acp-oc2}"
+OC2="${VERIFY_OC2:-$ROOT/../folder-oc2}"
 OC2_NAME="$(basename "$OC2")"
 
 RUN_OC2=0
@@ -142,14 +142,14 @@ trap cleanup EXIT
 say "tree"
 HEAD_REV="$(git -C "$ROOT" rev-parse HEAD)"
 DIRTY_COUNT="$(git -C "$ROOT" status --porcelain | wc -l | tr -d ' ')"
-printf 'acp-rust  %s\n' "$HEAD_REV"
+printf 'folder      %s\n' "$HEAD_REV"
 OC2_REV=""
 OC2_DIRTY_COUNT=0
 if [ "$RUN_OC2" -eq 1 ]; then
-  [ -d "$OC2" ] || die "no acp-oc2 checkout at $OC2"
+  [ -d "$OC2" ] || die "no folder-oc2 checkout at $OC2"
   OC2_REV="$(git -C "$OC2" rev-parse HEAD)"
   OC2_DIRTY_COUNT="$(git -C "$OC2" status --porcelain | wc -l | tr -d ' ')"
-  printf 'acp-oc2   %s\n' "$OC2_REV"
+  printf 'folder-oc2  %s\n' "$OC2_REV"
 fi
 TOTAL_DIRTY=$((DIRTY_COUNT + OC2_DIRTY_COUNT))
 
@@ -160,10 +160,10 @@ if [ "$EVIDENCE" -eq 1 ]; then
   fi
   if [ "$OC2_DIRTY_COUNT" -gt 0 ]; then
     git -C "$OC2" status --porcelain >&2
-    die "evidence mode: acp-oc2 has $OC2_DIRTY_COUNT uncommitted path(s)"
+    die "evidence mode: folder-oc2 has $OC2_DIRTY_COUNT uncommitted path(s)"
   fi
   [ -z "${ACP_OC2_ALLOW_DIRTY:-}" ] || die "evidence mode refuses ACP_OC2_ALLOW_DIRTY"
-  ok "mode evidence: the run describes $HEAD_REV${OC2_REV:+ and acp-oc2 $OC2_REV}"
+  ok "mode evidence: the run describes $HEAD_REV${OC2_REV:+ and folder-oc2 $OC2_REV}"
 elif [ "$DIRTY_COUNT" -gt 0 ]; then
   printf 'mode      iteration: packed %s with %s uncommitted path(s)\n' "$HEAD_REV" "$DIRTY_COUNT"
   git -C "$ROOT" status --porcelain | sed 's/^/          /' | head -20
@@ -176,11 +176,11 @@ TOTAL_DIRTY=$((DIRTY_COUNT + OC2_DIRTY_COUNT))
 say "stage"
 tar -C "$(dirname "$ROOT")" -czf - --exclude=target "$NAME" \
   | ssh "${SSH_OPTS[@]}" "$REMOTE" "pct exec $CT -- mkdir -p $STAGE && pct exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
-  || die "cannot stage acp-rust"
+  || die "cannot stage folder"
 if [ "$RUN_OC2" -eq 1 ]; then
   tar -C "$(dirname "$OC2")" -czf - --exclude=target "$OC2_NAME" \
     | ssh "${SSH_OPTS[@]}" "$REMOTE" "pct exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
-    || die "cannot stage acp-oc2"
+    || die "cannot stage folder-oc2"
 fi
 ok "staged at $STAGE"
 
@@ -420,23 +420,23 @@ shift 3
 # Set when this run accepted a non-exclusive host, so the ending can say so; it
 # leaves the body as exit status 3, because the ending line is the parent's.
 host_dirty=0
-# `acp-oc2d` is the product's binary name in this workspace, so the probe is
+# `folder-oc2d` is the product's binary name in this workspace, so the probe is
 # name-exact on purpose: it asks about the one daemon a check here leaves behind.
 # A probe that cannot answer is a bound failure, never a pass — its silence is
 # trusted only when pgrep really said "no match" (status 1). Returns the pids on
 # one line, nothing when there are none, and 2 after explaining why on stderr.
 probe_daemons() {
   if ! command -v pgrep >/dev/null 2>&1; then
-    echo "FAIL bound: pgrep is not available on this host (status 127: command not found), so the acp-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
+    echo "FAIL bound: pgrep is not available on this host (status 127: command not found), so the folder-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
     return 2
   fi
-  found=$(pgrep -x acp-oc2d 2>/dev/null)
+  found=$(pgrep -x folder-oc2d 2>/dev/null)
   status=$?
   case "$status" in
     0) printf '%s\n' "$found" ;;
     1) : ;;
     *)
-      echo "FAIL bound: pgrep -x acp-oc2d exited $status instead of 0 (match) or 1 (no match), so the acp-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
+      echo "FAIL bound: pgrep -x folder-oc2d exited $status instead of 0 (match) or 1 (no match), so the folder-oc2d probe cannot answer; no check verdict from this run is a verdict" >&2
       return 2
       ;;
   esac
@@ -463,9 +463,9 @@ if [ -n "$alive" ]; then
   count_pids "$alive"
   if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
     host_dirty=1
-    echo "host-dirty: $count acp-oc2d process(es) were already alive before this run (pids: $pids) — ACP_ALLOW_BUSY_HOST=1, so this run is diagnostic, not evidence"
+    echo "host-dirty: $count folder-oc2d process(es) were already alive before this run (pids: $pids) — ACP_ALLOW_BUSY_HOST=1, so this run is diagnostic, not evidence"
   else
-    echo "FAIL bound: $count acp-oc2d process(es) are already alive before this run (pids: $pids): a check would observe a daemon this run did not start, so no check verdict from it is a verdict" >&2
+    echo "FAIL bound: $count folder-oc2d process(es) are already alive before this run (pids: $pids): a check would observe a daemon this run did not start, so no check verdict from it is a verdict" >&2
     exit 1
   fi
 fi
@@ -593,14 +593,14 @@ leftover_fail() {
   fi
   count_pids "$wait_pids"
   alive_for=$((watch + waited))
-  echo "note: $count acp-oc2d process(es) still alive ${alive_for}ms after the last check returned (pids: $pids) — a later run on this host is not evidence until they are gone"
+  echo "note: $count folder-oc2d process(es) still alive ${alive_for}ms after the last check returned (pids: $pids) — a later run on this host is not evidence until they are gone"
   # A run that already declared itself diagnostic has no evidence to withdraw, and
   # the survivor may be the daemon the operator accepted as pre-existing: the note
   # stays informative and the exit status is unchanged.
   if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
     return 0
   fi
-  echo "FAIL bound: $count acp-oc2d process(es) survived the checks (pids: $pids), still alive ${alive_for}ms after the last check returned: this run's verdicts are not evidence until the host is cleared" >&2
+  echo "FAIL bound: $count folder-oc2d process(es) survived the checks (pids: $pids), still alive ${alive_for}ms after the last check returned: this run's verdicts are not evidence until the host is cleared" >&2
   exit 1
 }
 for f in "$@"; do
@@ -628,7 +628,7 @@ for f in "$@"; do
         fi
         if [ -n "$wait_pids" ]; then
           count_pids "$wait_pids"
-          echo "FAIL bound: check $f left $count acp-oc2d process(es) alive (pids: $pids), still alive 2000ms after the check returned: the checks after it would observe a daemon this run did not start, so their verdicts are not evidence" >&2
+          echo "FAIL bound: check $f left $count folder-oc2d process(es) alive (pids: $pids), still alive 2000ms after the check returned: the checks after it would observe a daemon this run did not start, so their verdicts are not evidence" >&2
           exit 1
         fi
       fi
@@ -689,8 +689,8 @@ fi
 # ---------------------------------------------------------------- done
 ELAPSED=$(( $(date +%s) - START ))
 if [ "$TOTAL_DIRTY" -gt 0 ]; then
-  printf '\niteration: %d steps passed in %ds at acp-rust %s' "$STEP" "$ELAPSED" "$HEAD_REV"
-  if [ "$RUN_OC2" -eq 1 ]; then printf ' / acp-oc2 %s' "$OC2_REV"; fi
+  printf '\niteration: %d steps passed in %ds at folder %s' "$STEP" "$ELAPSED" "$HEAD_REV"
+  if [ "$RUN_OC2" -eq 1 ]; then printf ' / folder-oc2 %s' "$OC2_REV"; fi
   printf '\n'
   printf '%s uncommitted path(s) were packed: this result is not evidence for %s\n' \
     "$TOTAL_DIRTY" "$HEAD_REV" >&2
@@ -700,18 +700,18 @@ else
     # A non-exclusive host cannot produce evidence, whatever --evidence said: a
     # check may have observed a daemon this run did not start. The ending names the
     # run for what it is instead of making the promise --evidence makes.
-    printf '\ndiagnostic: %d steps passed in %ds at acp-rust %s' "$STEP" "$ELAPSED" "$HEAD_REV"
-    if [ "$RUN_OC2" -eq 1 ]; then printf ' / acp-oc2 %s' "$OC2_REV"; fi
+    printf '\ndiagnostic: %d steps passed in %ds at folder %s' "$STEP" "$ELAPSED" "$HEAD_REV"
+    if [ "$RUN_OC2" -eq 1 ]; then printf ' / folder-oc2 %s' "$OC2_REV"; fi
     printf ' (the host was not exclusive; this run is not evidence)\n'
   elif [ "$EVIDENCE" -eq 1 ]; then
-    printf '\nevidence: %d steps passed in %ds at acp-rust %s clean' "$STEP" "$ELAPSED" "$HEAD_REV"
-    if [ "$RUN_OC2" -eq 1 ]; then printf ' / acp-oc2 %s clean' "$OC2_REV"; fi
+    printf '\nevidence: %d steps passed in %ds at folder %s clean' "$STEP" "$ELAPSED" "$HEAD_REV"
+    if [ "$RUN_OC2" -eq 1 ]; then printf ' / folder-oc2 %s clean' "$OC2_REV"; fi
     printf '\n'
   else
     # A clean tree run without --evidence is still not a statement about the
     # commit: only --evidence promises that, so this line must not use the word.
-    printf '\nclean: %d steps passed in %ds at acp-rust %s, no uncommitted path(s)' "$STEP" "$ELAPSED" "$HEAD_REV"
-    if [ "$RUN_OC2" -eq 1 ]; then printf ' / acp-oc2 %s' "$OC2_REV"; fi
+    printf '\nclean: %d steps passed in %ds at folder %s, no uncommitted path(s)' "$STEP" "$ELAPSED" "$HEAD_REV"
+    if [ "$RUN_OC2" -eq 1 ]; then printf ' / folder-oc2 %s' "$OC2_REV"; fi
     printf '\n'
     printf 'run ./verify.sh --evidence to state this result as evidence\n' >&2
   fi

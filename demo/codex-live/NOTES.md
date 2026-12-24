@@ -9,7 +9,7 @@ codex exec (vendor 0.165.0-alpha.1.2)
    ▼
 proxy:18001  (Bun)  ── splits input into policy (developer/system) + conversation
    │                     │
-   │                     └─ NDJSON ─► acp-project (Rust, acp_txn) ─┐
+   │                     └─ NDJSON ─► acp-project (Rust, folder_core) ─┐
    │                          ◄── projection + stats               │  History + Host
    │  rewritten input = policy items in place + projected convo    │  (one process, whole run)
    ▼
@@ -40,7 +40,7 @@ each of the two big functions was split into named steps of one job each — `ma
 paths in `failProjection`, `mismatchProjection` and `unsupportedBody`. No behaviour changed; the
 re-run numbers below are the pre-split ones, and the counts that moved since are the ones this
 change touched. The kernel itself is
-consumed as a path dependency (`vendor/acp-kernel`, a copy of `acp-rust` @ `e09f53d`) and was
+consumed as a path dependency (`vendor/acp-kernel`, a copy of `folder` @ `e09f53d`) and was
 not modified.
 
 ## Run

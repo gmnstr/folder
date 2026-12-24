@@ -14,20 +14,20 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use acp_txn::history::History;
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::journal::{DurabilityError, Host, Kind, Log, RecoverError};
-use acp_txn::kernel::{
+use folder_core::history::History;
+use folder_core::identity::RecoveryPoint;
+use folder_core::journal::{DurabilityError, Host, Kind, Log, RecoverError};
+use folder_core::kernel::{
     AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
     ProjectionError, ProposalDef, Reconciliation, Retirement, State, MAX_RETAINED_VIEWS,
 };
-use acp_txn::store::crc::{crc32, crc32_pair};
-use acp_txn::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
-use acp_txn::store::{
+use folder_core::store::crc::{crc32, crc32_pair};
+use folder_core::store::frame::{FRAME_MAGIC, KIND_COMMIT, KIND_PAYLOAD};
+use folder_core::store::{
     encode_state, DurableError, DurableHost, FaultPoint, FloorError, FloorFile, FrameDefect, Journal,
     OpenError, StoreError, TailKind, FLOOR_LEN, FORMAT_MAJOR, FORMAT_MINOR, FRAME_HEADER_LEN, PREAMBLE_LEN,
 };
-use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId, ViewId};
+use folder_core::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -92,7 +92,7 @@ fn cover_with(h: &History, covered: &[MsgId]) -> Vec<Disposition> {
         .collect()
 }
 
-fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
+fn range_op(view: &folder_core::kernel::View, start: usize, end: usize, summary: &str) -> Op {
     Op::FoldRange {
         range: FoldRange {
             start: view.msg_ref_at(start).expect("start ref").into(),
@@ -138,7 +138,7 @@ fn durable_exclusion_survives_recovery_and_compaction() {
     drop(host);
     let mut recovered = open(&path, &h, 2).unwrap();
     assert!(recovered.kernel.state().excluded.contains(&excluded));
-    assert!(!recovered.kernel.render(&h).unwrap().iter().any(|item| matches!(item, acp_txn::kernel::Rendered::Message { msg, .. } if *msg == excluded)));
+    assert!(!recovered.kernel.render(&h).unwrap().iter().any(|item| matches!(item, folder_core::kernel::Rendered::Message { msg, .. } if *msg == excluded)));
     let view = recovered.kernel.issue_view(&h).unwrap();
     let dispositions = h.items().iter().map(|m| Disposition::retain(m.id)).collect();
     let unsafe_candidate = recovered.kernel.prepare(&h, def(2, view, vec![], dispositions)).unwrap();

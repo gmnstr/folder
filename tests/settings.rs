@@ -6,10 +6,10 @@
 //!
 //! One file, one binary, no filesystem access.
 
-use acp_txn::budget;
-use acp_txn::selection::SelectionPolicy;
-use acp_txn::settings::{growth, Ratio, Settings, TierThresholds};
-use acp_txn::tiers;
+use folder_core::budget;
+use folder_core::selection::SelectionPolicy;
+use folder_core::settings::{growth, Ratio, Settings, TierThresholds};
+use folder_core::tiers;
 
 /// A policy as an adapter would build one: every field named, nothing defaulted, and
 /// synthetic numbers that belong to this test rather than to any host.

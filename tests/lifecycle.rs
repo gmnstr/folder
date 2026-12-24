@@ -7,15 +7,15 @@
 //! that sequential independent folds keep earlier coverage, and that a recovered
 //! host cannot hand a dead instruction back to a live model.
 
-use acp_txn::history::History;
-use acp_txn::identity::{recover, RecoveryPoint};
-use acp_txn::journal::{Host, RecoverError};
-use acp_txn::kernel::{
+use folder_core::history::History;
+use folder_core::identity::{recover, RecoveryPoint};
+use folder_core::journal::{Host, RecoverError};
+use folder_core::kernel::{
     AcceptOutcome, Block, BlockStatus, Defect, Disposition, Fault, FoldRange, OmitReason, Op, ProposalDef, RangeError,
     ProjectionError, RefError, Rendered, Retirement, View,
 };
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::{BlockId, Incarnation, MsgId, ProposalId, RollbackSeq, Seq, StoreId, ViewId};
+use folder_core::retrieval::{self, Depth};
+use folder_core::{BlockId, Incarnation, MsgId, ProposalId, RollbackSeq, Seq, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -198,23 +198,23 @@ fn exclusion_recovery_refuses_missing_or_unsafe_ledger() {
     let dispositions = vec![Disposition::omit(excluded, OmitReason::PolicyBudget), Disposition::retain(h.items()[1].id)];
     let candidate = host.kernel.prepare(&h, def(1, view, vec![Op::Exclude { message }], dispositions)).unwrap();
     host.kernel.accept(&h, &candidate).unwrap();
-    let bytes = acp_txn::store::encode_state(host.kernel.state());
+    let bytes = folder_core::store::encode_state(host.kernel.state());
     for cut in 0..bytes.len() {
-        assert!(acp_txn::store::decode_state(&bytes[..cut]).is_err(), "truncated exclusion state decoded at {cut}");
+        assert!(folder_core::store::decode_state(&bytes[..cut]).is_err(), "truncated exclusion state decoded at {cut}");
     }
-    let decoded = acp_txn::store::decode_state(&bytes).unwrap();
+    let decoded = folder_core::store::decode_state(&bytes).unwrap();
     assert_eq!(decoded, *host.kernel.state());
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert!(matches!(acp_txn::store::decode_state(&trailing), Err(acp_txn::store::CodecError::TrailingBytes { .. })));
-    assert!(acp_txn::kernel::Kernel::from_state(decoded.clone()).is_ok());
+    assert!(matches!(folder_core::store::decode_state(&trailing), Err(folder_core::store::CodecError::TrailingBytes { .. })));
+    assert!(folder_core::kernel::Kernel::from_state(decoded.clone()).is_ok());
     let mut missing = decoded.clone();
     missing.excluded.clear();
-    assert_eq!(acp_txn::store::decode_state(&acp_txn::store::encode_state(&missing)), Err(acp_txn::store::CodecError::ExclusionLedgerMismatch));
-    assert!(matches!(acp_txn::kernel::Kernel::from_state(missing), Err(Fault::Defect(Defect::ExclusionLedgerMismatch))));
+    assert_eq!(folder_core::store::decode_state(&folder_core::store::encode_state(&missing)), Err(folder_core::store::CodecError::ExclusionLedgerMismatch));
+    assert!(matches!(folder_core::kernel::Kernel::from_state(missing), Err(Fault::Defect(Defect::ExclusionLedgerMismatch))));
     let mut unsafe_state = decoded;
-    unsafe_state.accounting.insert(excluded, acp_txn::kernel::Accounted { retain: true, cover: None, omit: None });
-    assert!(matches!(acp_txn::kernel::Kernel::from_state(unsafe_state), Err(Fault::Projection(ProjectionError::ExcludedMessage(id))) if id == excluded));
+    unsafe_state.accounting.insert(excluded, folder_core::kernel::Accounted { retain: true, cover: None, omit: None });
+    assert!(matches!(folder_core::kernel::Kernel::from_state(unsafe_state), Err(Fault::Projection(ProjectionError::ExcludedMessage(id))) if id == excluded));
 }
 
 #[test]
@@ -228,15 +228,15 @@ fn exclusion_survives_rewrite_and_removal_of_the_identity() {
     let candidate = host.kernel.prepare(&h, def(1, view, vec![Op::Exclude { message }], dispositions)).unwrap();
     host.kernel.accept(&h, &candidate).unwrap();
     h.rewrite(&h.carry_all()).unwrap();
-    assert!(matches!(host.kernel.reconcile(&h), acp_txn::kernel::Reconciliation::Reconciled { .. }));
+    assert!(matches!(host.kernel.reconcile(&h), folder_core::kernel::Reconciliation::Reconciled { .. }));
     assert!(host.kernel.state().excluded.contains(&excluded));
     assert!(!text(&host, &h).contains("message 1"));
     let mut authored = h.carry_all();
     authored.remove(0);
     h.rewrite(&authored).unwrap();
-    assert!(matches!(host.kernel.reconcile(&h), acp_txn::kernel::Reconciliation::Reconciled { .. }));
+    assert!(matches!(host.kernel.reconcile(&h), folder_core::kernel::Reconciliation::Reconciled { .. }));
     assert!(host.kernel.state().excluded.contains(&excluded));
-    assert!(acp_txn::kernel::Kernel::from_state(host.kernel.state().clone()).is_ok());
+    assert!(folder_core::kernel::Kernel::from_state(host.kernel.state().clone()).is_ok());
 }
 
 #[test]
@@ -942,7 +942,7 @@ fn recovery_without_a_floor_fences_identity_only() {
     commit_durable(&mut host, &h, 2, 2, 3, "the closing pair");
     let point = RecoveryPoint::fencing_only(StoreId::new(7));
     let recovered = recover(point, h.clone(), old_log, Incarnation::new(12)).expect("fencing-only recovery");
-    assert_eq!(recovered.kernel.state().commit_rev, acp_txn::CommitRev(1), "the older accepted state");
+    assert_eq!(recovered.kernel.state().commit_rev, folder_core::CommitRev(1), "the older accepted state");
     assert!(!recovered.kernel.state().blocks.is_empty(), "the older accepted state is intact");
 }
 
@@ -981,7 +981,7 @@ fn unfolding_stands_every_message_again_in_the_next_render_view() {
     unfold(&mut host, &h, 2, block).expect("unfold");
     let view = host.kernel.issue_render_view(&h).expect("still legal");
     assert_eq!(view.slots.len(), 3, "unfolding stands every message again");
-    assert_eq!(view.slots.iter().filter(|s| matches!(s, acp_txn::kernel::RenderSlot::Summary { .. })).count(), 0);
+    assert_eq!(view.slots.iter().filter(|s| matches!(s, folder_core::kernel::RenderSlot::Summary { .. })).count(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,7 +1016,7 @@ fn a_durable_lifecycle_survives_a_crash_between_restore_and_refold() {
 
     let shown = host.kernel.issue_render_view(&h).unwrap();
     let summary_before = match &shown.slots[0] {
-        acp_txn::kernel::RenderSlot::Summary { summary, .. } => summary.clone(),
+        folder_core::kernel::RenderSlot::Summary { summary, .. } => summary.clone(),
         other => panic!("slot 0 is the summary, got {other:?}"),
     };
     let anchor_before = host.kernel.block_ref(block).expect("live ref").anchor;
@@ -1029,7 +1029,7 @@ fn a_durable_lifecycle_survives_a_crash_between_restore_and_refold() {
     assert_eq!(after.slots.len(), shown.slots.len(), "same slots");
     assert_eq!(after.slot_label(0), shown.slot_label(0), "same presentation label");
     let summary_after = match &after.slots[0] {
-        acp_txn::kernel::RenderSlot::Summary { summary, .. } => summary.clone(),
+        folder_core::kernel::RenderSlot::Summary { summary, .. } => summary.clone(),
         other => panic!("slot 0 is still the summary, got {other:?}"),
     };
     assert_eq!(summary_after, summary_before, "the refolded summary is what survived");
@@ -1078,7 +1078,7 @@ fn a_rollup_may_consume_blocks_without_new_material() {
         AcceptOutcome::Committed { blocks, .. } => blocks[0],
         other => panic!("expected a commit, got {other:?}"),
     };
-    assert_eq!(block_of(&host, inner).status, acp_txn::kernel::BlockStatus::Retired(acp_txn::kernel::Retirement::Consumed(parent)));
+    assert_eq!(block_of(&host, inner).status, folder_core::kernel::BlockStatus::Retired(folder_core::kernel::Retirement::Consumed(parent)));
     assert_eq!(covers_of(&host, parent), vec![MsgId(1), MsgId(2)], "the child's covers moved up");
     assert_eq!(host.kernel.issue_render_view(&h).unwrap().slots.len(), 3, "one summary plus two messages");
     assert_eq!(host.kernel.state().blocks[&parent].tier, 2, "the rollup sits above its child");

@@ -1,13 +1,13 @@
 [package]
-name = "acp-transaction-prototype"
+name = "folder-core"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Minimal executable ACP transactional state-machine prototype (metadata only)"
+description = "Minimal executable folder transactional state-machine prototype (metadata only)"
 
 [lib]
-name = "acp_txn"
+name = "folder_core"
 path = "src/lib.rs"
 
 [[test]]

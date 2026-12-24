@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "acp-transaction-prototype"
+name = "folder-core"
 version = "0.1.0"

@@ -19,11 +19,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 
-use acp_txn::history::History;
-use acp_txn::journal::Host;
-use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, MsgRef, Op, Prepared, ProposalDef, Rendered};
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::{BlockId, CommitRev, GroupId, MsgId, ProposalId, ViewId};
+use folder_core::history::History;
+use folder_core::journal::Host;
+use folder_core::kernel::{AcceptOutcome, Disposition, FoldRange, MsgRef, Op, Prepared, ProposalDef, Rendered};
+use folder_core::retrieval::{self, Depth};
+use folder_core::{BlockId, CommitRev, GroupId, MsgId, ProposalId, ViewId};
 use serde_json::{json, Value};
 
 /// One history item. A message item is `role` + `text`; a non-message wire item
@@ -662,7 +662,7 @@ impl Svc {
 
 /// A projected block is what the caller will see in place of the folded span;
 /// the summary carries its block id and the messages it covers.
-fn render_summary(block: BlockId, summary: &str, covers: &[MsgId], first_seq: acp_txn::Seq) -> Value {
+fn render_summary(block: BlockId, summary: &str, covers: &[MsgId], first_seq: folder_core::Seq) -> Value {
     json!({
         "role": "user",
         "text": format!("[acp projected summary block {}] {}", block.0, summary),

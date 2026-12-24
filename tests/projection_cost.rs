@@ -22,9 +22,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use acp_txn::history::History;
-use acp_txn::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef};
-use acp_txn::ProposalId;
+use folder_core::history::History;
+use folder_core::kernel::{Disposition, FoldRange, Kernel, Op, ProposalDef};
+use folder_core::ProposalId;
 
 struct Counting;
 

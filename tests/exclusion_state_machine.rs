@@ -37,13 +37,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use acp_txn::history::{Authored, History};
-use acp_txn::journal::Host;
-use acp_txn::kernel::{
+use folder_core::history::{Authored, History};
+use folder_core::journal::Host;
+use folder_core::kernel::{
     AcceptOutcome, Accounted, BlockStatus, Disposition, FoldRange, FrontierPart, OmitReason, Op,
     ProposalDef, Reconciliation, Rendered, Retirement,
 };
-use acp_txn::{BlockId, MsgId, ProposalId};
+use folder_core::{BlockId, MsgId, ProposalId};
 
 struct Rng(u64);
 impl Rng {
@@ -302,7 +302,7 @@ impl Sm {
         self.ids().into_iter().map(|m| set.get(&m).cloned().unwrap_or(Disposition::carry(m))).collect()
     }
 
-    fn ref_at(&mut self, index: usize) -> Option<acp_txn::kernel::MsgRef> {
+    fn ref_at(&mut self, index: usize) -> Option<folder_core::kernel::MsgRef> {
         let view = self.host.kernel.issue_view(&self.h).ok()?;
         self.host.kernel.view(view)?.msg_ref_at(index)
     }

@@ -1,6 +1,6 @@
 //! One proposal, several block-producing ops.
 //!
-//! The batched-checkpoint design (ACP-OC2 `span_target_tokens`) asks the kernel to
+//! The batched-checkpoint design (folder-oc2 `span_target_tokens`) asks the kernel to
 //! accept N `FoldRange` ops in a single proposal, each op standing for its own
 //! contiguous span of messages. This file pins what the kernel already promises
 //! about that shape and what it refuses, and it injects durable failures around
@@ -54,16 +54,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use acp_txn::history::History;
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::journal::Host;
-use acp_txn::kernel::{
+use folder_core::history::History;
+use folder_core::identity::RecoveryPoint;
+use folder_core::journal::Host;
+use folder_core::kernel::{
     AcceptOutcome, Disposition, Fault, FoldRange, Op, ProposalDef, RangeError, Rendered, State, View,
 };
-use acp_txn::store::{
+use folder_core::store::{
     DurableError, DurableHost, FaultPoint, FloorError, FloorFile, Journal, OpenError, StoreError,
 };
-use acp_txn::{BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId};
+use folder_core::{BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -81,7 +81,7 @@ fn hist(n: usize) -> History {
     h
 }
 
-fn def(id: u64, base: acp_txn::ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
+fn def(id: u64, base: folder_core::ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> ProposalDef {
     ProposalDef { id: ProposalId(id), base_view: base, ops, dispositions }
 }
 
@@ -314,7 +314,7 @@ fn a_message_claimed_by_two_units_is_refused_and_nothing_is_recorded() {
 #[test]
 fn a_gap_between_units_is_permitted_and_each_block_keeps_its_own_rows() {
     // Discriminates: the kernel does not require a proposal's ranges to tile the
-    // history. Contiguity is the caller's rule (ACP-OC2 cuts a span into
+    // history. Contiguity is the caller's rule (folder-oc2 cuts a span into
     // consecutive units); the kernel only checks each op against its own span, so a
     // retained row between two units is legal and stays verbatim.
     let h = hist(5);

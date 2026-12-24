@@ -78,7 +78,7 @@ use crate::tiers;
 /// the rounding questions that a float threshold raises at the boundary.
 ///
 /// ```
-/// # use acp_txn::settings::Ratio;
+/// # use folder_core::settings::Ratio;
 /// assert_eq!(Ratio::new(40, 100), Ratio::new(2, 5));
 /// assert!(Ratio::new(2, 5).at_least(8_000, 20_000));
 /// assert!(!Ratio::new(2, 5).at_least(7_999, 20_000));

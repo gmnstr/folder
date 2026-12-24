@@ -27,13 +27,13 @@
 
 use std::collections::BTreeMap;
 
-use acp_txn::history::History;
-use acp_txn::journal::{Host, HostError};
-use acp_txn::kernel::{
+use folder_core::history::History;
+use folder_core::journal::{Host, HostError};
+use folder_core::kernel::{
     AcceptOutcome, BlockStatus, Defect, Disposition, Fault, FrontierPart, MsgRef, OmitReason, Op,
     ProjectionError, ProposalDef, Reconciliation, Rendered, Retirement,
 };
-use acp_txn::{BlockId, MsgId, ProposalId, Seq, ViewId};
+use folder_core::{BlockId, MsgId, ProposalId, Seq, ViewId};
 
 // ---------------------------------------------------------------------------
 // fixture
@@ -67,7 +67,7 @@ impl Fx {
         self.host.kernel.view(view).expect("live view").msg_ref_at(index).expect("ref")
     }
 
-    fn block(&self, id: BlockId) -> acp_txn::kernel::Block {
+    fn block(&self, id: BlockId) -> folder_core::kernel::Block {
         self.host.kernel.state().blocks.get(&id).expect("block").clone()
     }
 
@@ -175,7 +175,7 @@ impl Fx {
         self.h = self.host.history.clone();
     }
 
-    fn block_ref(&self, id: BlockId) -> acp_txn::kernel::BlockRef {
+    fn block_ref(&self, id: BlockId) -> folder_core::kernel::BlockRef {
         self.host.kernel.block_ref(id).expect("live block")
     }
 

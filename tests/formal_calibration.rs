@@ -11,13 +11,13 @@
 //!
 //! Message n in AcpFormal is `message n+1` here.
 
-use acp_txn::history::History;
-use acp_txn::journal::Host;
-use acp_txn::kernel::{OmitReason, 
+use folder_core::history::History;
+use folder_core::journal::Host;
+use folder_core::kernel::{OmitReason, 
     AcceptOutcome, Block, Disposition, Fault, FoldRange, Op, ProposalDef,
     Rendered, View,
 };
-use acp_txn::{BlockId, MsgId, ProposalId, ViewId};
+use folder_core::{BlockId, MsgId, ProposalId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers

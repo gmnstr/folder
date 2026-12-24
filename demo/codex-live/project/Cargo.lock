@@ -6,12 +6,12 @@ version = 4
 name = "acp-project"
 version = "0.1.0"
 dependencies = [
- "acp-transaction-prototype",
+ "folder-core",
  "serde_json",
 ]
 
 [[package]]
-name = "acp-transaction-prototype"
+name = "folder-core"
 version = "0.1.0"
 
 [[package]]

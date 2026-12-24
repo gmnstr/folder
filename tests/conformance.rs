@@ -3,15 +3,15 @@
 //! One file, one binary, no filesystem access: everything runs in memory, so the
 //! compiled test binary can be executed directly by a reviewer without cargo.
 
-use acp_txn::history::{Authored, GroupError, History};
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::journal::{DurabilityError, Host, HostError, Kind, Log, RecoverError};
-use acp_txn::kernel::{
+use folder_core::history::{Authored, GroupError, History};
+use folder_core::identity::RecoveryPoint;
+use folder_core::journal::{DurabilityError, Host, HostError, Kind, Log, RecoverError};
+use folder_core::kernel::{
     AcceptOutcome, BindError, Binding, Defect, Disposition, Fault, FoldRange, Kernel, OmitReason, Op, Prepared,
     Accounted, BlockStatus, ProjectionError, ProposalDef, RefError, ReconcileReject, Reconciliation, Rendered,
     Retirement, State, View, ViewError,
 };
-use acp_txn::{BlockId, CommitRev, Epoch, GroupId, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId};
+use folder_core::{BlockId, CommitRev, Epoch, GroupId, Incarnation, KernelRev, MsgId, ProposalId, Seq, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
 // helpers

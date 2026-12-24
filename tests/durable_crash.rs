@@ -15,12 +15,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use acp_txn::history::History;
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::journal::Host;
-use acp_txn::kernel::{Disposition, FoldRange, Op, ProposalDef, State};
-use acp_txn::store::{DurableHost, OpenError};
-use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId, ViewId};
+use folder_core::history::History;
+use folder_core::identity::RecoveryPoint;
+use folder_core::journal::Host;
+use folder_core::kernel::{Disposition, FoldRange, Op, ProposalDef, State};
+use folder_core::store::{DurableHost, OpenError};
+use folder_core::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
 const CHILD_DIR: &str = "ACP_DURABLE_CRASH_CHILD";
 const CHILD_AFTER: &str = "ACP_DURABLE_CRASH_AFTER";
@@ -52,7 +52,7 @@ fn cover_with(h: &History, covered: &[MsgId]) -> Vec<Disposition> {
         .collect()
 }
 
-fn range_op(view: &acp_txn::kernel::View, start: usize, end: usize, summary: &str) -> Op {
+fn range_op(view: &folder_core::kernel::View, start: usize, end: usize, summary: &str) -> Op {
     Op::FoldRange {
         range: FoldRange {
             start: view.msg_ref_at(start).expect("start ref").into(),
@@ -86,7 +86,7 @@ fn replay_step(host: &mut Host, h: &History, step: usize) -> BlockId {
     let prepared =
         host.kernel.prepare(h, def(step as u64 + 1, view, vec![op], cover_with(h, &covered))).expect("prepared");
     match host.accept(&prepared).expect("in-memory accept").0 {
-        acp_txn::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        folder_core::kernel::AcceptOutcome::Committed { blocks, .. } => blocks[0],
         other => panic!("expected a commit, got {other:?}"),
     }
 }

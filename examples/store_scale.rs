@@ -30,11 +30,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use acp_txn::history::History;
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Op, Prepared, ProposalDef};
-use acp_txn::store::{encode_state, DurableHost, Journal};
-use acp_txn::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId, ViewId};
+use folder_core::history::History;
+use folder_core::identity::RecoveryPoint;
+use folder_core::kernel::{AcceptOutcome, Disposition, FoldRange, Op, Prepared, ProposalDef};
+use folder_core::store::{encode_state, DurableHost, Journal};
+use folder_core::{BlockId, CommitRev, Incarnation, MsgId, ProposalId, StoreId, ViewId};
 
 // ---------------------------------------------------------------------------
 // allocation accounting

@@ -16,11 +16,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use acp_txn::history::History;
-use acp_txn::kernel::Kernel;
-use acp_txn::store::frame::{FRAME_MAGIC, KIND_PAYLOAD};
-use acp_txn::store::{Journal, FRAME_HEADER_LEN};
-use acp_txn::{Incarnation, StoreId};
+use folder_core::history::History;
+use folder_core::kernel::Kernel;
+use folder_core::store::frame::{FRAME_MAGIC, KIND_PAYLOAD};
+use folder_core::store::{Journal, FRAME_HEADER_LEN};
+use folder_core::{Incarnation, StoreId};
 
 // ---------------------------------------------------------------------------
 // counting allocator
@@ -93,7 +93,7 @@ impl Drop for Scratch {
     }
 }
 
-fn state(messages: usize) -> acp_txn::kernel::State {
+fn state(messages: usize) -> folder_core::kernel::State {
     let mut history = History::new();
     for index in 0..messages {
         history.append(format!("message {}", index + 1));
@@ -116,7 +116,7 @@ fn damage(path: &Path, body_len: usize) {
     prefix.copy_from_slice(&header[..FRAME_HEADER_LEN - 4]);
     let body = vec![0xA5u8; body_len];
     assert_ne!(
-        acp_txn::store::crc::crc32_pair(&prefix, &body),
+        folder_core::store::crc::crc32_pair(&prefix, &body),
         0,
         "a zeroed checksum field must mismatch this header/body pair"
     );

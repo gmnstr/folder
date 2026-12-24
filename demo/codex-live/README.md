@@ -3,7 +3,7 @@
 A real `codex exec` session whose model-visible conversation is produced by the kernel in
 this repository. Codex runs unmodified (vendor build `codex-cli 0.165.0-alpha.1.2`,
 `wire_api = "responses"`); nothing in Codex is patched, and the vendor ACP hook
-(`[acp] enabled`) is switched **off** — the projection here comes from `acp_txn`, not from
+(`[acp] enabled`) is switched **off** — the projection here comes from `folder_core`, not from
 the TypeScript kernel.
 
 This is an integration demonstration, not part of the kernel crate and not a supported
@@ -12,7 +12,7 @@ product. The kernel stays a library; everything below is a shim around it.
 ## The three processes
 
 ```
-codex exec ──POST /v1/responses──▶ proxy (Bun) ──NDJSON──▶ acp-project (Rust, acp_txn)
+codex exec ──POST /v1/responses──▶ proxy (Bun) ──NDJSON──▶ acp-project (Rust, folder_core)
                                       │                          │
                                       └──── projected body ──────┘
                                       │

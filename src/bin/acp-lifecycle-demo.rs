@@ -8,14 +8,14 @@
 //!
 //! Run with `cargo run --bin acp-lifecycle-demo`.
 
-use acp_txn::budget::{estimate_tokens, headroom, view_tokens, CharsPerToken};
-use acp_txn::history::History;
-use acp_txn::journal::Host;
-use acp_txn::kernel::{AcceptOutcome, Disposition, FoldRange, Op, ProposalDef, RenderSlot, RenderView};
-use acp_txn::policy::next_fold;
-use acp_txn::retrieval::{self, Depth};
-use acp_txn::tiers;
-use acp_txn::{BlockId, Incarnation, MsgId, ProposalId, StoreId};
+use folder_core::budget::{estimate_tokens, headroom, view_tokens, CharsPerToken};
+use folder_core::history::History;
+use folder_core::journal::Host;
+use folder_core::kernel::{AcceptOutcome, Disposition, FoldRange, Op, ProposalDef, RenderSlot, RenderView};
+use folder_core::policy::next_fold;
+use folder_core::retrieval::{self, Depth};
+use folder_core::tiers;
+use folder_core::{BlockId, Incarnation, MsgId, ProposalId, StoreId};
 
 /// A transcript line, so the demo reads as a sequence of state changes.
 fn heading(step: &str) {

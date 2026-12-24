@@ -35,7 +35,7 @@ erosion_limit = 0.50
 rule = "dependency-surface-growth"
 path = "demo/codex-live/project/Cargo.toml"
 line = 14
-reason = "acp-txn is this workspace's own kernel crate, consumed as a path dependency (path = \"../../..\") so the demo drives the real kernel and not a copy. A demo of the kernel that did not depend on the kernel would demonstrate nothing."
+reason = "folder-core is this workspace's own kernel crate, consumed as a path dependency (path = \"../../..\") so the demo drives the real kernel and not a copy. A demo of the kernel that did not depend on the kernel would demonstrate nothing."
 
 [[suppressions]]
 rule = "dependency-surface-growth"
