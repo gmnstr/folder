@@ -47,8 +47,9 @@
 # refuses a dirty tree instead, so a green `evidence:` line always means the
 # commit was tested.
 #
-# `ACP_OC2_ALLOW_DIRTY=1` is forwarded to the OC2 build, which otherwise
+# `FOLDER_OC2_ALLOW_DIRTY=1` is forwarded to the OC2 build, which otherwise
 # refuses a sibling checkout with tracked modifications; --evidence rejects it.
+# Its former name, ACP_OC2_ALLOW_DIRTY, is still honoured and treated the same.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -112,8 +113,10 @@ in_ct() {
   # a stray value cannot arrive there as syntax. `1` is also the only value either
   # body honours, so nothing a body could act on is lost.
   flags=
-  if [ "${ACP_OC2_ALLOW_DIRTY:-}" = 1 ]; then
-    flags="$flags ACP_OC2_ALLOW_DIRTY=1"
+  # Both spellings go across: a folder-oc2 checkout from before the rename reads
+  # only the former one.
+  if [ "${FOLDER_OC2_ALLOW_DIRTY:-${ACP_OC2_ALLOW_DIRTY:-}}" = 1 ]; then
+    flags="$flags FOLDER_OC2_ALLOW_DIRTY=1 ACP_OC2_ALLOW_DIRTY=1"
   fi
   if [ "${ACP_ALLOW_BUSY_HOST:-}" = 1 ]; then
     flags="$flags ACP_ALLOW_BUSY_HOST=1"
@@ -162,7 +165,7 @@ if [ "$EVIDENCE" -eq 1 ]; then
     git -C "$OC2" status --porcelain >&2
     die "evidence mode: folder-oc2 has $OC2_DIRTY_COUNT uncommitted path(s)"
   fi
-  [ -z "${ACP_OC2_ALLOW_DIRTY:-}" ] || die "evidence mode refuses ACP_OC2_ALLOW_DIRTY"
+  [ -z "${FOLDER_OC2_ALLOW_DIRTY:-}${ACP_OC2_ALLOW_DIRTY:-}" ] || die "evidence mode refuses FOLDER_OC2_ALLOW_DIRTY (and its former name ACP_OC2_ALLOW_DIRTY)"
   ok "mode evidence: the run describes $HEAD_REV${OC2_REV:+ and folder-oc2 $OC2_REV}"
 elif [ "$DIRTY_COUNT" -gt 0 ]; then
   printf 'mode      iteration: packed %s with %s uncommitted path(s)\n' "$HEAD_REV" "$DIRTY_COUNT"
