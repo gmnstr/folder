@@ -238,6 +238,32 @@ fn group_extended_by_an_append_is_refused() {
 }
 
 #[test]
+fn a_source_in_another_group_is_refused() {
+    // Discriminates: the kernel has accepted nothing yet, so it binds either history. The same
+    // messages without their group, or in another one, are not the material that was planned.
+    let planned = hist_with_pair(8);
+    let mut k = kernel_for(&History::new());
+    let (_, detached) = plan_span(&mut k, &planned, 4);
+    let mut other = History::new();
+    other.append("message 1".to_string());
+    other.append("message 2".to_string());
+    other
+        .append_grouped(vec![("message 3".to_string(), Some(GroupId(2))), ("message 4".to_string(), Some(GroupId(2)))])
+        .expect("group");
+    for i in 5..=8 {
+        other.append(format!("message {i}"));
+    }
+    for (history, found) in [(hist(8), None), (other, Some(GroupId(2)))] {
+        let mut k = k.clone();
+        let view = base_view(&mut k, &history);
+        assert_eq!(
+            detached.reestablish(&k, &history, ProposalId(2), view, "summary").err(),
+            Some(ReestablishError::GroupChanged { msg: MsgId(3), planned: Some(GroupId(1)), found })
+        );
+    }
+}
+
+#[test]
 fn source_covered_by_another_fold_meanwhile_is_refused() {
     // Discriminates: a source another commit covered since the plan is refused by
     // name, and the refused re-establishment changes nothing.

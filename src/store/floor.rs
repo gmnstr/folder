@@ -467,7 +467,7 @@ mod tests {
     /// The environment variable that turns the re-invoked binary into the second
     /// writer. The child is this same test binary, so the case involves two real
     /// processes and no mock.
-    const SECOND_WRITER: &str = "ACP_SECOND_WRITER_FLOOR";
+    const SECOND_WRITER: &str = "FOLDER_SECOND_WRITER_FLOOR";
 
     #[test]
     fn a_second_process_is_refused_the_floor_lock() {

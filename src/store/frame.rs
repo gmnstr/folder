@@ -684,7 +684,7 @@ mod tests {
 }
 
 /// Prototype switch: write payloads in the interned-string body
-/// (`ACP_TXN_PAYLOAD_V3`). Tests can override it per thread, so a suite run with the
+/// (`FOLDER_TXN_PAYLOAD_V3`). Tests can override it per thread, so a suite run with the
 /// variable set still checks the default encodings and the V3 path explicitly.
 fn v3_enabled() -> bool {
     #[cfg(test)]
@@ -693,7 +693,7 @@ fn v3_enabled() -> bool {
     }
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ACP_TXN_PAYLOAD_V3").is_some())
+    *ON.get_or_init(|| std::env::var_os("FOLDER_TXN_PAYLOAD_V3").is_some())
 }
 
 #[cfg(test)]

@@ -158,6 +158,8 @@ pub enum ReestablishError {
     SourceExcluded(MsgId),
     /// A source's accepted disposition changed: it was covered, pinned or omitted.
     SourceDispositionChanged { msg: MsgId, planned: Accounted, found: Accounted },
+    /// A source message is in another group than when the fold was planned, or in none.
+    GroupChanged { msg: MsgId, planned: Option<GroupId>, found: Option<GroupId> },
     /// A group the fold touches gained a member outside the range since the plan.
     GroupExtended { group: GroupId, msg: MsgId },
     /// A block the rollup consumes is no longer in the kernel.
@@ -204,6 +206,9 @@ impl fmt::Display for ReestablishError {
                 "message {} was accounted {:?} when planned and is accounted {:?} now",
                 msg.0, planned, found
             ),
+            ReestablishError::GroupChanged { msg, planned, found } => {
+                write!(f, "message {} was in group {:?} when planned and is in {:?} now", msg.0, planned, found)
+            }
             ReestablishError::GroupExtended { group, msg } => {
                 write!(f, "group {} was extended by message {} after the plan", group.0, msg.0)
             }
@@ -372,6 +377,13 @@ impl Detached {
             }
             if message.content != source.content {
                 return Err(ReestablishError::ContentChanged(source.id));
+            }
+            if message.group != source.group {
+                return Err(ReestablishError::GroupChanged {
+                    msg: source.id,
+                    planned: source.group,
+                    found: message.group,
+                });
             }
             if kernel.state().excluded.contains(&source.id) {
                 return Err(ReestablishError::SourceExcluded(source.id));

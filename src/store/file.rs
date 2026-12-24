@@ -1080,7 +1080,7 @@ mod tests {
     /// The environment variable that turns the re-invoked binary into the second
     /// writer. The child is this same test binary, so the case needs no helper crate
     /// and no mock: two processes, one journal, both live.
-    const SECOND_WRITER: &str = "ACP_SECOND_WRITER_JOURNAL";
+    const SECOND_WRITER: &str = "FOLDER_SECOND_WRITER_JOURNAL";
 
     #[test]
     fn a_second_process_is_refused_the_writer_lock() {
