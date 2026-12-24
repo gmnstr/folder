@@ -193,11 +193,13 @@ TOTAL_DIRTY=$((DIRTY_COUNT + OC2_DIRTY_COUNT))
 
 # ---------------------------------------------------------------- stage
 say "stage"
-tar -C "$(dirname "$ROOT")" -czf - --exclude=target "$NAME" \
+# COPYFILE_DISABLE: on macOS, tar otherwise adds a ._ companion for every file with an
+# extended attribute, and a check that lists a fixture directory reads those as fixtures.
+COPYFILE_DISABLE=1 tar -C "$(dirname "$ROOT")" -czf - --exclude=target "$NAME" \
   | ssh "${SSH_OPTS[@]}" "$REMOTE" "$LXC exec $CT -- mkdir -p $STAGE && $LXC exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
   || die "cannot stage folder"
 if [ "$RUN_OC2" -eq 1 ]; then
-  tar -C "$(dirname "$OC2")" -czf - --exclude=target "$OC2_NAME" \
+  COPYFILE_DISABLE=1 tar -C "$(dirname "$OC2")" -czf - --exclude=target "$OC2_NAME" \
     | ssh "${SSH_OPTS[@]}" "$REMOTE" "$LXC exec $CT -- tar -C $STAGE --no-same-owner -xzf -" \
     || die "cannot stage folder-oc2"
 fi
