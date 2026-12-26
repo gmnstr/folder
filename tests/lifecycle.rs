@@ -289,7 +289,7 @@ fn pinned_cover_and_omission_have_distinct_projection_membership() {
     let d = vec![Disposition::pinned_cover(ids[0], 0), Disposition::cover(ids[1], 0), Disposition::omit(ids[2], OmitReason::PolicyBudget)];
     let p = host.kernel.prepare(&h, def(1, view, vec![op], d)).unwrap();
     host.kernel.accept(&h, &p).unwrap();
-    assert_eq!(text(&host, &h), "message 1\npair");
+    assert_eq!(text(&host, &h), "pair\nmessage 1");
 }
 
 #[test]
@@ -972,7 +972,7 @@ fn a_render_view_freezes_what_the_model_saw_and_stays_citable() {
     let after = host.kernel.issue_render_view(&h).expect("render view");
     assert_eq!(after.slots.len(), 4, "five messages became four positions");
     assert!(after.slot_message(MsgId(2)).is_none(), "the folded message is no longer its own slot");
-    assert_eq!(after.slot_label(0).as_deref(), Some("m00001"), "slot labels are presentation only");
+    assert_eq!(after.slot_label(0).as_deref(), Some("b00001"), "slot labels are presentation only");
     assert!(after.slot_message(MsgId(2)).is_none(), "a label never resolves a message");
 }
 

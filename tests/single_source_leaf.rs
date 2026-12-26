@@ -285,28 +285,29 @@ fn the_digest_renders_at_the_folded_rows_position() {
     assert_eq!(at, row_seq, "the summary is emitted at the folded row's order token");
     assert_eq!(first_seq, row_seq, "provenance reaches exactly that row");
 
-    // Position, not just identity: with rows 0,1,3,4 carried verbatim and row 2
-    // covered, the projection is exactly row, row, summary, row, row.
+    // Summaries render in the leading append-ordered zone ahead of all verbatim
+    // rows: with rows 0,1,3,4 carried verbatim and row 2 covered, the projection
+    // is summary, row 0, row 1, row 3, row 4, while `at` keeps row 2's sequence.
     assert_eq!(rendered.len(), 5, "one entry per row, the covered row replaced by its block");
     match &rendered[0] {
-        Rendered::Message { msg, content, .. } => {
-            assert_eq!((*msg, content.as_str()), (neighbours[0].0, neighbours[0].1.as_str()));
-        }
-        other => panic!("slot 0 must be verbatim, got {other:?}"),
-    }
-    match &rendered[1] {
-        Rendered::Message { msg, content, .. } => {
-            assert_eq!((*msg, content.as_str()), (neighbours[1].0, neighbours[1].1.as_str()));
-        }
-        other => panic!("slot 1 must be verbatim, got {other:?}"),
-    }
-    match &rendered[2] {
         Rendered::Summary { block: b, at: a, summary, .. } => {
             assert_eq!(*b, block);
             assert_eq!(*a, row_seq);
             assert_eq!(summary, &digest);
         }
-        other => panic!("slot 2 must be the digest, got {other:?}"),
+        other => panic!("slot 0 must be the digest, got {other:?}"),
+    }
+    match &rendered[1] {
+        Rendered::Message { msg, content, .. } => {
+            assert_eq!((*msg, content.as_str()), (neighbours[0].0, neighbours[0].1.as_str()));
+        }
+        other => panic!("slot 1 must be verbatim, got {other:?}"),
+    }
+    match &rendered[2] {
+        Rendered::Message { msg, content, .. } => {
+            assert_eq!((*msg, content.as_str()), (neighbours[1].0, neighbours[1].1.as_str()));
+        }
+        other => panic!("slot 2 must be verbatim, got {other:?}"),
     }
     match &rendered[3] {
         Rendered::Message { msg, content, .. } => {

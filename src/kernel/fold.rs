@@ -99,11 +99,14 @@ impl std::fmt::Display for RangeError {
 /// One item of the model-visible projection, in render order. A summary stands in
 /// for everything it covers; a message is rendered because it survived.
 ///
-/// `at` is the slot the summary was emitted at — the order token of the earliest
-/// message it currently covers. `first_seq` is a fact about provenance instead: the
-/// earliest token its material reaches transitively. The two differ as soon as a
-/// block covers material that starts earlier than the part of it that still renders
-/// (a retained message, a split frontier), and only `at` is a position.
+/// Summaries are emitted in a single leading append-ordered zone (ascending
+/// `BlockId` / commit order) ahead of all unfolded verbatim messages (ascending
+/// `Seq` order).
+///
+/// `at` is the order token of the earliest message the summary currently covers.
+/// `first_seq` is the earliest token its material reaches transitively. The two
+/// differ as soon as a block covers material that starts earlier than the part of
+/// it that still renders (a retained message, a split frontier).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rendered {
     Message { msg: MsgId, seq: Seq, content: String },
@@ -339,15 +342,17 @@ impl Kernel {
         Ok(())
     }
 
-    /// The current model-visible projection: the history walked in order-token
-    /// order, with folded spans replaced by exactly one summary each.
+    /// The current model-visible projection: one leading append-ordered summary
+    /// zone (ascending `BlockId`, i.e. commit order), followed by all unfolded
+    /// verbatim messages in ascending order-token (`Seq`) order.
     ///
     /// Rules, in the order they are applied per item: a message beyond the
     /// committed binding renders verbatim (an append is never dropped); a bound
     /// message must be accounted for or this fails; a retained message always
-    /// renders, even when a block also covers it; a covered message that is not
-    /// retained renders nothing, and its block renders once at the position of its
-    /// earliest covered message; an omitted message renders nothing.
+    /// renders verbatim, even when a block also covers it; a covered message that
+    /// is not retained renders nothing verbatim, and each active block covering at
+    /// least one bound message renders once in the leading summary zone ordered by
+    /// `BlockId`; an omitted message renders nothing.
     pub fn render(&self, history: &History) -> Result<Vec<Rendered>, ProjectionError> {
         // A rewrite opens a new epoch and must be reconciled before anything is
         // rendered: the accepted projection describes the previous epoch, and a
@@ -364,11 +369,11 @@ impl Kernel {
         let mut walk = RenderWalk::new(self)?;
         let mut order: Vec<&Message> = history.items().iter().collect();
         order.sort_by_key(|m| m.seq.0);
-        walk.out.reserve(order.len());
+        walk.messages.reserve(order.len());
         for m in order {
             walk.push(m)?;
         }
-        Ok(walk.out)
+        Ok(walk.finish())
     }
 
     /// Where each block must render: the order token of its earliest covered
@@ -433,6 +438,8 @@ impl Kernel {
 
 /// One pass of `render`: the per-message rules, with the walk state (which blocks
 /// have already rendered) held explicitly rather than in locals of one long loop.
+/// Active summaries are buffered by `BlockId` (commit order) so `finish` emits
+/// one leading append-ordered summary zone ahead of all verbatim messages.
 struct RenderWalk<'k> {
     kernel: &'k Kernel,
     pristine: bool,
@@ -444,7 +451,8 @@ struct RenderWalk<'k> {
     /// time costs a full tree per message; the cache makes rendering linear in
     /// the width of the blocks it walks.
     sources: BTreeMap<BlockId, BTreeSet<MsgId>>,
-    out: Vec<Rendered>,
+    summaries: BTreeMap<BlockId, Rendered>,
+    messages: Vec<Rendered>,
 }
 
 impl<'k> RenderWalk<'k> {
@@ -459,7 +467,8 @@ impl<'k> RenderWalk<'k> {
             plan: kernel.render_plan()?,
             emitted: BTreeSet::new(),
             sources: BTreeMap::new(),
-            out: Vec::new(),
+            summaries: BTreeMap::new(),
+            messages: Vec::new(),
         })
     }
 
@@ -484,13 +493,20 @@ impl<'k> RenderWalk<'k> {
         self.kernel.state.check_cover(m.id, block, &mut self.sources)?;
         if self.plan.get(&block).map(|p| p.at) == Some(m.seq) && self.emitted.insert(block) {
             let summary = self.kernel.render_summary(block, &self.plan, m.id)?;
-            self.out.push(summary);
+            self.summaries.insert(block, summary);
         }
         Ok(())
     }
 
     fn verbatim(&mut self, m: &Message) {
-        self.out.push(Rendered::Message { msg: m.id, seq: m.seq, content: m.content.clone() });
+        self.messages.push(Rendered::Message { msg: m.id, seq: m.seq, content: m.content.clone() });
+    }
+
+    fn finish(self) -> Vec<Rendered> {
+        let mut out = Vec::with_capacity(self.summaries.len() + self.messages.len());
+        out.extend(self.summaries.into_values());
+        out.extend(self.messages);
+        out
     }
 }
 

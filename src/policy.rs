@@ -169,10 +169,9 @@ mod tests {
     /// one a projection-only advisor cannot see: the message arrives as an ordinary
     /// `RenderSlot::Message`, so only the slot order stops a proposal over it.
     ///
-    /// The block emits its one summary at the earliest message it covers, which is
-    /// the first slot here, so the foldable prefix is already empty. This test pins
-    /// that dependency: were the summary ever emitted later, the advisor would offer
-    /// a span the kernel refuses, so the projection shape is asserted directly.
+    /// Summaries are emitted in a leading append-ordered zone ahead of all
+    /// verbatim messages, so the foldable prefix is empty even when every covered
+    /// message is also pinned verbatim. This test pins that projection shape.
     #[test]
     fn a_message_a_block_still_represents_is_not_proposed_again() {
         let h = history_of(&["a", "b", "c", "d"]);
@@ -203,8 +202,8 @@ mod tests {
 
         let rendered = k.issue_render_view(&h).unwrap();
         assert_eq!(rendered.slots.len(), 5, "four messages verbatim, one summary: {rendered:?}");
-        assert!(matches!(rendered.slots[0], RenderSlot::Message { .. }), "the pinned message still stands verbatim");
-        assert!(matches!(rendered.slots[1], RenderSlot::Summary { .. }), "the summary stands at the earliest message it covers");
+        assert!(matches!(rendered.slots[0], RenderSlot::Summary { .. }), "the summary stands in the leading summary zone");
+        assert!(matches!(rendered.slots[1], RenderSlot::Message { .. }), "the pinned message still stands verbatim");
 
         assert_eq!(next_fold(&h, &rendered, 0), None, "the covered pair is not offered again");
         assert_eq!(next_fold(&h, &rendered, 2), None, "and not with a tail kept either");

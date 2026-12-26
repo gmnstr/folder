@@ -326,7 +326,6 @@ fn render_replaces_the_range_with_one_summary_at_the_first_covered_position() {
     assert_eq!(
         out,
         vec![
-            Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() },
             Rendered::Summary {
                 block,
                 summary: "sum of two and three".to_string(),
@@ -334,6 +333,7 @@ fn render_replaces_the_range_with_one_summary_at_the_first_covered_position() {
                 at: Seq(2),
                 first_seq: Seq(2),
             },
+            Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() },
             Rendered::Message { msg: MsgId(5), seq: Seq(5), content: "message 5".to_string() },
         ]
     );
@@ -360,7 +360,8 @@ fn render_keeps_a_retained_message_that_is_also_covered() {
     host.kernel.accept(&h, &p).unwrap();
     let out = host.kernel.render(&h).unwrap();
     assert_eq!(out.len(), 4);
-    assert_eq!(out[1], Rendered::Summary { block: BlockId(1), summary: "sum".to_string(), covers: vec![MsgId(2), MsgId(3), MsgId(4)], at: Seq(2), first_seq: Seq(2) });
+    assert_eq!(out[0], Rendered::Summary { block: BlockId(1), summary: "sum".to_string(), covers: vec![MsgId(2), MsgId(3), MsgId(4)], at: Seq(2), first_seq: Seq(2) });
+    assert_eq!(out[1], Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() });
     assert_eq!(out[2], Rendered::Message { msg: MsgId(3), seq: Seq(3), content: "message 3".to_string() });
 }
 
@@ -435,7 +436,7 @@ fn continuation_after_fold_keeps_refs_and_shows_the_new_turn() {
     h.append("turn two".to_string());
     let out = host.kernel.render(&h).unwrap();
     assert_eq!(out.len(), 6, "summary + four survivors + the new turn");
-    assert!(matches!(out[1], Rendered::Summary { .. }));
+    assert!(matches!(out[0], Rendered::Summary { .. }));
     assert_eq!(out.last(), Some(&Rendered::Message { msg: MsgId(7), seq: Seq(7), content: "turn two".to_string() }));
     for r in &refs {
         host.kernel.validate_ref(&h, r).expect("surviving ref still resolves");
@@ -588,7 +589,6 @@ fn an_invalidating_rewrite_withdraws_the_summary_until_the_host_reprojects() {
     assert_eq!(
         out,
         vec![
-            Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() },
             Rendered::Summary {
                 block: fresh,
                 summary: "the corrected first three".to_string(),
@@ -596,6 +596,7 @@ fn an_invalidating_rewrite_withdraws_the_summary_until_the_host_reprojects() {
                 at: Seq(2),
                 first_seq: Seq(2),
             },
+            Rendered::Message { msg: MsgId(1), seq: Seq(1), content: "message 1".to_string() },
             Rendered::Message { msg: MsgId(5), seq: Seq(5), content: "message 5".to_string() },
             Rendered::Message { msg: MsgId(6), seq: Seq(6), content: "message 6".to_string() },
         ]
@@ -819,3 +820,149 @@ fn a_later_proposal_that_retains_a_folded_span_drops_its_summary_instead_of_prin
     // Losing the summary is the accounting's answer, not a silent overwrite.
     assert!(!rendered.iter().any(|r| matches!(r, Rendered::Summary { block, .. } if *block == parent)));
 }
+
+// ---------------------------------------------------------------------------
+// append-ordered summary zone
+// ---------------------------------------------------------------------------
+
+/// Commit one range fold over `start..=end`, carrying prior dispositions elsewhere.
+fn commit_range_carry(
+    host: &mut Host,
+    h: &History,
+    proposal: u64,
+    start: usize,
+    end: usize,
+    summary: &str,
+) -> BlockId {
+    let covered: Vec<MsgId> = h.items()[start..=end].iter().map(|m| m.id).collect();
+    let dispositions: Vec<Disposition> = h
+        .items()
+        .iter()
+        .map(|m| if covered.contains(&m.id) { Disposition::cover(m.id, 0) } else { Disposition::carry(m.id) })
+        .collect();
+    let p = prepare_range(host, h, proposal, start, end, summary, dispositions).expect("prepared");
+    match host.kernel.accept(h, &p).expect("accepted") {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn out_of_order_folds_render_in_commit_order_with_exact_provenance() {
+    // Discriminates: folding a later span before an earlier span must place the
+    // earlier-committed block first in the leading summary zone (BlockId ascending),
+    // not by coverage position, while `at` and `first_seq` keep coverage provenance.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let late = commit_range_carry(&mut host, &h, 1, 4, 5, "five and six");
+    let early = commit_range_carry(&mut host, &h, 2, 0, 1, "one and two");
+    assert!(late.0 < early.0, "later span committed first gets the lower BlockId");
+
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            Rendered::Summary {
+                block: late,
+                summary: "five and six".to_string(),
+                covers: vec![MsgId(5), MsgId(6)],
+                at: Seq(5),
+                first_seq: Seq(5),
+            },
+            Rendered::Summary {
+                block: early,
+                summary: "one and two".to_string(),
+                covers: vec![MsgId(1), MsgId(2)],
+                at: Seq(1),
+                first_seq: Seq(1),
+            },
+            Rendered::Message { msg: MsgId(3), seq: Seq(3), content: "message 3".to_string() },
+            Rendered::Message { msg: MsgId(4), seq: Seq(4), content: "message 4".to_string() },
+        ]
+    );
+}
+
+#[test]
+fn rollup_appends_new_block_at_end_of_summary_zone_and_retires_children() {
+    // Discriminates: consuming older blocks retires them in the same render and
+    // appends the rollup block (higher BlockId) at the end of the summary zone,
+    // after any surviving block committed earlier.
+    let h = hist(8);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let b1 = commit_range_carry(&mut host, &h, 1, 0, 1, "one and two");
+    let b2 = commit_range_carry(&mut host, &h, 2, 2, 3, "three and four");
+    let b3 = commit_range_carry(&mut host, &h, 3, 4, 5, "five and six");
+
+    let v = host.kernel.issue_view(&h).unwrap();
+    let ops = vec![Op::Fold { sources: vec![], children: vec![b1, b2], summary: "one through four".to_string(), tier: 2 }];
+    let dispositions: Vec<Disposition> = h.items().iter().map(|m| Disposition::carry(m.id)).collect();
+    let p = host.kernel.prepare(&h, def(4, v, ops, dispositions)).unwrap();
+    let rollup = match host.kernel.accept(&h, &p).unwrap() {
+        AcceptOutcome::Committed { blocks, .. } => blocks[0],
+        other => panic!("expected a commit, got {other:?}"),
+    };
+    assert!(rollup.0 > b3.0, "rollup receives a higher BlockId than surviving b3");
+
+    let out = host.kernel.render(&h).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            Rendered::Summary {
+                block: b3,
+                summary: "five and six".to_string(),
+                covers: vec![MsgId(5), MsgId(6)],
+                at: Seq(5),
+                first_seq: Seq(5),
+            },
+            Rendered::Summary {
+                block: rollup,
+                summary: "one through four".to_string(),
+                covers: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+                at: Seq(1),
+                first_seq: Seq(1),
+            },
+            Rendered::Message { msg: MsgId(7), seq: Seq(7), content: "message 7".to_string() },
+            Rendered::Message { msg: MsgId(8), seq: Seq(8), content: "message 8".to_string() },
+        ]
+    );
+}
+
+#[test]
+fn select_with_does_not_bridge_across_covered_messages_in_history() {
+    // Discriminates: with summaries emitted in a leading zone, no Summary slot sits
+    // between unfolded runs `[m1, m2]` and `[m5, m6]`; RunIndex must still reject any
+    // window that would bridge across covered messages `[m3, m4]`.
+    let h = hist(6);
+    let mut host = Host::bootstrap(h.clone()).unwrap();
+    let mid = commit_range(&mut host, &h, 1, 2, 3, "three and four");
+    let view = host.kernel.issue_render_view(&h).unwrap();
+    assert_eq!(view.slots.len(), 5, "summary zone + 4 unfolded messages");
+    assert_eq!(view.slot_block(0).map(|b| b.block), Some(mid));
+
+    let policy_pair = folder_core::selection::SelectionPolicy { keep_recent: 0, min_covered: 2, min_release: 0 };
+    let sel = folder_core::selection::select_with(&host.kernel, &h, &view, &policy_pair, &folder_core::budget::CharsPerToken).unwrap();
+    let span = sel.span.expect("left run [m1, m2] is selectable");
+    assert_eq!(span.covered, vec![MsgId(1), MsgId(2)]);
+
+    let policy_bridge = folder_core::selection::SelectionPolicy { keep_recent: 0, min_covered: 3, min_release: 0 };
+    let sel_bridge = folder_core::selection::select_with(&host.kernel, &h, &view, &policy_bridge, &folder_core::budget::CharsPerToken).unwrap();
+    assert!(sel_bridge.span.is_none(), "must not bridge across covered messages m3..m4");
+
+    // economic::tail_start also skips leading summary slots cleanly.
+    let econ = folder_core::economic::plan_economic(
+        &host.kernel,
+        &h,
+        &view,
+        &folder_core::economic::EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 1, min_messages: 2 },
+        &std::collections::HashSet::new(),
+        &folder_core::budget::CharsPerToken,
+    )
+    .unwrap();
+    match econ {
+        folder_core::economic::EconomicPlan::Due(sel) => {
+            assert_eq!(sel.span.unwrap().covered, vec![MsgId(1), MsgId(2)]);
+        }
+        other => panic!("expected economic plan due for [m1, m2], got {other:?}"),
+    }
+}
+

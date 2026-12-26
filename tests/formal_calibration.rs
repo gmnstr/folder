@@ -153,7 +153,7 @@ fn case0_i6_two_positions_and_none() {
     let d = vec![Disposition::pinned_cover(i[0], 0), Disposition::cover(i[1], 0), Disposition::omit(i[2], OmitReason::PolicyBudget)];
     let p = host.kernel.prepare(&h, def(1, view, vec![op], d)).unwrap();
     host.kernel.accept(&h, &p).unwrap();
-    assert_eq!(text(&host, &h), "message 1\npair");
+    assert_eq!(text(&host, &h), "pair\nmessage 1");
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn case2_nested_unfold_does_not_restore_child() {
     let h = hist(5);
     let mut host = Host::bootstrap(h.clone()).unwrap();
     let child = commit_range(&mut host, &h, 1, 1, 2, "inner");
-    assert_eq!(text(&host, &h), "message 1\ninner\nmessage 4\nmessage 5");
+    assert_eq!(text(&host, &h), "inner\nmessage 1\nmessage 4\nmessage 5");
     let parent = fold_around_child(&mut host, &h, 2, child, "outer");
     assert_eq!(text(&host, &h), "outer");
     unfold(&mut host, &h, 3, parent).unwrap();
@@ -195,7 +195,7 @@ fn case3(span_end: usize) -> (String, String) {
 
 #[test]
 fn case3_explicit_retain_survives_unfold() {
-    assert_eq!(case3(1), ("message 1\ns\nmessage 3".into(), "message 1\nmessage 2\nmessage 3".into()));
+    assert_eq!(case3(1), ("s\nmessage 1\nmessage 3".into(), "message 1\nmessage 2\nmessage 3".into()));
     assert_eq!(case3(0), ("message 1\nmessage 2\nmessage 3".into(), "message 1\nmessage 2\nmessage 3".into()));
 }
 
