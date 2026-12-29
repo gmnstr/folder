@@ -392,6 +392,11 @@ if [ "$RUN_OC2" -eq 1 ]; then
   say "oc2 build"
   STEP=$((STEP + 1))
   in_ct "$STAGE" "$OC2_NAME" <<'SH' || die "oc2 build"
+cd "$1/$2" || exit 1
+if ! bun checks/pin.ts --link > "$1/oc2-link.log" 2>&1; then
+  tail -20 "$1/oc2-link.log" >&2
+  exit 1
+fi
 cd "$1/$2/project" || exit 1
 if ! cargo build --offline > "$1/oc2-build.log" 2>&1; then
   tail -40 "$1/oc2-build.log" >&2
@@ -410,6 +415,16 @@ if ! grep -qE '^[[:space:]]*Finished' "$1/oc2-build.log"; then
   exit 1
 fi
 tail -1 "$1/oc2-build.log"
+if ! cargo build --release --offline --bin folder-oc2d > "$1/oc2-release-build.log" 2>&1; then
+  tail -40 "$1/oc2-release-build.log" >&2
+  exit 1
+fi
+if ! grep -qE '^[[:space:]]*Finished' "$1/oc2-release-build.log"; then
+  echo "FAIL oc2 release build: no completion line" >&2
+  tail -20 "$1/oc2-release-build.log" >&2
+  exit 1
+fi
+tail -1 "$1/oc2-release-build.log"
 SH
 
   # Discovered, never listed: a check file that exists in the sibling runs here

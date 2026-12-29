@@ -644,7 +644,7 @@ over the line protocol (`demo/codex-live/project/src/main.rs`, `{"type":"lifecyc
 ## 7. Review round (first blind review, commit `05ea6d0`)
 
 `judge.first-review` returned `result: FINDINGS`, `ship_decision: null` on a
-byte-identical fixture of `05ea6d0` (`system/Meta/reports/acp-rust-v2/fixtures/`).
+byte-identical fixture of `05ea6d0`.
 No correctness defect was found in the reviewed code; the findings were
 documentation and diagnostics, and are remediated here:
 

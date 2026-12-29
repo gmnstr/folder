@@ -62,7 +62,7 @@ At final serialization, compare the frozen regions with the last eligible reques
 
 ## What cannot depend on summary quality
 
-The v2 instruction asks for goals, unresolved work, decisions, exact critical values and search cues into originals. The later Vault report supports the smaller writing target. It also records one lost “no rm” constraint. Correct continuation was outside that test.
+The v2 instruction asks for goals, unresolved work, decisions, exact critical values and search cues into originals. A later test report supports the smaller writing target. It also records one lost “no rm” constraint. Correct continuation was outside that test.
 
 I would keep three kinds of material separate.
 
