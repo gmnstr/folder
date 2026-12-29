@@ -614,7 +614,7 @@ examples/store_scale.rs  file-backed store scale harness (measurement, not a gua
 tests/                 integration suites; each file names what it discriminates
 demo/codex-rollout-sample.jsonl  demo/summary.txt
 mutants.sh             mutation check (see verification.md)
-docs/contract.md  docs/assessment.md  docs/compression-slice.md
+docs/contract.md  docs/compression-slice.md
 docs/advisory-selection.md
 docs/kernel-v2-contract.md  docs/recovery-contract-spec.md
 ```

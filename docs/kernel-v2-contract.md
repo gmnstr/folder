@@ -633,8 +633,7 @@ Suite: the library's unit tests plus the integration suites in `tests/`, with on
 `compile_fail` doctest guarding
 `identity::adopt`. Counts are not recorded here — they drift with every change, so
 read them from the run. Historical mutation evidence
-for revision `837bca2` records no surviving mutant (`mutants.sh`,
-evidence in `MUTATION-EVIDENCE.log`); the tables in `README.md` name each disabled guard
+for revision `837bca2` records no surviving mutant (`mutants.sh`); the tables in `docs/verification.md` name each disabled guard
 and the tests that catch it.
 `tests/findings.rs` holds the reproductions recorded in §7.2; each one fails on
 `366c7fe` and passes here.
@@ -652,7 +651,7 @@ documentation and diagnostics, and are remediated here:
 | finding | severity | remediation |
 |---|---|---|
 | FR-1 README contradicted the shipped modules and test counts | medium | README rewritten: counts 131, lifecycle/modules/identity sections, layout |
-| FR-2 mutation evidence stopped at M36 and covered only the v1 suite | medium | `mutants.sh` now runs four targets, M37–M48 added, `MUTATION-EVIDENCE.log` regenerated |
+| FR-2 mutation evidence stopped at M36 and covered only the v1 suite | medium | `mutants.sh` now runs four targets, M37–M48 added |
 | FR-3 `PayloadMismatch` reported `expected == found` before the first committed pair | low | `expected`/`found` became `Option<CommitRev>`; `damage_before_the_first_committed_pair_does_not_invent_a_revision` |
 | FR-4 retrieval aborted when a nested child had no binding position | low | `retrieval::nested` accepts consumed children; anchor falls back to the tail |
 
@@ -740,8 +739,7 @@ remediated here, none of them a regression of the five findings above.
 The reviewer's own caveats are carried here: it could not execute the pre-repair
 red state on `366c7fe` (no `git`), could not run the mutation harness (it read the
 evidence log), and could not run `checks/lifecycle.ts` (no Bun preset). Those three
-were dispatcher-executed and are recorded in `MUTATION-EVIDENCE.log` and
-`demo/codex-live/evidence/`.
+were dispatcher-executed and recorded during the review round (adapter checks in `demo/codex-live/evidence/`).
 
 ### 7.4 Fourth round (mediation of the third review)
 
@@ -771,7 +769,7 @@ reproduced by the dispatcher as a test before anything was changed.
 | M1 | the tier invariant looks narrowed to fit the code, because equal-tier parents are accepted | intended, and already the original I5 split: the kernel's clause was "not lower than a child's", while the *policy's* clause was the one contradicted by `deeper(ARCHIVE) == ARCHIVE`. §3's owner table and I5 now say plainly that equality is a naming choice the kernel does not arbitrate, that strictness is the policy's promise, and that the top of the `u8` scale is where the policy must refuse (`for_children_checked`) | policy / contract text |
 | M2 | public API changed without a semver note: `Host::recover` lost its two-argument form, `BlockRef` gained `summary_version`, and `RefError`/`Defect`/`RecoverError` gained variants, none of them `#[non_exhaustive]` | the crate is an unpublished prototype (`folder-core 0.1.0`, no `[package] publish`), so the changes are recorded as a breaking-change note in `README.md` under "Breaking changes in this work" rather than papered over with `non_exhaustive`, which would hide the next variant from exhaustive callers without adding a migration story | contract text / README |
 | M3 | the adapter's lifecycle replay is body-keyed, single-slot and process-local, so it is not an idempotency key | stated as such: §5.11 already scopes it to the immediately preceding body; the adapter README now says the same in the host's own words, and the kernel's own guarantee (`AcceptOutcome::Duplicate` for a byte-identical proposal) is named as the thing that does not depend on the cache | adapter / contract text |
-| L1 | the adapter mutant lines in `MUTATION-EVIDENCE.log` carried no failure counts | `run_adapter_mutant` reports `<n> failed` per mutant, like the kernel path | harness |
+| L1 | the adapter mutant output carried no failure counts | `run_adapter_mutant` reports `<n> failed` per mutant, like the kernel path | harness |
 | L2 | the pinned `kernel-v2-contract.md` is the artifact's own document, so it is not an independent authority | true and now said in `README.md`'s review section: a pin shows what the branch *claims*, not what an independent party decided. `docs/contract.md` and `docs/recovery-contract-spec.md` predate the branch and were edited only where the recovery spec prescribes (`contract.md` C1/C7/C8/C9); their base-commit text is recoverable with `git show 366c7fe:docs/…`, and the user's requirement is the only statement of intent the branch did not write | contract text |
 
 ### 7.6 Sixth round (targeted audit of the recovery-identity boundary)

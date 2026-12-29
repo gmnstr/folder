@@ -415,8 +415,7 @@ separate file descriptors (and, for the abort tests, separate processes), and th
 by truncating or rewriting real bytes. It does **not** mean the page cache was dropped or the machine
 lost power.
 
-Cost is not a claim in this section. The suite establishes behaviour; the measured figures live in
-`REPORT.md` §12, produced by `examples/store_scale.rs` on this host against the same workload on both
+Cost is not a claim in this section. The suite establishes behaviour; the figures below were produced by `examples/store_scale.rs` on this host against the same workload on both
 builds — peak bytes held during recovery, recovery latency, checkpoint duration and shrink ratio, this
 build against the commit before it. In short: recovery peak fell from 699.91× the decoded state and
 5.56× the file at 250 commits to 5.54× the state and 0.04× the file on a byte-identical journal, and a
@@ -495,7 +494,7 @@ first whole-artifact review, the projection invariants as well (`S45`). `S49` di
 sync a reopened journal still owes, `S50` lets the floor be decoded at whatever length the file has,
 and `S52` removes the durable recorder's *call* to the shared gate, which the gate's own body mutant
 `S43` cannot show: the gate can be intact while nobody asks it. The catching test for each is listed
-in `README.md` and recorded with the tree digest in `MUTATION-EVIDENCE.log`; all 48 are killed.
+in `docs/verification.md`; all 48 are killed by `./mutants.sh`.
 
 Six kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
 `S47` (two blocks may stand at one anchor), `S48` (covered messages rebuild their block on every

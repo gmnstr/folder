@@ -10,7 +10,7 @@
 
 Status: **evaluated, not implemented.** These are the two gaps the transactional
 prototype deliberately leaves open (`README.md` "Explicit limits", contract
-amendments 13 and 14 in `docs/assessment.md`). This note records what a minimal
+contract amendments 13 and 14). This note records what a minimal
 implementation would have to do, at what cost, and why it is a separate round
 rather than a patch to this prototype.
 

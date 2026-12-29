@@ -27,5 +27,5 @@ Reports are in scope when they show any of the following:
   accepts a path that should be rejected.
 
 Reports about behaviour that is documented as a limit, such as
-power-loss behaviour that the roadmap says has not been verified, are
+power-loss behaviour documented as not yet verified, are
 welcome as issues, not as security reports.

@@ -81,6 +81,6 @@ A useful design check is a user who says “no rm”, later permits removing exa
 
 ## Evidence boundary
 
-The design uses the gmnstr fork only, the pinned Rust and OC2 trees, `IDEAS.md`, and unpublished working notes on the fork's summary guidance, prefix stability and reset semantics.
+The design uses the gmnstr fork only, the pinned Rust and OC2 trees, and unpublished working notes on the fork's summary guidance, prefix stability and reset semantics.
 
 The published branch contents were inspected directly. No implementation, deployment, paid runs or CI were performed. The handoff's provider reuse and total cost remain open. The active-instruction treatment and adoption sequence are design proposals.

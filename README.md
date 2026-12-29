@@ -132,7 +132,7 @@ including acceptance, reconciliation and decomposition. Its recorded axiom audit
 only `propext` and `Quot.sound`. It does not cover `prepare`, reference fences, base views,
 epochs as recovery uses them, `check_recoverable`, or the presentation lease; tests check
 those. Its cost theorems bound work per decomposition, not time. It proves facts about the
-model, not about the Rust code. [REPORT.md](REPORT.md) lists which claim is discharged by which test or theorem.
+model, not about the Rust code.
 
 ## Module map
 
@@ -177,8 +177,7 @@ attribution term; check that licence if you build on both.
 
 ## Contributing and licence
 
-Open an issue before a pull request, and see [CONTRIBUTING.md](CONTRIBUTING.md). The
-roadmap is in [docs/roadmap.md](docs/roadmap.md).
+Open an issue before a pull request, and see [CONTRIBUTING.md](CONTRIBUTING.md).
 Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

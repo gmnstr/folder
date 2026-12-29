@@ -11,3 +11,7 @@ docs/evidence/acp-formal-2026-11-03/.lake/
 demo/codex-live/project/target/
 demo/codex-live/bin/
 demo/codex-live/evidence/*/codex-home/
+
+# Local planning and internal notes/evidence (never committed)
+.planning/
+.internal/

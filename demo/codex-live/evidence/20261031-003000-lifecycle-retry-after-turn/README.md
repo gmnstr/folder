@@ -34,4 +34,4 @@ This run adds three things to `20261030-235000-lifecycle-exposure-retry`:
    anything`).
 
 Discrimination: mutants `A1` (restore does not expose material) and `A2` (lifecycle retry
-is carried out twice) each make this script fail; see `MUTATION-EVIDENCE.log`.
+is carried out twice) each make this script fail.

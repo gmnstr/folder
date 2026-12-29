@@ -93,7 +93,7 @@ possibly catch it (library, conformance, findings, lifecycle, slice for the kern
 library, durable, durable_crash, tail_memory for the store), prints the catching tests, and
 restores `src/` from a pristine copy. No survivor is expected — the check is that the
 run kills every mutant in the tables below. The tables name the check each mutant is
-aimed at catching; `MUTATION-EVIDENCE.log` lists every test that failed. The table
+aimed at catching. The table
 predates frontier decomposition (kernel contract D11/D12): the anchor-uniqueness guard
 it once exercised no longer exists and the two rows that named it were re-pointed at the
 emission-slot tests, but no mutant aims at `Op::Decompose`, `Block.copied` or the
@@ -256,8 +256,7 @@ A kill log is evidence only for the tree it was produced from, so the harness
 prints the branch, head commit and digests of the index, the working tree and the
 untracked set before and after the run (`TREE` / `TREE-AFTER`; the log file itself
 is excluded from the worktree digest because the run rewrites it), and exits
-non-zero if the two differ. `MUTATION-EVIDENCE.log` is the checked-in log of the
-last full run; it is generated with the log path outside the checkout, so its
+non-zero if the two differ. Pass a log path outside the checkout so the
 `TREE` block names a clean tree.
 
 How to read the blind-review record: the pinned copies of `docs/kernel-v2-contract.md`

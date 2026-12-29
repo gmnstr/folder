@@ -232,9 +232,6 @@ TypeScript execution is useful for validating **claimed reference behavior**, pa
 
 These decisions require explicit policy choices; none should be inferred from TypeScript artifacts.
 
-*(Repair note: item 8 and this sentence were each listed twice — the duplication recorded
-as FR-2 in `docs/phase1-baseline-review-7c28f19.md`; the repeat is removed here.)*
-
 Resolved for the kernel-v2 profile in `docs/kernel-v2-contract.md`: (4) restore marks a
 block as surfaced inline while refold may replace its summary, and the *host* — not the kernel
 — is the one obliged to return the material it retrieved (`retrieval::block`, `Depth::Full`)
@@ -245,8 +242,3 @@ and recovery takes an explicit identity contract (`docs/recovery-contract-spec.m
 reference is live for one epoch and one lifetime: retired blocks, a replaced summary and a dead
 incarnation all stop resolving, by design. (8) summaries stay untrusted content (contract D9).
 
-## Related material
-
-- `docs/assessment.md` — what this prototype demonstrated, and which contract
-  gaps it exposed.
-- `REPORT.md` — contract survival report for the executable prototype.

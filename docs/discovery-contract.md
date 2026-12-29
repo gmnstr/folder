@@ -1,8 +1,7 @@
 # Discovery contract — scopes, disclosure, identity, freshness
 
-Status: Phase 2 slice 1 (row 2 of [`roadmap.md`](roadmap.md)). Normative for
-`src/discovery.rs`. It defines the semantics *before* the code, as
-[`roadmap.md`](roadmap.md) requires, and it is subordinate to
+Status: Phase 2 slice 1. Normative for
+`src/discovery.rs`. It defines the semantics *before* the code, and it is subordinate to
 [`contract.md`](contract.md) (C1, C2, C3, C6) and to
 [`kernel-v2-contract.md`](kernel-v2-contract.md).
 
