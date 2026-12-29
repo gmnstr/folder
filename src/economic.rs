@@ -17,7 +17,9 @@
 //!   sit in one run, is removed from eligibility as a whole. A group that touches the
 //!   tail is therefore kept whole.
 //! * The tail is the newest rendered messages whose mass first reaches
-//!   `fold_keep_tail_tokens`, that message included.
+//!   `fold_keep_tail_tokens`, that message included. With `tail_down` on, the tail
+//!   instead rounds *down* to whole steps: the newest step is always kept, and older
+//!   whole steps only while the kept mass stays within `fold_keep_tail_tokens`.
 //! * The planner returns the oldest run whose mass reaches `fold_range_tokens` and
 //!   covers at least `min_messages` messages, cut at the first group-safe position
 //!   where both hold. A run that never reaches both is passed over for the next one.
@@ -40,6 +42,11 @@ pub struct EconomicPolicy {
     pub fold_range_tokens: u64,
     /// Newest token mass that is never folded.
     pub fold_keep_tail_tokens: u64,
+    /// Keep the tail rounded down to whole steps instead of up to the message that
+    /// first reaches `fold_keep_tail_tokens`. The newest step is always kept, however
+    /// large; older whole steps are kept only while the kept mass stays within
+    /// `fold_keep_tail_tokens`. `fold_keep_tail_tokens == 0` keeps nothing either way.
+    pub tail_down: bool,
     /// Fewest messages a planned range covers. A run that reaches the mass with fewer
     /// messages is extended to the next group-safe cut that covers enough, or passed
     /// over. Compared with `>=`.
@@ -111,7 +118,11 @@ pub fn plan_economic(
         }
     }
 
-    let tail = tail_start(view, &index, &tokens, policy.fold_keep_tail_tokens, n);
+    let tail = if policy.tail_down {
+        tail_start_down(view, &index, items, &tokens, policy.fold_keep_tail_tokens, n)
+    } else {
+        tail_start(view, &index, &tokens, policy.fold_keep_tail_tokens, n)
+    };
 
     // Extents of live blocks. A message inside one stands under that block even when no
     // disposition names it, as a restored block does.
@@ -237,6 +248,53 @@ fn tail_start(view: &RenderView, index: &HashMap<MsgId, usize>, tokens: &[u64], 
         }
     }
     0
+}
+
+/// History position of the first tail message when `tail_down` is on. Positions at or
+/// after it are kept.
+///
+/// Steps are whole. The newest step is always kept, because the model has not answered
+/// it yet, however large it is. Older steps are kept whole only while the kept mass
+/// stays within `keep`, so the kept tail rounds `keep` down to a step boundary rather
+/// than up to a message boundary. A step is a maximal run of consecutive shown
+/// messages sharing a group, or one ungrouped message.
+///
+/// `keep == 0` keeps nothing, exactly as in [`tail_start`]: the switch changes how a
+/// positive keep rounds, never what zero means.
+fn tail_start_down(view: &RenderView, index: &HashMap<MsgId, usize>, items: &[crate::history::Message], tokens: &[u64], keep: u64, n: usize) -> usize {
+    if keep == 0 {
+        return n;
+    }
+    let mut shown: Vec<usize> = view
+        .slots
+        .iter()
+        .filter_map(|slot| match slot {
+            RenderSlot::Message { msg } => index.get(&msg.id).copied(),
+            _ => None,
+        })
+        .collect();
+    shown.sort_unstable();
+    let mut start = n;
+    let mut mass = 0u64;
+    let mut end = shown.len();
+    let mut first = true;
+    while end > 0 {
+        let mut from = end - 1;
+        if let Some(group) = items[shown[from]].group {
+            while from > 0 && items[shown[from - 1]].group == Some(group) {
+                from -= 1;
+            }
+        }
+        let step = shown[from..end].iter().fold(0u64, |sum, &at| sum.saturating_add(tokens[at]));
+        if !first && mass.saturating_add(step) > keep {
+            return start;
+        }
+        mass = mass.saturating_add(step);
+        start = shown[from];
+        end = from;
+        first = false;
+    }
+    start
 }
 
 /// Run id per position: `None` for an ineligible position, and a fresh id after every

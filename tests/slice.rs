@@ -953,7 +953,7 @@ fn select_with_does_not_bridge_across_covered_messages_in_history() {
         &host.kernel,
         &h,
         &view,
-        &folder_core::economic::EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 1, min_messages: 2 },
+        &folder_core::economic::EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 1, min_messages: 2, tail_down: false },
         &std::collections::HashSet::new(),
         &folder_core::budget::CharsPerToken,
     )

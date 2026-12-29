@@ -61,7 +61,13 @@ fn fixture(h: &History) -> (Host, RenderView) {
 }
 
 fn plan(host: &Host, h: &History, view: &RenderView, fold: u64, keep: u64) -> EconomicPlan {
-    let policy = EconomicPolicy { fold_range_tokens: fold, fold_keep_tail_tokens: keep, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: fold, fold_keep_tail_tokens: keep, min_messages: 1, tail_down: false };
+    plan_economic(&host.kernel, h, view, &policy, &HashSet::new(), &Chars).expect("planner accepts a current view")
+}
+
+/// The same planner with the tail rounded down to whole steps.
+fn plan_down(host: &Host, h: &History, view: &RenderView, fold: u64, keep: u64) -> EconomicPlan {
+    let policy = EconomicPolicy { fold_range_tokens: fold, fold_keep_tail_tokens: keep, min_messages: 1, tail_down: true };
     plan_economic(&host.kernel, h, view, &policy, &HashSet::new(), &Chars).expect("planner accepts a current view")
 }
 
@@ -98,7 +104,7 @@ fn a_wall_ends_a_run_and_the_next_run_is_still_found() {
     // call, however often the host has to refuse it, and nothing behind it is reached.
     let h = plain(6);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 1, tail_down: false };
     let walls: HashSet<MsgId> = ids(&h, 1..2).into_iter().collect();
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 2..5));
@@ -110,7 +116,7 @@ fn a_wall_inside_a_group_keeps_the_whole_group() {
     // the wall is only its second half.
     let h = with_groups(&[None, Some(1), Some(1), None, None, None]);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 1, tail_down: false };
     let walls: HashSet<MsgId> = ids(&h, 2..3).into_iter().collect();
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 3..6));
@@ -154,7 +160,7 @@ fn a_first_row_that_passes_the_mass_alone_is_extended_to_the_minimum_count() {
     // the second message, the first position that covers two rows and reaches the mass.
     let h = plain(4);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 2 };
+    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 2, tail_down: false };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 0..2));
 }
@@ -167,7 +173,7 @@ fn a_run_too_short_in_count_is_passed_over_for_the_next_run() {
     // plan starts behind the wall and covers the first two rows there.
     let h = plain(6);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 2 };
+    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 2, tail_down: false };
     let walls: HashSet<MsgId> = ids(&h, 1..2).into_iter().collect();
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &walls, &Chars).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 2..4));
@@ -179,7 +185,7 @@ fn a_history_too_short_in_count_is_not_due() {
     // threshold, but three are required, so no run is due. The refusal is the count, not mass.
     let h = plain(2);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 3 };
+    let policy = EconomicPolicy { fold_range_tokens: 10, fold_keep_tail_tokens: 0, min_messages: 3, tail_down: false };
     assert_eq!(
         plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner"),
         EconomicPlan::NotDue(NotDue::TooFewMessages { found: 2, needed: 3 })
@@ -192,7 +198,7 @@ fn a_run_short_of_mass_and_count_is_refused_for_its_mass() {
     // 30-token range, and three messages are required too; the mass is the first failure.
     let h = plain(2);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 3 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 0, min_messages: 3, tail_down: false };
     assert_eq!(
         plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner"),
         EconomicPlan::NotDue(NotDue::BelowThreshold { found: 20, needed: 30 })
@@ -216,6 +222,51 @@ fn the_tail_keeps_the_message_that_first_reaches_its_mass() {
         EconomicPlan::NotDue(NotDue::BelowThreshold { found: 20, needed: 21 })
     );
     assert_eq!(covered(&plan(&host, &h, &view, 10, 21)), ids(&h, 0..1));
+}
+
+#[test]
+fn tail_down_keeps_the_newest_step_and_rounds_down_to_step_boundaries() {
+    // Discriminates: the rounded-down boundary. Six ungrouped messages of 10 tokens
+    // are six steps. Keeping 25 rounds up to the newest three messages (30), leaving
+    // the first three eligible; rounding down keeps the newest step and one more
+    // (20, within 25), leaving the first four eligible. Keeping 19 cannot take a
+    // second step (20 > 19), so only the newest step is kept. Keeping exactly 20
+    // takes exactly two steps.
+    let h = plain(6);
+    let (host, view) = fixture(&h);
+    assert_eq!(
+        plan(&host, &h, &view, 40, 25),
+        EconomicPlan::NotDue(NotDue::BelowThreshold { found: 30, needed: 40 })
+    );
+    assert_eq!(covered(&plan_down(&host, &h, &view, 40, 25)), ids(&h, 0..4));
+    assert_eq!(covered(&plan_down(&host, &h, &view, 50, 19)), ids(&h, 0..5));
+    assert_eq!(covered(&plan_down(&host, &h, &view, 40, 20)), ids(&h, 0..4));
+}
+
+#[test]
+fn tail_down_never_splits_a_group_at_the_boundary() {
+    // Discriminates: step wholeness at the boundary. Two groups of two 10-token
+    // messages sit behind one ungrouped message. Keeping 25 rounds up into the
+    // newest group (30 reaches 25), so that group touches the tail and is removed
+    // whole. Rounding down keeps the newest step whole (20); the next step would
+    // take the kept mass to 40 > 25, so the older group stays eligible whole.
+    let h = with_groups(&[None, Some(1), Some(1), Some(2), Some(2)]);
+    let (host, view) = fixture(&h);
+    assert_eq!(
+        plan(&host, &h, &view, 30, 25),
+        EconomicPlan::NotDue(NotDue::BelowThreshold { found: 10, needed: 30 })
+    );
+    assert_eq!(covered(&plan_down(&host, &h, &view, 30, 25)), ids(&h, 0..3));
+}
+
+#[test]
+fn tail_down_with_a_zero_keep_keeps_nothing() {
+    // Discriminates: what zero means. The switch changes how a positive keep rounds;
+    // a zero keep still keeps nothing, so every message is eligible exactly as with
+    // the rounded-up tail.
+    let h = plain(3);
+    let (host, view) = fixture(&h);
+    assert_eq!(covered(&plan_down(&host, &h, &view, 30, 0)), ids(&h, 0..3));
 }
 
 // ---------------------------------------------------------------------------
@@ -316,7 +367,7 @@ fn a_view_from_an_earlier_revision_is_refused() {
     let mut h = plain(3);
     let (host, view) = fixture(&h);
     h.append(ten(3));
-    let policy = EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 0, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: 1, fold_keep_tail_tokens: 0, min_messages: 1, tail_down: false };
     let err = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).unwrap_err();
     assert!(matches!(err, SelectionError::StaleRevision { .. }));
 }
@@ -332,7 +383,7 @@ fn overflowing_mass_saturates_and_does_not_wrap() {
     // The first message alone reaches the threshold, so the plan is one message.
     let h = plain(2);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0, min_messages: 1, tail_down: false };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Huge).expect("planner");
     let EconomicPlan::Due(sel) = plan else { panic!("saturated mass must be due") };
     let span = sel.span.expect("span");
@@ -353,7 +404,7 @@ fn a_planned_range_is_accepted_by_the_kernel_through_proposal_prepare_and_accept
     let h = plain(8);
     let mut host = Host::bootstrap(h.clone()).expect("bootstrap");
     let view = host.kernel.issue_render_view(&h).expect("render view");
-    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 20, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: 30, fold_keep_tail_tokens: 20, min_messages: 1, tail_down: false };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Chars).expect("planner");
     let EconomicPlan::Due(sel) = plan else { panic!("expected a due plan") };
     assert_eq!(sel.span.as_ref().expect("span").covered, ids(&h, 0..3));
@@ -389,7 +440,7 @@ fn an_accumulator_that_overflows_still_reaches_the_threshold() {
     // to four and never does. So the plan must cover exactly the first two messages.
     let h = plain(3);
     let (host, view) = fixture(&h);
-    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0, min_messages: 1 };
+    let policy = EconomicPolicy { fold_range_tokens: u64::MAX, fold_keep_tail_tokens: 0, min_messages: 1, tail_down: false };
     let plan = plan_economic(&host.kernel, &h, &view, &policy, &HashSet::new(), &Edge).expect("planner");
     assert_eq!(covered(&plan), ids(&h, 0..2));
 }
