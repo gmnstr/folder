@@ -49,42 +49,16 @@ explicitly:
 - `VERIFY_CT`: the id of the container to run in.
 - `VERIFY_SSH_KEY`: the identity file for that ssh target.
 
-Plain `cargo test` needs none of them. Without the container run, the Lean and OC2
+Plain `cargo test` needs none of them. Lean (`lake`) is not installed on every
+verification host — including the gate host — so the Lean steps execute in the
+container run, not on the host itself. Without the container run, the Lean and OC2
 steps are not part of the result.
 
-## Review loop
-
-A review round ends when its findings are triaged, not when the list is empty.
-
-Every finding gets one label, by what fixing it would change:
-
-- **behaviour** — a demonstrated wrong behaviour: a case that shows the code doing
-  something other than what the contract says. Blocks the round.
-- **contract** — the contract, a spec or an evidence claim describes the code as
-  doing something it does not do. Blocks the round.
-- **documentation** — wording, ordering, a stale count, a reference that no longer
-  resolves, a section that no longer matches its own index. Does not block.
-
-An untested path is a **coverage gap**, not a behaviour finding. Missing coverage
-says nothing about whether the code is wrong, so it is not evidence of a defect and
-does not block on its own: record the gap, label it documentation unless an evidence
-claim rests on it (then the claim is the contract finding), and batch it. A finding
-that cannot be demonstrated yet is reported as suspected, together with what would
-settle it, and stays out of the blocking set until it is demonstrated. A round that
-demonstrates nothing does not need a blocker to justify its end.
-
-Behaviour and contract findings are remediated and re-verified in the round. A
-documentation finding is recorded and batched: the round closes with it still open,
-and the batch is applied at the end of the phase rather than reopening the loop.
-Re-review after the round covers a behaviour or contract fix that landed after it;
-the documentation batch does not earn another round of its own.
-
-Verification is split the same way. `./verify.sh` is run as often as the tree
-changes and says `iteration` while anything is uncommitted. The full evidence
-record — a green `evidence:` run on a clean tree in both repositories, naming the
-commit it tested — is produced once that pair has stayed stable through a whole
-round, not per fix. An earlier green run is a working signal about a tree, not
-evidence about a commit.
+`./verify.sh` is run as often as the tree changes and says `iteration` while
+anything is uncommitted. The full evidence record — a green `evidence:` run on a
+clean tree in both repositories, naming the commit it tested — is produced once
+that pair has stayed stable, not per fix. An earlier green run is a working signal
+about a tree, not evidence about a commit.
 
 ## Mutation check (do the tests discriminate?)
 
@@ -170,10 +144,10 @@ The tables name each mutant's disabled guard and the tests that catch it:
 | S51 | rendering rebuilds a block on every message | `rendering_a_wide_block_costs_work_proportional_to_its_width`, `rendering_a_wide_block_stays_within_a_small_multiple_of_its_width` |
 | S53 | loading a state skips the projection gate | `recovery_rejects_a_committed_projection_that_dangles`, `recovery_rejects_accounting_for_a_message_outside_the_binding`, `recovery_rejects_coverage_by_a_block_that_does_not_cover_the_message` |
 
-Forty-seven mutants cover the file-backed store in `src/store/` — the canonical codec,
-the frame and preamble, the append protocol and its rollback, the recovery
-classification and the rollback floor. They run the store's own suites, because a
-store check has no business being caught by a conformance test:
+The mutants in the table below cover the file-backed store in `src/store/` — the
+canonical codec, the frame and preamble, the append protocol and its rollback, the
+recovery classification and the rollback floor. They run the store's own suites,
+because a store check has no business being caught by a conformance test:
 
 | mutant | disabled guard | caught by |
 |---|---|---|
@@ -226,9 +200,9 @@ store check has no business being caught by a conformance test:
 | S50 | the floor is decoded at whatever length the file has | `a_floor_record_with_trailing_bytes_is_refused_before_it_is_read`, `a_damaged_floor_fails_closed_instead_of_reading_as_absent` |
 | S52 | the durable recorder skips the shared gate | `the_durability_gate_refuses_a_projection_recovery_would_reject`, `the_durability_gate_refuses_a_state_that_recovery_would_reject` |
 
-Two adapter mutants run the same way, against the real `acp-project` binary and
-`demo/codex-live/checks/lifecycle.ts` — they are the evidence that the *host*
-obligations of findings 2 and 3 are discriminated, not merely the kernel ones:
+The adapter mutants in the table below run the same way, against the real
+`acp-project` binary and `demo/codex-live/checks/lifecycle.ts` — they are the
+evidence that the *host* obligations are discriminated, not merely the kernel ones:
 
 | mutant | disabled host obligation | caught by |
 |---|---|---|
@@ -258,13 +232,6 @@ untracked set before and after the run (`TREE` / `TREE-AFTER`; the log file itse
 is excluded from the worktree digest because the run rewrites it), and exits
 non-zero if the two differ. Pass a log path outside the checkout so the
 `TREE` block names a clean tree.
-
-How to read the blind-review record: the pinned copies of `docs/kernel-v2-contract.md`
-are the *branch's own* contract, so they show what the branch claims, not what an
-independent party decided. `docs/contract.md` and `docs/recovery-contract-spec.md`
-predate the branch and were edited only where the recovery spec prescribes; their
-base-commit text is `git show 366c7fe:docs/…`.
-
 
 ## Structural gate
 

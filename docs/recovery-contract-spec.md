@@ -144,8 +144,11 @@ pub enum RecoverError {
 
 impl Host {
     /// First start of a store: no durable state yet.
-    pub fn bootstrap(store: StoreId, history: History, incarnation: Incarnation)
-        -> Result<Host, HostError>;
+    pub fn bootstrap(history: History) -> Result<Host, RecoverError>;
+
+    /// First start under a declared store and lifetime (the fenced form).
+    pub fn bootstrap_with(store: StoreId, history: History, incarnation: Incarnation)
+        -> Result<Host, RecoverError>;
 
     /// Open a recovered store under a freshly minted identity.
     pub fn recover(point: RecoveryPoint, history: History, log: Log, incarnation: Incarnation)
@@ -279,17 +282,17 @@ ordering simplification the split buys.
 
 **Rollback axis (one rule).** The floor MUST never lead the log:
 
-- **C1** The floor is advanced **after** the payload carrying that `rollback_seq` is
+- **O1** The floor is advanced **after** the payload carrying that `rollback_seq` is
   durable (payload + commit record both present). Advancing it earlier means a crash
   between the two writes leaves `floor > log`, and the next *legitimate* restart is
   refused — a false rollback.
-- **C2** The floor MAY lag arbitrarily. Lag costs detection window only: a rollback
+- **O2** The floor MAY lag arbitrarily. Lag costs detection window only: a rollback
   to a log whose seq is at or above the floor goes undetected.
-- **C3** Initial floor is 0 (`RecoveryPoint { rollback_floor: Some(RollbackSeq(0)) }`),
+- **O3** Initial floor is 0 (`RecoveryPoint { rollback_floor: Some(RollbackSeq(0)) }`),
   valid for the first bootstrap and for any number of restarts of the same log.
-- **C4** Recovery writes nothing (A5); the first post-recovery durable write is the
+- **O4** Recovery writes nothing (A5); the first post-recovery durable write is the
   host's choice, and the floor advances only after it.
-- **C5** The log's torn-tail rule is unchanged and independent: an unpaired tail is
+- **O5** The log's torn-tail rule is unchanged and independent: an unpaired tail is
   discarded, never repaired by the floor. A floor never compensates for a torn tail,
   and a torn tail never advances the floor.
 
@@ -298,7 +301,7 @@ ordering simplification the split buys.
 | after payload+commit, before floor advance | seq N | ≤ N−1 | accepted; detection window narrowed |
 | between payload and commit | seq N−1 | ≤ N−1 | torn tail discarded, accepted |
 | after floor advance, before response | seq N | = N | accepted, idempotent |
-| floor advanced first (violating C1) | seq N−1 | = N | **refused** — false rollback, host bug |
+| floor advanced first (violating O1) | seq N−1 | = N | **refused** — false rollback, host bug |
 | restore of an older log with a current floor | seq < floor | = N | `RollbackDetected` (G2) |
 | restore of an older log and an older floor | seq = floor | older | accepted; G2 lost, G1 still holds via fresh identity |
 
@@ -316,13 +319,13 @@ source.
 | R3 | A pre-recovery reference fails `StaleIncarnation`, before epoch/view/content are even examined. | ambiguous diagnosis, stale acceptance |
 | R4 | A reference from another store fails `ForeignStore`, checked first. | cross-store aliasing |
 | R5 | `recover` with `rollback_floor: Some(f)` where `recovered.rollback_seq < f` fails `RollbackDetected`. | silent adoption of a stale log |
-| R6 | The floor never exceeds the newest durable `rollback_seq` (host ordering, C1). | false rollback refusals |
+| R6 | The floor never exceeds the newest durable `rollback_seq` (host ordering, O1). | false rollback refusals |
 | R7 | A refusal leaves the log and floor untouched and adopts nothing (A5). | half-adopted recovery |
 | R8 | Adopting a new identity never resurrects a capability from an earlier one, including after a self-consistent restore. | the §10 counterexample |
 | R9 | `rollback_floor: None` yields G1 and never G2, with no other behavioural difference (A6). | coupling the axes |
 | R10 | Recovered durable views from an older incarnation remain *loadable* and their refs *fail*. A payload written before the presentation lease existed may hold more views than the kernel now keeps: recovery still loads it and trims the set to the newest `kernel::MAX_RETAINED_VIEWS`, so the store stays readable and only the presentations beyond the lease are gone (their refs fail as any evicted view's do). | bricking a legitimate store |
 | R11 | Identity reuse of the recovered value fails `IdentityReuse` (A2). | silent collision from a stuck source |
-| R12 | A torn tail is discarded and never advances the floor (C5). | detecting a rollback that did not happen |
+| R12 | A torn tail is discarded and never advances the floor (O5). | detecting a rollback that did not happen |
 | R13 | No API accepts an identity from a previous recovery; continuity is host remapping (§6.3), not adoption (A8). | a mode switch that re-creates the §10 revival |
 
 ---

@@ -15,9 +15,9 @@ The slice kernel can fold a span, account for it, and render it. It cannot:
 | Gap | Evidence |
 |---|---|
 | restore anything | no `Op` other than the two fold forms |
-| fold a summary | `check_overlap` reads direct covers only (`src/kernel/fold.rs:125-132`), and a range cannot name a block (`RangePoint` absent) |
+| fold a summary | `check_overlap` reads direct covers only (`check_overlap` in `src/kernel/fold.rs`), and a range cannot name a block (`RangePoint` absent) |
 | keep an earlier block across a later commit | `accept` replaces `accounting` wholesale (`src/kernel.rs:696`); a host must restate every disposition and a restated `retain` silently drops the earlier block's covers |
-| bind a proposal to what the model saw | `issue_view` presents history messages only (`src/kernel.rs:545-579`); summaries have no reference |
+| bind a proposal to what the model saw | `issue_view` in `src/kernel.rs` presents history messages only; summaries have no reference |
 | retire a block | blocks are immutable and permanent (`src/kernel.rs:93-100`) |
 | identity-fence a recovery | no store/incarnation in code; `docs/recovery-contract-spec.md` is normative but unimplemented |
 | decide *when* to fold | `tier` is carried, never chosen |
@@ -69,7 +69,7 @@ Active ──Restore──▶ Active+restored ──Refold──▶ Active (summ
   consumed a child still stands for the child's messages, and a line naming the
   child's summary is not the material the child stands for — exposing the summary
   would let a refold rewrite the parent over text the host never displayed.
-* `Refold` is a refold-in-place (contract `E10`): same identity, same sources,
+* `Refold` is a refold-in-place: same identity, same sources,
   same children, same tier unless re-declared, summary replaced, `restored`
   cleared, `refolds` incremented. Eligibility requires that the block be
   restored. Historically this was also stated as requiring that every active
@@ -132,7 +132,7 @@ predicate, `src/kernel.rs:417-435`):
   withdraws coverage while every message keeps its own disposition; a commit may
   not *create* a coverless block (`Defect::UncoveredBlock`);
 * a cover names an active block of this epoch that transitively represents the
-  message (`check_cover`, `src/kernel.rs:1699-1718`, sharing one cached source set per block).
+  message (`check_cover` in `src/kernel.rs`, sharing one cached source set per block).
 
 ### D4 — Nested folds are declared, not inferred
 
@@ -153,8 +153,8 @@ said which summaries it stands on.
 
 ### D5 — Proposal atomicity is unchanged, and now covers block actions
 
-`prepare` stays pure; `accept` revalidates and mutates only after every check
-passes (`src/kernel.rs:619-706`). The candidate becomes
+`prepare` stays pure; `accept` in `src/kernel.rs` revalidates and mutates only
+after every check passes. The candidate becomes
 `{blocks, actions}`: block creation, restoration, refolding, unfolding and
 retirement are all part of the same all-or-nothing transaction, and `PlanDrift`
 compares the whole plan.
@@ -174,8 +174,7 @@ Implemented per `docs/recovery-contract-spec.md`:
   never derived, never incremented. Recovery rejects the identity it just
   recovered (`RecoverError::IdentityReuse`) instead of quietly minting a new one,
   because "a fresh identity" derived from remembered state is what the spec shows
-  to be unsound (`docs/recovery-contract-spec.md` §2, `tests/conformance.rs`
-  on PR #1).
+  to be unsound (`docs/recovery-contract-spec.md` §2; see `tests/conformance.rs`).
 * `RollbackSeq(u64)` — the durable commit position, with a floor the host
   supplies from outside the log. `RecoverError::RollbackDetected` when the
   durable state sits below the floor.
@@ -282,7 +281,7 @@ edge, and (c) the redistribution below.
   `transitive_sources` (so `CoverNotInBlock`, `TierBelowChild`, retrieval,
   discovery provenance and reconciliation all see copied material), in
   `check_acyclic`, and in `check_block_shape`. A copy is therefore invalidated when
-  what it copied is invalidated (§9), and a strict exclusion inside a copied
+  what it copied is invalidated (§8), and a strict exclusion inside a copied
   block's provenance stops that block rendering, exactly as for a folded
   provenance.
 
@@ -536,9 +535,10 @@ files and is the durable authority (`docs/durable-store.md` §1).
    host asks for one (`issue_render_view`) and is immutable, but it is a lease, not
    a cache: the kernel re-renders from history on every call, never reuses an
    earlier projection because "nothing changed", and keeps at most
-   `MAX_RETAINED_VIEWS` presentations in total (§10).
-9. **One journal diagnostic is coarse** (`src/journal.rs:225`): a
-   payload followed by a non-commit record can report `expected == found` when
+   `MAX_RETAINED_VIEWS` presentations in total (§9).
+9. **One journal diagnostic is coarse** (`mismatch` in `src/journal.rs`, producing
+   `RecoverError::PayloadMismatch`): a payload followed by a non-commit record
+   can report `expected == found` when
    the declared revision matches what the position should hold. Fail-closed
    behaviour is unaffected; the message stays until the byte codec lands.
 10. **The lifetime ledger grows with every recovery.** `State.spent` records every
@@ -628,7 +628,7 @@ tests, by claim:
 | unfolding stands every message again | `tests/lifecycle.rs::unfolding_stands_every_message_again_in_the_next_render_view` |
 
 This table is the stage 2–3 record and stops where that stage did: the
-decomposition claims of D11–D12 have their own table in §8.4, and the counts quoted
+decomposition claims of D11–D12 have their own table in §7.4, and the counts quoted
 below are the stage 2–3 suite, not the current one.
 
 The two cost claims are allocation counts, not timings: a timing assertion on a
@@ -636,13 +636,12 @@ shared machine is a flake, and the defect they pin (`check_accounting_state` and
 `render` walking the material instead of the block) is structural
 (`tests/projection_cost.rs` module doc).
 
-What this resolved from `docs/contract.md` §8 (unresolved design decisions):
-restoration (item 4) now has a lifecycle and an invariant, and reference
-lifetime (item 7) is decided by the `BlockRef`/`MsgRef` scope tuple plus the
-incarnation fence. Still open there: pinning default (item 1), tool structure
-(item 2), rewrite continuity (3 — partially: `carry` covers the projection, not
-the capability), budget acceptance (5, now host policy in `budget`), persistence
-boundary (6), summary trust (8, unchanged by D9).
+What `docs/contract.md` §8 (Resolved design cross-references) records is pinned
+here: restoration now has a lifecycle and an invariant, and reference
+lifetime is decided by the `BlockRef`/`MsgRef` scope tuple plus the
+incarnation fence. That section cross-references persistence to
+`store::DurableHost` and the recovery contract (`R1`–`R13`), and summary trust
+to D9; it no longer lists open design items.
 
 Suite: the library's unit tests plus the integration suites in `tests/`, with one
 `compile_fail` doctest guarding
@@ -656,12 +655,12 @@ development; each one fails on the pre-repair revision and passes here.
 (`src/bin/lifecycle-demo.rs`); the host adapter carries the same transitions
 over the line protocol (`demo/codex-live/project/src/main.rs`, `{"type":"lifecycle"}`).
 
-## 8. Frontier decomposition (stage 4 record)
+## 7. Frontier decomposition (stage 4 record)
 
 This section records what D11 and D12 became in the tree, which tests pin them,
 and the two arguments that are easy to state wrongly.
 
-### 8.1 Surface
+### 7.1 Surface
 
 | item | shape |
 | --- | --- |
@@ -679,7 +678,7 @@ anyway: a standalone fold that only copies a block would produce a block with
 no coverage of its own, which K2 already refuses as
 `Defect::UncoveredBlock`.
 
-### 8.2 Reuse of the fold rule
+### 7.2 Reuse of the fold rule
 
 Parts re-attribute material the replaced block currently covers, so the overlap
 test had to learn about supersession. `Kernel::check_overlap` now takes
@@ -689,7 +688,7 @@ folding part passes `Some(target)`. Consumed children need no exception: their
 coverage was already remapped to the target when they were consumed, so a part
 that folds a child's span meets only the target's cover.
 
-### 8.3 Two arguments, stated correctly
+### 7.3 Two arguments, stated correctly
 
 **Redistribution is not disposition-driven.** "One cover per message" alone does
 not make the intersections disjoint — it only makes the *result* disjoint once
@@ -712,7 +711,7 @@ chain — each hop copies the block the previous hop produced, so the tail reach
 the root's material only through the middle — and shows that rewriting the root
 invalidates both copies, both rollups that the parts replaced, and nothing else.
 
-### 8.4 Tests
+### 7.4 Tests
 
 `tests/frontier.rs` covers the decisions directly: redistribution with
 no disposition at all, retired-child copies, frontier containment, overlapping
@@ -731,7 +730,7 @@ now assert that shared anchors *render* in the leading zone while a forged
 duplicate earliest-cover (`at`) token is still refused, and discovery asserts
 that a hit's anchor moves with `at`.
 
-### 8.5 Store format
+### 7.5 Store format
 
 `Retirement::Decomposed`, `Block.copied` and `Op::Decompose` are new payload
 content, so payload frames carry one more kind (`KIND_PAYLOAD_V2 = 3`) while the
@@ -739,7 +738,7 @@ envelope format stays 1.0 (`docs/durable-store.md` §2.2). Old frames keep their
 kind and decode exactly as before, through `decode_state_v1`, with `copied`
 defaulting to empty; new appends use kind 3; no store is rewritten in place.
 
-### 8.6 Limits
+### 7.6 Limits
 
 * Parts are new blocks with new identities; the target's `BlockRef` is invalid
   after the commit, and `Retirement::Decomposed` carries the part ids precisely so
@@ -751,7 +750,7 @@ defaulting to empty; new appends use kind 3; no store is rewritten in place.
   part's summary renders as its own leading-zone entry and never nested inside
   its siblings.
 
-### 8.7 Parts that receive no coverage
+### 7.7 Parts that receive no coverage
 
 D11 redistributes the intersection of the replaced block's current covers with each
 part's provenance. That intersection can be empty for a given part, and D11 says
@@ -784,11 +783,11 @@ neither a redistributed default nor coverage from a child it consumes in the sam
 proposal is a coverless block, and the decomposition is refused as a whole,
 atomically, exactly as an ordinary fold would be for a block nothing covers.
 
-The frozen requirement does not settle this case: it constrains *how* the replaced
-block's coverage moves — intersections, disjointness, no invention — and is silent
-on whether a part that receives none of it must be accepted. The bar therefore comes
-from an existing kernel invariant (D3, K2), not from the requirement, and should be
-read that way rather than as a frontier decision the requirement endorsed. A caller
+The D11 redistribution rule above does not settle this case: it constrains *how* the
+replaced block's coverage moves — intersections, disjointness, no invention — and
+is silent on whether a part that receives none of it must be accepted. The bar
+therefore comes from an existing kernel invariant (D3, K2), not from D11, and
+should be read that way rather than as a frontier decision D11 endorsed. A caller
 that wants coverage-free parts is asking to relax D3, which is a separate decision
 and outside this record.
 
@@ -807,10 +806,11 @@ same plan shape with a non-empty intersection commits. On the formal side,
 `empty_intersection_is_refused_and_nonempty_is_accepted` measures the same pair
 against the Lean statement `Acp.no_decomposes_of_uncovered`, and
 `part_claimed_by_neither_redistribution_nor_a_consumed_child_is_refused` isolates
-the unclaimed part behind withdrawn dispositions (its D17), the legal twin being
+the unclaimed part behind withdrawn dispositions (external formal probe D17 in
+`tests/formal_correspondence.rs`), the legal twin being external formal probe
 D16 `child_consuming_part_may_take_nothing_from_redistribution`.
 
-## 9. Invalidation retires, it does not delete (step 2 record)
+## 8. Invalidation retires, it does not delete (step 2 record)
 
 Reconciliation used to remove invalid blocks from `state.blocks`. Every name that
 pointed at a removed block then had to be dropped as well — a `children` entry, a
@@ -885,7 +885,7 @@ its copies and the epoch it was written in, and only its status changes.
   `a_copy_must_reuse_the_summary_of_the_block_it_copies`,
   `a_copy_of_a_copy_reads_the_same_material_and_tier`).
 
-### 9.1 Store format
+### 8.1 Store format
 
 `Retirement` gained a fourth tag: `0 = Unfolded`, `1 = Consumed`, `2 = Decomposed`,
 `3 = Invalidated`. Nothing else in the payload changed, so the per-frame kind
@@ -893,7 +893,7 @@ its copies and the epoch it was written in, and only its status changes.
 written by an earlier build simply never contains a tombstone because it could not
 produce one.
 
-### 9.2 Tests
+### 8.2 Tests
 
 `tests/frontier.rs` covers the shape directly: B′ surviving an invalidated producer,
 a live block naming a retired intermediate, recovery refusing a live block, a
@@ -908,7 +908,7 @@ naming a live child.
 ranges, block actions and rewrites, and carries a copy edge in its provenance walk,
 so the exclusion invariant is enforced through decomposed states too.
 
-## 10. Presentation views are a bounded lease (step 5 record)
+## 9. Presentation views are a bounded lease (step 5 record)
 
 A view is the only thing a caller can cite, so it has to outlive the projection that
 produced it — but it is not durable evidence, and it is stored in the accepted state.

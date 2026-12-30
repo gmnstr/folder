@@ -1,6 +1,6 @@
 # Discovery contract — scopes, disclosure, identity, freshness
 
-Status: Phase 2 slice 1. Normative for
+Status: Experimental / pre-1.0, verification-first. Normative for
 `src/discovery.rs`. It defines the semantics *before* the code, and it is subordinate to
 [`contract.md`](contract.md) (C1, C2, C3, C6) and to
 [`kernel-v2-contract.md`](kernel-v2-contract.md).
@@ -28,8 +28,8 @@ Three scopes exist; two are implemented in this slice.
 | `Retired` | Retired, invalidated and historical material. | **deferred — refused, never answered** |
 
 `Scope::Retired` returns `Error::Unsupported`. It cannot be reached by widening a
-query, changing a limit, or leaving a field empty. This is deliberate: the
-roadmap makes historical disclosure optional, and
+query, changing a limit, or leaving a field empty. This is deliberate: historical
+disclosure is optional under this contract, and
 [`retrieval.rs`](../src/retrieval.rs) refuses a retired block because "a retired
 block is provenance, not projection". Implementing a scope that resurrects
 withdrawn text would be a disclosure decision, not a code decision, so the slice
@@ -37,13 +37,13 @@ refuses loudly and the operator decides later whether the scope should exist.
 
 ### Disclosure rules
 
-- **D1 — current means rendered.** `Visible` discloses the rendered projection,
+- **DR1 — current means rendered.** `Visible` discloses the rendered projection,
   not the binding and not the block table. A message covered by an active block
   is not disclosed by `Visible`; the summary stands for it.
-- **D2 — summaries are disclosed as summaries.** A summary hit reports the
+- **DR2 — summaries are disclosed as summaries.** A summary hit reports the
   summary text plus the block's provenance. The underlying text is not disclosed
   by `Visible`, even when the query matches it.
-- **D3 — one tier, on request.** Behind-summary disclosure requires the caller to
+- **DR3 — one tier, on request.** Behind-summary disclosure requires the caller to
   name the block. Nested blocks stay folded: the material shows the direct
   sources verbatim and each nested block as one summary line — a block consumed by
   this one, or the block a `copy_of` frontier part stands on, which is retired into
@@ -57,16 +57,16 @@ refuses loudly and the operator decides later whether the scope should exist.
   covers any more is inert"). Reading behind it would disclose material the
   projection does not stand for, so that request fails with
   `Error::NotDisclosed { block }` rather than answering.
-- **D4 — omission stays omitted.** An omitted message is not disclosed by any
+- **DR4 — omission stays omitted.** An omitted message is not disclosed by any
   scope, and `Visible` does not disclose it as a gap either.
-- **D5 — appended-but-unfolded text is current.** A message the host appended
+- **DR5 — appended-but-unfolded text is current.** A message the host appended
   after the last commit is rendered verbatim by the kernel, so it is disclosed by
   `Visible` as current material. The projection never drops an append.
-- **D6 — retired text is never current.** A retired block, and the messages it
+- **DR6 — retired text is never current.** A retired block, and the messages it
   stood for, are not disclosed by `Visible` or by `BehindSummary`. The second
   fails with `Error::Unavailable`; the first simply does not produce a hit.
-- **D7 — a hit is a description, not a handle.** See §3.
-- **D8 — matching is literal.** Case-insensitive substring matching over the
+- **DR7 — a hit is a description, not a handle.** See §3.
+- **DR8 — matching is literal.** Case-insensitive substring matching over the
   disclosed text. Ordering is projection order (messages and summaries as
   rendered). No scoring, no fuzzy matching, no ranking. An empty pattern is
   refused (`Error::EmptyQuery`) rather than matching everything.
@@ -237,8 +237,8 @@ the second, both already published and neither touched here.
 
 ## 7. Block inspection
 
-`search` answers "what matches this pattern". Inspection answers the other question
-the roadmap names: "what is this block?" — its structural status, its tier, what it
+`search` answers "what matches this pattern". Inspection answers the complementary
+question: "what is this block?" — its structural status, its tier, what it
 stands for, what remains readable from it — without disclosing text the projection
 does not stand for.
 
@@ -255,7 +255,7 @@ Inspection applies the same fences, in the same order, that `recheck` applies to
 existing hit, so the first failing fence names the reason:
 
 1. the block is absent from accepted state → `Error::Unknown { block }`;
-2. the block is retired → `Error::Unavailable { block, retirement }` (§2 D6). The
+2. the block is retired → `Error::Unavailable { block, retirement }` (§2 DR6). The
    retirement is the block's terminal status — `Unfolded`, or `Consumed(parent)` —
    and no tier, coverage, child list or summary text is returned with it;
 3. the projection does not render → `Error::Unrenderable(ProjectionError)`; an
@@ -279,15 +279,15 @@ before any field is read out.
 | field | meaning |
 | --- | --- |
 | `address` | the same descriptive `Address` a hit carries, with `Target::Block { id, anchor, summary_version }` and no view field (§3). When the summary is shown the anchor is `Rendered::Summary::at` (the earliest message the block currently covers — provenance metadata, not the summary's position in the leading zone); when it is not shown there is no such `at`, so the block's provenance anchor (its first transitive source, the number `Kernel::block_ref` would report) stands in — a fallback token, not a position. There is no default token at all: a block with neither is `Error::Unanchored { block }`. |
-| `disclosure` | `Shown` when the render plan emits a summary slot for this block, `Hidden` when it does not. A block is never `Omitted`: omission is about messages (§2 D4). |
+| `disclosure` | `Shown` when the render plan emits a summary slot for this block, `Hidden` when it does not. A block is never `Omitted`: omission is about messages (§2 DR4). |
 | `tier` | the block's tier rung (`Block::tier`). |
 | `covers` | every message the block transitively stands for — the same set `Provenance::covers` reports, from `Kernel::transitive_sources`. |
 | `children` | the blocks it consumed, as recorded in `Block::children`. A `copy_of` frontier part consumes nothing: its provenance sits in `Block::copied`, it is absent here, and its material still appears in `covers` and in the one-tier read. |
-| `depths` | the retrieval depths the *current projection* makes available for this block: `[OneTierUp, Full]` when `Shown`, empty when `Hidden`. A hidden block is refused by `Scope::BehindSummary` with `Error::NotDisclosed` (§2 D3), so naming a depth would advertise a read the disclosure rules refuse. Capability reported, never performed. |
+| `depths` | the retrieval depths the *current projection* makes available for this block: `[OneTierUp, Full]` when `Shown`, empty when `Hidden`. A hidden block is refused by `Scope::BehindSummary` with `Error::NotDisclosed` (§2 DR3), so naming a depth would advertise a read the disclosure rules refuse. Capability reported, never performed. |
 | `hit` | `Some(Found)` exactly when `disclosure` is `Shown` — a summary hit (`Scope::Visible`, `Status::Summarised`) quoting the block's recorded summary. `None` when `Hidden`. |
 
-**D9 — inspection reports structure, never undisclosed text.** Inspection names a
-block explicitly, which is D3's precondition, but naming is not sufficient there
+**DR9 — inspection reports structure, never undisclosed text.** Inspection names a
+block explicitly, which is DR3's precondition, but naming is not sufficient there
 either: when an explicit `Disposition::retain` has withdrawn the block's coverage,
 the block is accepted state while the projection prints its messages verbatim and no
 summary slot stands for it. Inspection still reports the structure — tier, covered
@@ -361,7 +361,7 @@ fences second.
 | `tiers` | accepted (non-retired) blocks per tier rung, ascending — the compression structure that exists now. A rung with no block is absent rather than reported as zero |
 
 **Retired blocks are counted, never described.** The counts name no summary, no
-cover set and no child list, so D6 holds: historical material stays undisclosed. A
+cover set and no child list, so DR6 holds: historical material stays undisclosed. A
 count is not disclosure in the §3 sense either — it is a property of accepted state
 that any `&Kernel` holder derives from `state().blocks`.
 
@@ -374,14 +374,15 @@ individual blocks through `inspect`/`recheck` (§4, §7).
 ### Non-claims
 
 No compressible-region policy (`policy::next_fold`) and no budget or token estimate
-(`budget::estimate_tokens`) is reported: the roadmap defers those to Phase 3, and a
-token figure here would be the named-estimator question this slice does not answer.
+(`budget::estimate_tokens`) is reported: both are deferred beyond this contract, and
+a token figure here would be the named-estimator question this contract does not
+answer.
 No ranking, no index, no per-message enumeration, no view or ref minted, and no
 authority beyond §3 and §6.
 
 ## 9. Acceptance mapping
 
-| roadmap requirement | where |
+| requirement | where |
 | --- | --- |
 | scopes and disclosure rules defined before code | this document, §2 |
 | results identify scope, status, typed identity, provenance | `Found`, §5 |
@@ -390,11 +391,11 @@ authority beyond §3 and §6.
 | results do not mutate accepted state | §1; `discovery_is_a_read` |
 | resolve through the hierarchy | `BehindSummary` + `Provenance.covers/children` |
 | stale/unavailable references fail explicitly | §4, `Error::Unavailable`, `Error::NotDisclosed` |
-| deterministic lexical search, no index | §2 D8 |
+| deterministic lexical search, no index | §2 DR8 |
 | inspect provenance, tier, coverage, relationships, status, depths | §7 `Inspection` |
-| inspection discloses no material the projection does not show | §7 D9; `a_block_the_projection_does_not_show_is_inspected_without_its_summary` |
+| inspection discloses no material the projection does not show | §7 DR9; `a_block_the_projection_does_not_show_is_inspected_without_its_summary` |
 | inspection is a pure read that mints no view or ref | §7; `inspection_is_a_read_that_mints_nothing` |
 | status for compression structure and existing blocks | §8 `StructuralStatus` |
 | structural status is a pure read | §8; `status_is_a_read_that_mints_nothing` |
-| no policy or budget exposure (deferred to Phase 3) | §8 non-claims |
+| no policy or budget exposure (deferred) | §8 non-claims |
 | tests: empty, stale, invalidated, disclosure boundaries | `src/discovery.rs` test module |

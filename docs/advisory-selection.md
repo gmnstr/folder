@@ -1,9 +1,9 @@
 # Advisory selection beyond the oldest prefix
 
-**Status:** Phase 3 slice, additive, still advisory. It changes no kernel rule and no
-contract file. `src/policy.rs` was untouched by this slice, and `next_fold` still means
-exactly what the compression-slice note says it means. Inside the advisory layer this slice adds a
-policy field and a function — `SelectionPolicy::min_release` and `selection::select_with`
+**Status:** Experimental / pre-1.0, verification-first; additive and still advisory. It
+changes no kernel rule and no contract file. `src/policy.rs` was untouched by this slice, and
+`next_fold` still means exactly what `docs/api.md` documents for it. Inside the advisory layer
+this slice adds a policy field and a function — `SelectionPolicy::min_release` and `selection::select_with`
 — which adds to a type the layer owns and changes no kernel contract.
 
 ## What this slice is for
@@ -91,13 +91,15 @@ never-bound material and is ordinary to summarise. The retry is what keeps that 
 directions: `a_group_cut_by_the_recent_tail_does_not_starve_the_prefix` shows the material in
 front of a group that crosses the recent tail being proposed and committed on its own.
 
-A pin never sits *inside* a run, which is worth saying because it explains what the retry is
-actually for. A block renders a summary slot at the position it stands for, and a summary
-slot ends a run — so the run a pin is in ends immediately behind it, and a covered message
-that is not retained does not render at all. The block whose text came back inline is the
-opposite case: it renders no summary slot, so it leaves one run standing and refuses spans
-inside it. `material_between_two_refusals_is_still_proposed` is built on exactly that: a
-restored block over messages one and two, a group across the recent tail, and messages two
+A pin can sit in a run, which is worth saying because it explains what the retry is
+actually for. Its block renders its summary once in the single leading zone, ahead of
+all verbatim messages, not at the pin — so no summary slot ends the run behind the pin.
+The pinned message itself still renders verbatim in the run after that zone, and windows
+containing it are refused; the retry is what finds a window stepping around it. A covered
+message that is not retained renders nothing verbatim. The block whose text came back
+inline is the parallel case: it renders no summary slot, so it leaves one run standing and
+refuses spans inside it. `material_between_two_refusals_is_still_proposed` is built on exactly
+that: a restored block over messages one and two, a group across the recent tail, and messages two
 through five legal in between — no prefix and no suffix survives both refusals, but the
 window does, and shrinking from the ends alone would have proposed nothing.
 
@@ -162,8 +164,9 @@ changes it, and so changes which spans clear the floor. Gross is not net: net sa
 summary text the host is about to write and any residue the fold retains, and neither exists when
 `select` runs — the summary is the host's to compose, and its length is unknowable at selection
 time. A host that needs a net figure computes it after writing the summary.
-`SelectionPolicy::min_release` (default `0`, which proposes exactly what the layer proposed
-before) refuses a candidate whose *gross* release falls below the floor. Three consequences:
+`SelectionPolicy::min_release` (`0` when the caller writes it — `SelectionPolicy` has no
+`Default` to supply it — which proposes exactly what the layer proposed before) refuses a
+candidate whose *gross* release falls below the floor. Three consequences:
 
 - The comparison is `estimated_release < min_release`, so a span at exactly the floor is
   proposed. `a_span_at_exactly_the_release_floor_is_proposed` pins that boundary.

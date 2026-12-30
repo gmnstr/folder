@@ -244,7 +244,7 @@ constant, while the file's length no longer sets it.
 
 [`docs/durable-store.md`](durable-store.md) is the reference for the wire
 format, the recovery classification rule, the full evidence boundary and the
-residual limitations (manual compaction only, no segment rotation, no
+residual limitations (manual compaction only, no segment rotation,
 no cross-process lock beyond the advisory sidecar lock, no authentication, device flush semantics assumed,
 trusted-assembler surface unchanged).
 
@@ -290,7 +290,7 @@ schema, so the demo runs without an out-of-tree transcript.
 ## Reversible lifecycle
 
 A fold is no longer one-way. [`docs/kernel-v2-contract.md`](kernel-v2-contract.md)
-records the decisions (D1–D10), the block lifecycle and the invariants; the code
+records the decisions (D1–D12), the block lifecycle and the invariants; the code
 implements them:
 
 - **Block identity is allocated once** — `(epoch, BlockId)` — and never reused.
@@ -323,7 +323,7 @@ The kernel is authoritative over accepted state and calls none of these:
 - `src/policy.rs` — `next_fold(history, view, keep_recent) -> Option<FoldCandidate>`:
   the oldest foldable run, never cutting into the recent tail, never spanning a
   message the projection hides, and never splitting a group.
-- `src/budget.rs` — `estimate_tokens` (chars/4), `view_tokens`, `over_budget`,
+- `src/budget.rs` — `estimate_tokens` (`CharsPerToken` via `div_ceil(4)` — ceil division; no float rounding), `view_tokens`, `over_budget`,
   `nudge_due_with(threshold, ..)`, the growth gate with the threshold passed in by
   the caller. The kernel carries no default threshold.
 - `src/tiers.rs` — `SUMMARY`/`ROLLUP`/`ARCHIVE`, `deeper`, `for_children`.

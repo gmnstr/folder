@@ -3,7 +3,7 @@
 ## Discuss first
 
 Open an issue before you open a pull request. Describe the problem, the
-change you have in mind, and which part of the roadmap it touches. A short
+change you have in mind, and which part of the codebase it touches. A short
 discussion first saves work on both sides, especially for changes to the
 kernel contract or to identity and recovery rules.
 

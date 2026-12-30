@@ -3,8 +3,7 @@
 A real `codex exec` session whose model-visible conversation is produced by the kernel in
 this repository. Codex runs unmodified (vendor build `codex-cli 0.165.0-alpha.1.2`,
 `wire_api = "responses"`); nothing in Codex is patched, and the vendor ACP hook
-(`[acp] enabled`) is switched **off** — the projection here comes from `folder_core`, not from
-the TypeScript kernel.
+(`[acp] enabled`) is switched **off** — the projection here comes from `folder_core`.
 
 This is an integration demonstration, not part of the kernel crate and not a supported
 product. The kernel stays a library; everything below is a shim around it.
@@ -86,7 +85,7 @@ refused with 502 and `path:"fail-closed"`. After a commit, the same two families
 
 - **No model reasoning and no tiers.** The summary text is caller-supplied; there is no
   compression policy, no nudge, no tier promotion. That is deliberate: this exercises the
-  transactional projection, not ACP's policy layer. A real model does answer in the
+  transactional projection, not the policy layer. A real model does answer in the
   `REAL_MODEL` run above, but it is not the model that decides what to fold.
 - **Modest whole-body savings (~1.7 %).** Codex re-sends a ~20 KB `developer` preamble each
   turn, and that preamble is outside the kernel's conversation. Over the span the kernel

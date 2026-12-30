@@ -189,12 +189,15 @@ half of it: `State::validate_provenance` for the block graph
 (`check_block_shape`, `check_retirement_status`, `check_acyclic`) and the projection invariants
 acceptance applies (`UnboundAccounting`, `Contradictory`, `Unaccounted`, `OmittedWithoutReason`,
 `DanglingCover`, `CoverOnRetiredBlock`, `CoverNotInBlock`, `DuplicateBlockPosition`). The last one is
-the renderer's position rule rather than a coverage rule: a summary stands at the first message the
-block currently covers, so two summaries may not be emitted at one message order token. It says
-nothing about provenance — two blocks may share a provenance anchor, since that number answers "what
-does this summary stand for", not "where does it stand" (`docs/kernel-v2-contract.md` D12). Because
-the slot is re-derived from current coverage on every render, a caller that withdraws a cover moves
-a summary's slot instead of colliding with another block's, so that case is legal by construction.
+the earliest-cover marker's uniqueness rule rather than a coverage rule by itself: `at` is
+provenance metadata naming the earliest message a block currently covers, so two blocks may not
+claim the same earliest-covered order token. Summaries themselves render in the leading zone, in
+`BlockId` order ahead of unfolded verbatim messages, not at `at`. It says nothing about the
+provenance anchor (`first_seq`) — two blocks may share a provenance anchor, since that number
+answers "what does this summary stand for", not "where it renders" (`docs/kernel-v2-contract.md`
+D12). Because `at` is re-derived from current coverage on every render, withdrawing a cover changes
+`at` — the earliest-cover provenance metadata — rather than moving a summary to a different render
+slot, so that case is legal by construction.
 The case that remains is exclusion: a commit that excludes an identity a standing block still holds
 in its provenance is refused after publication. `Kernel::accept` therefore applies the whole
 predicate after it publishes and restores the clone it took before, so a state the renderer would
@@ -206,7 +209,7 @@ of its own that recovery deliberately does not share: a candidate may not retain
 than `kernel::MAX_RETAINED_VIEWS` (`DurabilityError::OversizedPresentation { retained, cap }`). Every
 payload carries the whole retained set, so the write side must not let a caller-supplied state widen
 it; the read side instead trims an oversized legacy payload on adoption, because refusing it would
-brick a store this build can still read (`docs/kernel-v2-contract.md` §10). An empty accounting map stays legal —
+brick a store this build can still read (`docs/kernel-v2-contract.md` §9). An empty accounting map stays legal —
 after an invalidating rewrite the projection is a declared gap, and a re-projection is what fills
 it. Recovery validates every state it reads back, and the journal is the only copy that survives a
 process, so a state refused on the way in must be refused on the way out — otherwise the host
@@ -501,8 +504,8 @@ A test that passes proves only that the code agreed with it. `mutants.sh` theref
 guard at a time and requires the store suites to fail: the store mutants (`S1`–`S45`, `S49`, `S50`, `S52`)
 cover the codec's canonicality rules, the preamble and frame checks, the append protocol and its
 rollback, the recovery classification, the checkpoint replacement, the one-pass sink's pairing rules,
-the floor and the recovery-compatible validity gate both recorders share — provenance and, since the
-first whole-artifact review, the projection invariants as well (`S45`). `S49` disables the directory
+the floor and the recovery-compatible validity gate both recorders share — provenance and the
+projection invariants as well (`S45`). `S49` disables the directory
 sync a reopened journal still owes, `S50` lets the floor be decoded at whatever length the file has,
 and `S52` removes the durable recorder's *call* to the shared gate, which the gate's own body mutant
 `S43` cannot show: the gate can be intact while nobody asks it. The catching test for each is listed
@@ -510,22 +513,22 @@ in `docs/verification.md`; whether each is killed is decided by running `./mutan
 count stated here.
 
 The kernel-side mutants in the same round are: `S46` (two blocks may claim one order token),
-`S47` (two blocks may stand at one anchor), `S48` (covered messages rebuild their block on every
-check, caught by `tests/projection_cost.rs`), `S51` (the renderer rebuilds a block on every message,
+`S48` (covered messages rebuild their block on every check, caught by `tests/projection_cost.rs`),
+`S51` (the renderer rebuilds a block on every message,
 caught by the two rendering bounds in the same file) and `S53` (loading a state skips the
 projection gate, the recovery side of the same rule); `M60` (a refusal keeps the state it published
 before it checked — `Kernel::accept` drops the rollback, caught by the conformance withdrawal test
-driving the kernel directly, since the durable host stages a clone and cannot show it). The position
-rule now lives at the gate as well as in
-the renderer, so the renderer's own duplicate-anchor arm is defence in depth: a state that would trip
-it is already refused by `Kernel::from_state`, by the recorders' gate and by `Kernel::accept`. Its
-old mutant, `M36`, therefore cannot be killed by any test that reaches the renderer, and it was
-retired rather than kept as a survivor; the rule it aimed at stays pinned by `S47` and by
-`recovery_refuses_two_blocks_that_claim_one_position`. A retired mutant is a guard whose only
-remaining catch is a later bypass of the gate — not a rule that went unchecked. Neither of
-`render_plan`'s duplicate arms — the per-token one (`src/kernel/fold.rs:346-349`) and the per-anchor
-one (`src/kernel/fold.rs:357-364`) — has a mutant of its own, for the same reason: no test can reach
-either with a state the gate admits, so the omission is stated here rather than left to look like an
+driving the kernel directly, since the durable host stages a clone and cannot show it). The
+duplicate-position rule lives at the gate as well as in the renderer: a state that would trip
+`render_plan`'s duplicate-position check is already refused by `Kernel::from_state`, by the
+recorders' gate and by `Kernel::accept`, and the rule stays pinned by `S46` and by
+`recovery_refuses_two_blocks_that_claim_one_position`. The old anchor mutants `M36` and `S47`
+are retired: there is no anchor rule to disable, because provenance order is not a render
+position and two blocks may share a provenance anchor and still render (`docs/kernel-v2-contract.md`
+D12; `docs/verification.md`). `render_plan` in `src/kernel/fold.rs` has only the
+duplicate-position check; provenance/anchor order is explicitly not checked there. That
+renderer check has no mutant of its own, for the same reason: no test can reach it with a
+state the gate admits, so the omission is stated here rather than left to look like an
 oversight.
 
 What a kill does *not* prove: that the test failed for the reason the guard exists. Two mutants
@@ -554,9 +557,9 @@ Caching each block's source set and walking it once gives, for projection, 35 al
 64, 117 at 256 and 447 at 1024; the per-message walk gives 867, 11,637 and 178,623, roughly 174 per
 message at the widest point. Rendering has the same shape and its own numbers: 101 at width 64, 331
 at 256, 1,251 at 1024, against 920, 11,806 and 179,253 when the walk is rebuilt per message. `Kernel::projection` and
-`Kernel::render` share nothing but the question, so each needed its own cache and each has its own
-test; the first round of this repair covered only `projection`, and the review found rendering still
-quadratic. The bounds are deliberately loose (`wide < 6 × narrow` and `count < 32 × width`) so they
+`Kernel::render` share nothing but the question, so each has its own cache and its own test:
+rebuilding a block's source set per message is quadratic in `projection` and in rendering alike.
+The bounds are deliberately loose (`wide < 6 × narrow` and `count < 32 × width`) so they
 pin the shape of the algorithm, not the allocator's exact behaviour. `S48` re-introduces the
 per-message walk in the validation pass, `S51` in the renderer, and both are killed.
 
