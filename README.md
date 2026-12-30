@@ -210,8 +210,11 @@ The full list, with the reasons, is in [docs/api.md](docs/api.md#explicit-limits
 No TypeScript source is translated or copied. `acp-kernel` is MIT-licensed with an
 additional attribution term requiring visible attribution, with a link to
 [billion-context](https://github.com/ranxianglei/billion-context), on product surfaces —
-this Credits section is that attribution for `folder`; see [NOTICE](NOTICE) and check that
-licence if you build on both.
+this Credits section is that attribution for `folder`. `folder`'s [NOTICE](NOTICE) carries
+only `Copyright 2026 Daniel Lindqvist`; for the MIT License and Additional Term text, see
+upstream [billion-context](https://github.com/ranxianglei/billion-context) (or
+`folder-oc2/NOTICE` in the OpenCode 2 client repository) and check that licence if you
+build on both.
 
 ## Contributing and licence
 

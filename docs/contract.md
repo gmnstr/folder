@@ -24,7 +24,7 @@ its factual completeness or semantic fidelity.
 - **Accounted-for projection, not exclusive coverage:** covered messages may
   remain visible (for example, pinned opening content), and an omitted message
   need not be covered. Every history item still needs an explicit disposition
-  (§2, invariant C2).
+  (§3, invariant C2).
 
 ## 2. Domain and authority
 

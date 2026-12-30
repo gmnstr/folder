@@ -16,9 +16,9 @@ The slice kernel can fold a span, account for it, and render it. It cannot:
 |---|---|
 | restore anything | no `Op` other than the two fold forms |
 | fold a summary | `check_overlap` reads direct covers only (`check_overlap` in `src/kernel/fold.rs`), and a range cannot name a block (`RangePoint` absent) |
-| keep an earlier block across a later commit | `accept` replaces `accounting` wholesale (`src/kernel.rs:696`); a host must restate every disposition and a restated `retain` silently drops the earlier block's covers |
+| keep an earlier block across a later commit | `accept` replaces `accounting` wholesale (`Kernel::accept` in `src/kernel.rs`); a host must restate every disposition and a restated `retain` silently drops the earlier block's covers |
 | bind a proposal to what the model saw | `issue_view` in `src/kernel.rs` presents history messages only; summaries have no reference |
-| retire a block | blocks are immutable and permanent (`src/kernel.rs:93-100`) |
+| retire a block | blocks are immutable and permanent (`Block` / `BlockStatus` in `src/kernel.rs`) |
 | identity-fence a recovery | no store/incarnation in code; `docs/recovery-contract-spec.md` is normative but unimplemented |
 | decide *when* to fold | `tier` is carried, never chosen |
 
@@ -33,7 +33,7 @@ is kept as the problem statement, not as a statement about the current tree.
 slots, each a `RenderSlot::Message` (a `MsgRef`-carrying message slot) or a
 `RenderSlot::Summary` (a `BlockRef`-carrying summary slot with the covered ids and
 its anchor). Slot labels are presentation (`m00001`), never identity: the same
-rule the kernel already applies to history views (`src/kernel.rs:64-73`).
+rule the kernel already applies to history views (`View::slot_label` / `View::msg_ref` in `src/kernel.rs`).
 
 Why: the model reasons about what it was shown. Today the only addressable thing
 is a history message, so a summary "the model saw" cannot be named, and a range
@@ -41,7 +41,7 @@ that starts after a summary silently means something different than the model
 intended. A numeric alternative — span arithmetic over `mNNNNN` numbers — is
 rejected: numbers are per-projection, so arithmetic on them is exactly the
 stale-reference class the epoch/view model exists to prevent
-(`src/kernel.rs:64-86`).
+(`View::slot_label` / `View::ref_for` in `src/kernel.rs`).
 
 Consequence: range endpoints become `RangePoint::Msg(MsgRef) |
 RangePoint::Block(BlockRef)`, and every block-scoped op carries a `BlockRef`.
@@ -49,7 +49,7 @@ RangePoint::Block(BlockRef)`, and every block-scoped op carries a `BlockRef`.
 ### D2 — Block identity is allocated once and survives every transition
 
 A block is `(epoch, BlockId)`. `BlockId` is allocated at acceptance from
-`next_block` and never reused (`src/kernel.rs:676-688`). A block has a status and
+`next_block` and never reused (`Kernel::allocate` in `src/kernel.rs`). A block has a status and
 a restoration flag:
 
 ```
@@ -124,7 +124,7 @@ stands where. Two new rules make sequential commits compositional:
    rewrite, and it is how a block is deliberately dropped from the projection.
 
 Invariants (checked at acceptance *and* at load, like every other projection
-predicate, `src/kernel.rs:417-435`):
+predicate, `State::check_accounting_state` in `src/kernel.rs`):
 
 * one message has at most one cover (structural: one map entry);
 * a retired block has none, and an active block may have none — a coverless
@@ -223,7 +223,7 @@ times a summary was replaced, not to certify any of them.
 
 `mNNNNN` and the render view's slot order are display. A `MsgRef`/`BlockRef`
 carries epoch, view, identity, order token and content (and store/incarnation);
-a string never resolves (`src/kernel.rs:64-73`, kept).
+a string never resolves (`View::slot_label` / `View::msg_ref` in `src/kernel.rs`, kept).
 
 ### D11 — A decomposition is caller-directed, atomic, and redistributes the intersection
 
@@ -512,8 +512,10 @@ files and is the durable authority (`docs/durable-store.md` §1).
    commit, an optional atomically replaced rollback floor, and checkpoint
    replacement (`Journal::compact`, `docs/durable-store.md` §4.1). It does not
    provide authentication (CRC-32 is integrity), automatic or scheduled
-   compaction, segment rotation, a cross-process lock or any proof about device
-   flush behaviour or torn sectors; it assumes one writer and one filesystem.
+   compaction, segment rotation, distributed/multi-host locking, or any proof about
+   device flush behaviour or torn sectors; `src/store/file.rs` takes an advisory
+   `flock` on `<journal>.lock` (`StoreError::WriterBusy`) to exclude a second local
+   writer, assuming one host/mount and one writer.
    Ordering claims that rest on call order rather than measurement are listed in
    `docs/durable-store.md` §6.3.
 2. **One-shot nested folds** are two commits (D5 residual).
@@ -540,7 +542,8 @@ files and is the durable authority (`docs/durable-store.md` §1).
    `RecoverError::PayloadMismatch`): a payload followed by a non-commit record
    can report `expected == found` when
    the declared revision matches what the position should hold. Fail-closed
-   behaviour is unaffected; the message stays until the byte codec lands.
+   behaviour is unaffected; `src/store/codec.rs` has landed, and this coarse
+   diagnostic remains unchanged as a low-priority cleanup item.
 10. **The lifetime ledger grows with every recovery.** `State.spent` records every
     incarnation the store has written under, because "never reuse" is only
     provable against a record. Nothing prunes it: a store that restarts a million
