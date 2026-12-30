@@ -14,7 +14,7 @@ here**. The boundary between those three is the point of the document.
 
 | Layer | Type | Role |
 | --- | --- | --- |
-| in-memory model | `journal::Host` + `journal::Log` | reference semantics; crash injection by truncation/tearing; used by the existing 232-test suite |
+| in-memory model | `journal::Host` + `journal::Log` | reference semantics; crash injection by truncation/tearing; used by the existing test suites |
 | file-backed store | `store::DurableHost` + `store::Journal` | same commit protocol over a real file; the durable authority |
 | codec | `store::codec` | deterministic, versioned `State` encoding |
 | framing | `store::frame` | preamble, record frames, checksum, tail/prefix damage classification |
@@ -31,6 +31,14 @@ equal `State`s at every step (`durable_host_matches_the_in_memory_host_commit_fo
 
 All integers little-endian and fixed width. No varints, no compression, no platform-dependent
 layout.
+
+The magic tags `ACPTXNLG` (journal preamble, §2.1), `ACPF` (record frame, §2.2) and
+`ACPTXNFL` (rollback-floor record, §2.3) — `PREAMBLE_MAGIC`, `FRAME_MAGIC` and
+`FLOOR_MAGIC` in `src/store/frame.rs` — are **frozen wire-format compatibility
+tags**. They are retained byte-for-byte so journals and floors written by earlier
+builds keep decoding on this one; they are historical format identifiers, not
+active product names. Renaming any of them would be a breaking format change,
+not a rename.
 
 ### 2.1 Journal preamble (36 bytes)
 
@@ -359,7 +367,11 @@ exists, and the operator decides whether the preamble-only file is discarded or 
 ## 6. Evidence: what is established where
 
 The test suite separates three evidence classes. Do not read a claim out of one class as if it came
-from another.
+from another. Test and mutant counts are deliberately not stated in this document, because they
+change with the suite: run `cargo test` for the suites named below, `./verify.sh` for the full
+verification entry point, and `./mutants.sh` for §§6.4–6.5. The Lean 4 formal model covers abstract
+block/frontier/reconciliation transitions; it does not cover `prepare`, views, epochs, or the
+disk store described here, so no claim in this document rests on it.
 
 ### 6.1 Established on a real filesystem (bytes written, truncated, re-read)
 
@@ -415,7 +427,7 @@ separate file descriptors (and, for the abort tests, separate processes), and th
 by truncating or rewriting real bytes. It does **not** mean the page cache was dropped or the machine
 lost power.
 
-Cost is not a claim in this section. The suite establishes behaviour; the figures below were produced by `examples/store_scale.rs` on this host against the same workload on both
+Cost is not a claim in this section. The suite establishes behaviour; the figures below were produced by `examples/store_scale.rs` in that run against the same workload on both
 builds — peak bytes held during recovery, recovery latency, checkpoint duration and shrink ratio, this
 build against the commit before it. In short: recovery peak fell from 699.91× the decoded state and
 5.56× the file at 250 commits to 5.54× the state and 0.04× the file on a byte-identical journal, and a
@@ -429,7 +441,7 @@ separates the multiple: `Journal::read_latest` alone peaks at 19,552,141 bytes (
 itself peaks at 27,976,878 bytes (7.90×). The exact-tip comparison added in round 4 reads the
 committed payload once, in 64 KiB pieces, and is measured at 109.2 ms against 101.4 ms without it
 at 250 commits, with the same peak. Those numbers are a
-property of that build on that machine and this workload, not guarantees of the format; the bound they
+property of that build and workload in that run, not guarantees of the format; the bound they
 illustrate is structural — a constant multiple of one decoded state, independent of file length.
 
 ### 6.2 Established only through injected (simulated) faults
@@ -452,8 +464,8 @@ simulations: the operating system still holds every byte the program wrote, so t
 ### 6.3 Argued from the code, not proven by execution
 
 These are guarantees that follow from the write and sync order, but this repository has no way to
-take the page cache away: no `dm-flakey`, no device removal, no privileged namespace (`unshare` is
-EPERM on the development host). They must not be cited as measured.
+take the page cache away: no `dm-flakey`, no device removal, no privileged namespace available
+to the test run (`unshare` returns `EPERM`). They must not be cited as measured.
 
 * **Structural exclusion across process death.** Exclusion is covered by recovery,
   compaction and truncation tests, but the real-process abort tests do not exercise
@@ -486,7 +498,7 @@ EPERM on the development host). They must not be cited as measured.
 ### 6.4 Established by removing a guard
 
 A test that passes proves only that the code agreed with it. `mutants.sh` therefore disables one
-guard at a time and requires the store suites to fail: 48 mutants (`S1`–`S45`, `S49`, `S50`, `S52`)
+guard at a time and requires the store suites to fail: the store mutants (`S1`–`S45`, `S49`, `S50`, `S52`)
 cover the codec's canonicality rules, the preamble and frame checks, the append protocol and its
 rollback, the recovery classification, the checkpoint replacement, the one-pass sink's pairing rules,
 the floor and the recovery-compatible validity gate both recorders share — provenance and, since the
@@ -494,9 +506,10 @@ first whole-artifact review, the projection invariants as well (`S45`). `S49` di
 sync a reopened journal still owes, `S50` lets the floor be decoded at whatever length the file has,
 and `S52` removes the durable recorder's *call* to the shared gate, which the gate's own body mutant
 `S43` cannot show: the gate can be intact while nobody asks it. The catching test for each is listed
-in `docs/verification.md`; all 48 are killed by `./mutants.sh`.
+in `docs/verification.md`; whether each is killed is decided by running `./mutants.sh`, not by a
+count stated here.
 
-Six kernel-side mutants belong to the same round: `S46` (two blocks may claim one order token),
+The kernel-side mutants in the same round are: `S46` (two blocks may claim one order token),
 `S47` (two blocks may stand at one anchor), `S48` (covered messages rebuild their block on every
 check, caught by `tests/projection_cost.rs`), `S51` (the renderer rebuilds a block on every message,
 caught by the two rendering bounds in the same file) and `S53` (loading a state skips the
@@ -531,7 +544,7 @@ Validating a covered message is a per-message check inside a per-block walk. Don
 the block's transitive sources once per covered message, so a single wide block makes the pass
 quadratic in its own width — the kind of defect a functional test cannot see, because every such
 test passes, only later. `tests/projection_cost.rs` measures allocations rather than time (a timing
-bound on a shared machine is a flake, and the property is structural): a counting global allocator
+bound is flaky under load, and the property is structural): a counting global allocator
 brackets `Kernel::projection()` and `Kernel::render()` on a kernel holding one range-folded block,
 and the tests assert a **growth ratio** between two widths, not an absolute count. The counter is
 per thread, because the harness runs these tests in parallel and a process-wide counter let one

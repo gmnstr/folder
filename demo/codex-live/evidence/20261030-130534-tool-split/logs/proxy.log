@@ -1,8 +1,0 @@
-proxy: listening on 127.0.0.1:18001 -> http://127.0.0.1:18002, rules=[{"at_conv_len":6,"first_n":5,"summary":"split the call from its output"}], on_error=passthrough
-proxy: request 1 fold=none policy=2 conversation=2->2 items, 506->506 chars, blocks=[], summaries=0, refs=0/0, reused=2 synthesised=0
-proxy: request 2 fold=none policy=2 conversation=4->4 items, 553->553 chars, blocks=[], summaries=0, refs=0/0, reused=4 synthesised=0
-proxy: request 3 fold={"first_n":5,"summary":"split the call from its output","at_conv_len":6} policy=2 conversation=6->6 items, 908->908 chars, blocks=[], summaries=0, refs=0/0, reused=6 synthesised=0
-proxy: request 3 FOLD REFUSED by kernel (fold_refused): prepare refused: Range { op: 0, err: BoundarySplitsGroup { at: MsgId(5), group: GroupId(1) } } — forwarding the CURRENT committed projection unchanged
-proxy: request 4 fold=none policy=2 conversation=8->8 items, 938->938 chars, blocks=[], summaries=0, refs=0/0, reused=8 synthesised=0
-proxy: request 5 fold=none policy=2 conversation=10->10 items, 1003->1003 chars, blocks=[], summaries=0, refs=0/0, reused=10 synthesised=0
-proxy: request 6 fold=none policy=2 conversation=12->12 items, 1054->1054 chars, blocks=[], summaries=0, refs=0/0, reused=12 synthesised=0

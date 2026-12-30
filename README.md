@@ -1,37 +1,56 @@
 # folder
 
-folder is a transactional context kernel. [folder-oc2](https://github.com/gmnstr/folder-oc2) is its working
-OpenCode 2 client. The design was battle-tested in the
-billion-context fork.
+`folder` is a transactional, crash-recoverable context kernel for LLM hosts: a `std`-only,
+zero-dependency Rust library (`folder-core`) that owns history epochs, bounded views, scoped
+capabilities, reversible block lifecycles, leading-zone summary rendering, and durable
+file-backed journaling. [folder-oc2](https://github.com/gmnstr/folder-oc2) is its working
+OpenCode 2 client. Provenance and attribution are in [Credits](#credits).
 
 ## What it is
 
-`folder-core` is a Rust library with no dependencies. It keeps an authoritative history and the
-views a model was shown. A host proposes that a run of messages be replaced by a summary;
-the kernel accepts only if every message in the run is still accounted for. Accepted
-changes go to a log that can be recovered. The kernel calls no model and no provider. The
-host writes the summaries and chooses when to fold.
+`folder-core` is a `std`-only Rust library with no dependencies (the `[dependencies]` table
+in `Cargo.toml` is empty). It keeps an authoritative history and the views a model was
+shown. A host proposes that a run of messages be replaced by a summary; the kernel accepts
+only if every message in the run is still accounted for. Accepted changes are committed
+transactionally to a journal that can be recovered after a crash. The kernel calls no model
+and no provider, and it never generates summaries. The host writes the summaries and chooses
+when to fold. The advisory modules — selection, rollups, discovery, retrieval, budgeting
+and settings — are pure: they propose, they do not accept.
 
 ## Status
 
-v0.1.0 is the first public release. It is a library only: there is no service, no wire
-protocol and no general ACP claim. The API may change before 1.0.
+**Experimental / pre-1.0, verification-first.** Core transactional semantics, file-backed
+persistence, and reversible lifecycles are implemented and tested; public API hardening,
+multi-writer store locking, and automatic journal checkpointing remain open.
+
+`v0.1.0` is a library only: there is no service and no wire protocol in this crate. The
+public API may change before 1.0.
 
 ## Core ideas
 
 - **Epochs.** A history belongs to an epoch. A rewrite opens a new epoch, and a reference
-  from an older epoch never binds again.
+  from an older epoch never binds again. Capabilities (`MsgRef` / `BlockRef`) are scoped
+  to `(store, incarnation, epoch)`: a reference minted elsewhere never binds here.
 - **Views.** A view is the ordered set of messages presented to a model, bound to the epoch
   and history revision it was cut from. References name messages in a view. Display
-  labels such as `m00001` are never references.
-- **Commits.** A proposal is prepared, which checks it and changes nothing, and then
-  accepted atomically. Acceptance re-derives the change from the history, so a host cannot
-  commit bytes the kernel did not produce.
-- **Blocks.** A fold replaces a declared range with one summary block. Each covered message
-  is retained, covered by a block, or omitted with a reason. Blocks can be restored,
-  refolded, unfolded, and rolled up one tier.
-- **Recall.** Original messages stay in the history. Reading a summary back (`retrieval`)
-  shows what it stands for without changing accepted state.
+  labels such as `m00001` are never references. The presentation lease is bounded:
+  at most `MAX_RETAINED_VIEWS = 8` views are retained, oldest first.
+- **Commits.** `prepare` is pure: it checks a proposal as a candidate and changes nothing.
+  `accept` then revalidates that exact candidate against the history and revisions it
+  claims and commits it atomically, at most once — so a host cannot commit bytes the
+  kernel did not produce.
+- **Blocks.** `Op::FoldRange` replaces a declared range with one summary block (rollup
+  folds child blocks the same way). Each covered message is retained, covered by a block,
+  or omitted with a reason. A block's lifecycle is reversible: `Op::Restore` (after the
+  host has exposed the full-depth material), `Op::Refold`, `Op::Unfold`, and
+  `Op::Decompose` (atomically replacing one block with caller-named parts, with an
+  optional `copy_of` source), plus structural `Op::Exclude` for a single message.
+- **Leading-zone rendering.** `Kernel::render` emits summaries in one leading,
+  append-ordered zone (ascending `BlockId` / commit order) ahead of all unfolded verbatim
+  messages — see the example below. A block's `at` is provenance metadata naming the
+  earliest message it currently covers, not its render position.
+- **Recall.** Original messages stay in the history. Reading a summary back
+  (`retrieval::block`) shows what it stands for without changing accepted state.
 
 ## Example
 
@@ -51,7 +70,7 @@ fn main() {
         history.append(format!("message {i}"));
     }
 
-    // 2. A host wraps the history, the kernel and an in-memory durable log.
+    // 2. A host wraps the history, the kernel and an in-memory journal (the in-memory reference host).
     let mut host = Host::bootstrap(history).expect("bootstrap");
 
     // 3. The view is the ordered set of messages the model was shown.
@@ -108,7 +127,7 @@ verbatim: message 5
 
 ## Using it
 
-folder is not on crates.io. Depend on the git tag:
+`folder` is not on crates.io. Depend on the git tag:
 
 ```toml
 [dependencies]
@@ -122,17 +141,20 @@ cargo test
 ```
 
 `cargo test` runs the unit tests, integration suites and doctests, with no network access,
-extra tool or environment variable. The full verification, including Lean and the
-container run, is in [docs/verification.md](docs/verification.md).
+extra tool or environment variable. Test counts quoted in prose elsewhere are not the
+gate — run the commands. The full verification, including Lean and the container run, is
+in [docs/verification.md](docs/verification.md).
 
 ## Formal model
 
-`docs/evidence/acp-formal-2026-11-03` holds a Lean 4 formalization of the kernel transitions,
-including acceptance, reconciliation and decomposition. Its recorded axiom audit allows
-only `propext` and `Quot.sound`. It does not cover `prepare`, reference fences, base views,
-epochs as recovery uses them, `check_recoverable`, or the presentation lease; tests check
-those. Its cost theorems bound work per decomposition, not time. It proves facts about the
-model, not about the Rust code.
+`docs/evidence/acp-formal-2026-11-03` holds a Lean 4 formalization of the abstract
+block/frontier/reconciliation transitions, including acceptance, reconciliation and
+decomposition. Its recorded axiom audit allows only `propext` and `Quot.sound`. It does
+not cover `prepare`, views, epochs (including epochs as recovery uses them), or the disk
+store, nor reference fences, base views, `check_recoverable`, or the presentation lease;
+tests check those. Its cost theorems bound work per decomposition, not time. It proves facts about the
+model, not about the Rust code. The Lean toolchain (`lake`) is not installed on every
+verification host; [docs/verification.md](docs/verification.md) records where it runs.
 
 ## Module map
 
@@ -142,38 +164,54 @@ model, not about the Rust code.
 | `kernel` | Views, references, prepare/accept/reconcile, accounting, render |
 | `identity` | Store and incarnation identity, recovery fencing |
 | `journal` | Typed log, recovery, and the `Host` commit boundary |
-| `store` | File-backed store: canonical codec, CRC frames, rollback floor |
+| `store` | File-backed store: canonical codec, CRC frames, rollback floor. Its on-disk magic tags (`ACPTXNLG`, `ACPF`, `ACPTXNFL`) are frozen wire/disk compatibility tags, not active product names; see [docs/durable-store.md](docs/durable-store.md) |
 | `policy`, `selection`, `economic` | Advisory choice of what to fold (pure) |
-| `budget`, `tiers`, `settings` | Token estimates, tier arithmetic, and host settings with no defaults |
-| `retrieval`, `discovery` | Read-only views of what a summary stands for and what is disclosed |
+| `budget`, `tiers`, `settings` | Token estimates (`CharsPerToken` at `div_ceil(4)`), tier arithmetic, and typed host settings. The kernel has no built-in policy defaults: a caller constructs the whole `Settings` value — there is no `Settings::default()` |
+| `retrieval`, `discovery` | Read-only views of what a summary stands for and what is disclosed. `Scope::Retired` discovery is deferred and refused (`Error::Unsupported`) |
 | `reestablish` | Re-establish a detached fold after the history has been appended to |
 
 Each module is described, with the tests that pin its rules, in [docs/api.md](docs/api.md).
 
 ## Limits
 
-- The kernel stores metadata and summaries that the host writes. It generates no summary
-  and counts no tokens for the model.
+- **No semantic summary verification.** Summaries are untrusted host/model-authored data;
+  the kernel checks structure and provenance only. It generates no summary, and token
+  estimates are advisory (`Estimator` / `CharsPerToken`) — they never decide acceptance.
 - A view is a binding to the messages presented, not a copy of the bytes the model saw.
-- Recovery writes nothing, and the host must supply a fresh incarnation on restart. View
-  ids do not survive a restart as capabilities.
-- The file store takes an advisory `flock` on a sidecar file. That covers one host and one
-  mount, and it does not stop a writer that opens the journal directly. There is no
-  authentication: CRC-32 detects damage, it does not stop a forged history.
-- Power-loss behaviour is argued from the write ordering, not measured. Failed writes are
-  tested with injected faults.
+- **Host-owned obligations.** Recovery writes nothing. The host must mint a fresh
+  incarnation on restart (view ids do not survive a restart as capabilities), advance the
+  external rollback floor only after a commit is durable, and expose `Depth::Full`
+  material before recording `Op::Restore`.
+- **Single-writer store, no authentication.** `folder` assumes one writer per journal.
+  The file store takes an advisory `flock` on a sidecar file: that covers one host and one
+  mount, and it does not stop a writer that opens the journal directly. CRC-32 and
+  structural equality detect corruption and drift, not a malicious writer — there is no
+  cryptographic authentication.
+- **Trusted-assembler surface.** `State`, `Host`, and `Log` expose public
+  fields/constructors for testing and assembly; fencing closes accidental reuse, not
+  deliberate forgery.
+- **Honest durability boundary.** Crash safety is established by real-filesystem
+  truncation/abort tests and injected write/sync faults, not hardware power-loss testing
+  (`dm-flakey` / power cuts).
 - Store identity is caller-supplied. `Kernel::new` and `Host::bootstrap` use fixed identities,
-  so two stores made that way can exchange references. Compaction is manual.
+  so two stores made that way can exchange references.
+- **Deferred.** `Scope::Retired` discovery (refused, above), multi-span selection in one
+  call, pinned-cover restatement, multi-writer store locking, and automatic store
+  compaction. Journal checkpointing is manual (`Journal::compact`).
 
 The full list, with the reasons, is in [docs/api.md](docs/api.md#explicit-limits).
 
 ## Credits
 
-folder was formerly named acp-rust. Its design comes from
+`folder` was formerly named `acp-rust`. Its design comes from
 [billion-context](https://github.com/ranxianglei/billion-context) and its kernel,
-[acp-kernel](https://github.com/ranxianglei/acp-kernel). The contract in `docs/contract.md` was derived from the behaviour of acp-kernel 0.0.170. No
-TypeScript source is translated or copied. acp-kernel is MIT-licensed with an extra
-attribution term; check that licence if you build on both.
+[acp-kernel](https://github.com/ranxianglei/acp-kernel). The contract in
+[docs/contract.md](docs/contract.md) was derived from the behaviour of `acp-kernel` 0.0.170.
+No TypeScript source is translated or copied. `acp-kernel` is MIT-licensed with an
+additional attribution term requiring visible attribution, with a link to
+[billion-context](https://github.com/ranxianglei/billion-context), on product surfaces —
+this Credits section is that attribution for `folder`; see [NOTICE](NOTICE) and check that
+licence if you build on both.
 
 ## Contributing and licence
 

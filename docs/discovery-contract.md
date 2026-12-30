@@ -86,7 +86,7 @@ taken from, in that store's own vocabulary. It has **no view field**, because a
 view is the thing that turns identity into authorisation.
 
 `MsgRef` and `BlockRef` are capabilities — "a capability over one message, bound
-to … one presented view" (`src/kernel.rs:79-91`). A message ref's authority comes
+to … one presented view" (`MsgRef` in `src/kernel.rs`). A message ref's authority comes
 from the view it names being recorded in accepted state. Discovery never issues a
 view (`issue_view`, `issue_filtered_view`, `issue_render_view` all take `&mut self`
 and write to `state.views` / `state.rendered`), so an `Address` assembled into a
@@ -132,7 +132,7 @@ kernel's own check order (store → lifetime → epoch → identity → disclosu
 | `Stale(StaleReason::Rewrite { expected, found })` | The history has a different epoch, so the witness's epoch no longer interprets. |
 | `Stale(StaleReason::Reordered { .. })` / `ContentChanged(..)` | The same identity now carries different order or different bytes. |
 | `Stale(StaleReason::SummaryReplaced { .. })` | A refold replaced the summary the hit quoted; the anchor did not move, so only the summary version exposes it. |
-| `Stale(StaleReason::MaterialChanged { .. })` | The block no longer stands at the same position or for the same text. "Position" is the slot the projection emits the summary at (`Rendered::Summary::at`, the first message the block currently covers) — so withdrawing that cover *does* move it: the block is still accepted, still `Shown`, and now stands one slot later, and a hit quoting the earlier slot is `Stale` rather than silently re-pointed. The block's provenance anchor (`first_seq`) is a different number and is not what a hit quotes. |
+| `Stale(StaleReason::MaterialChanged { .. })` | The block no longer carries the same `at` or the same text. `at` is provenance metadata — the order token of the earliest message the block currently covers (`Rendered::Summary::at`) — not the summary's render position: summaries render in one leading append-ordered zone ahead of verbatim messages, ordered by `BlockId`, not by `at`. Withdrawing that earliest cover therefore changes the quoted `at` (the earliest covered message moves later): the block is still accepted, still `Shown`, but a hit quoting the earlier `at` is `Stale` rather than silently re-pointed. The block's provenance anchor (`first_seq`, the earliest token its material reaches transitively) is a different number and is not what a hit quotes. |
 | `Invalidated(Invalidation::Retired { .. })` | The block is retired (unfolded, or consumed by a parent). Terminal. |
 | `Invalidated(Invalidation::Absent { .. })` | The identity is absent from the current history, or the block is absent from accepted state (`search` names that case `Error::Unknown { block }`). Absence is reported, never resolved to a neighbour: no implicit snapping or ancestor substitution (contract §5). |
 | `DisclosedDifferently(Disclosure)` | The material is intact but the projection now shows it differently: `Summarised(block)`, `Omitted(reason)`, `Shown`, or `Hidden` — a block whose coverage was withdrawn is accepted state but not current display, so nothing is disclosed behind it and `search` names that case `Error::NotDisclosed { block }`. This is not staleness — a message that became a summary is still the same message. |
@@ -168,10 +168,11 @@ is bound to".
 
 A precondition this contract relies on but does not enforce: the store's
 freshness fence is only as strong as the rollback floor the host persists. A
-store opened in fencing-only mode carries no rollback floor (`identity.rs:47-49`),
-so the freshness check that would reject a stale incarnation
-(`identity.rs:83-90`) is skipped there; and the floor is advanced by an explicit
-host call to `persist_floor` (`store/host.rs:180-187`), not automatically by
+store opened in fencing-only mode (`RecoveryPoint::fencing_only` in
+`src/identity.rs`) carries no rollback floor, so the freshness check in
+`identity::check` that would reject a stale incarnation is skipped there; and
+the floor is advanced by an explicit host call to `DurableHost::persist_floor`
+in `src/store/host.rs`, not automatically by
 `accept`, so a host that never calls it leaves `recovery_point` reporting the
 live commit revision rather than a durable floor. Discovery answers are bound to
 the `(kernel, history)` pair in hand; recovery fencing is the store layer's
@@ -184,14 +185,16 @@ A hit carries, without a second call:
 
 - **scope** (`Scope`) and **status** (`Current`, `Summarised`, `Source`);
 - **identity** (`Address`: store, lifetime, epoch, revisions, target token) — for a
-  block hit the anchor is the order token the **render plan itself emitted** for
-  that summary (`Rendered::Summary::at`: the first message the block currently
-  covers), not a second derivation and not the block's provenance order. So a hit
-  and `recheck` read the same number from the same place. `Rendered::Summary`
-  also carries `first_seq`, the smallest token in the block's transitive
-  provenance; that answers "what does this summary stand for" and is deliberately
-  a different question from "where does it stand", so it never becomes an
-  `Address` token. A hit therefore quotes the position the model saw, and no
+  block hit the anchor is `Rendered::Summary::at`: the order token of the
+  earliest message the block currently covers. `at` is provenance metadata,
+  not a render position — summaries render in one leading append-ordered zone
+  ahead of verbatim messages, ordered by `BlockId`, not by `at` — and not the
+  block's provenance order. So a hit and `recheck` read the same number from
+  the same place. `Rendered::Summary` also carries `first_seq`, the smallest
+  token in the block's transitive provenance; that answers "what does this
+  summary stand for" and is deliberately a different question from which
+  message the block currently covers first, so it never becomes an `Address`
+  token. A hit therefore quotes the `at` token above, and no
   lookup failure can be mistaken for a block that does not exist: a block the
   projection does not show is `Error::NotDisclosed { block }`, never
   `Error::Unknown`;
@@ -275,7 +278,7 @@ before any field is read out.
 
 | field | meaning |
 | --- | --- |
-| `address` | the same descriptive `Address` a hit carries, with `Target::Block { id, anchor, summary_version }` and no view field (§3). The anchor is the slot the projection emitted when the summary is shown; when it is not shown there is no emitted slot, so the block's provenance anchor (its first transitive source, the number `Kernel::block_ref` would report) stands in — a fallback token, not a position. There is no default token at all: a block with neither is `Error::Unanchored { block }`. |
+| `address` | the same descriptive `Address` a hit carries, with `Target::Block { id, anchor, summary_version }` and no view field (§3). When the summary is shown the anchor is `Rendered::Summary::at` (the earliest message the block currently covers — provenance metadata, not the summary's position in the leading zone); when it is not shown there is no such `at`, so the block's provenance anchor (its first transitive source, the number `Kernel::block_ref` would report) stands in — a fallback token, not a position. There is no default token at all: a block with neither is `Error::Unanchored { block }`. |
 | `disclosure` | `Shown` when the render plan emits a summary slot for this block, `Hidden` when it does not. A block is never `Omitted`: omission is about messages (§2 D4). |
 | `tier` | the block's tier rung (`Block::tier`). |
 | `covers` | every message the block transitively stands for — the same set `Provenance::covers` reports, from `Kernel::transitive_sources`. |

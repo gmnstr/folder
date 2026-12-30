@@ -1,42 +1,38 @@
 # folder recovery contract — identity, rollback sequence, and the host/kernel boundary
 
-**Status:** specification, 2026-10-30. Nothing here is implemented. PR #1
-(`feat/store-identity-and-incarnation-fencing`, head `c0d8507`) is unmodified by this
-document.
-**Reviews:** the recovery/identity portion of `docs/contract.md` (C1–C6) as built by
-that PR.
+**Status:** implemented in `src/identity.rs` (`RecoveryPoint`, `check`, `recover`,
+and `recover_state`; adoption via the private `adopt`). Originally specified
+2026-10-30.
+**Reviews:** the recovery/identity portion of `docs/contract.md` (C1–C6).
 **Authority:** this document is normative for recovery identity and rollback state.
 `docs/store-identity-and-view-fencing.md` is retained as the historical record of the
 counter variant that preceded it — implementable evidence of what was built and what
 failed, not a specification. Where the two disagree, this document governs and the
 older one is the artifact being corrected.
 **Counterexample preserved:** the self-consistent-restore revival, measured by a
-dispatcher-side probe (not committed) and pinned on PR #1 by
-`tests/conformance.rs::a_stale_recovery_point_voids_the_fence_instead_of_detecting_the_rollback`.
-**Code references are pinned to PR #1 head `c0d8507`.** `main` at `0f2d0d1` has no
-`check_scope`, no `RecoveryPoint`, and no renamed rollback test, so every `file:line`
-below is a pointer into that branch, not into `main`.
+dispatcher-side probe (not committed).
 
 ---
 
 ## 1. Finding — one field is doing two jobs
 
-The branch carries a single value, `Incarnation(u64)`, and uses it for both of these:
+The former counter variant carried a single value, `Incarnation(u64)`, and used it
+for both of these:
 
 | use | code | algebraic requirement |
 |---|---|---|
-| discriminate capabilities minted in different lives | `check_scope` compares `r.incarnation != state.incarnation` → `StaleIncarnation` (`src/kernel.rs:625-637`) | **uniqueness** — no order, no memory |
-| detect that a log is older than what this store already published | `state.incarnation < point.incarnation_floor` → `IncarnationRegressed` (`src/journal.rs:255-266`) | **monotonicity over a durable floor** — order, and memory that survives the restore |
+| discriminate capabilities minted in different lives | `check_scope` compares `r.incarnation != state.incarnation` → `StaleIncarnation` | **uniqueness** — no order, no memory |
+| detect that a log is older than what this store already published | `state.incarnation < point.incarnation_floor` → `IncarnationRegressed` | **monotonicity over a durable floor** — order, and memory that survives the restore |
 
-One `u64` cannot be both. Concretely, the branch pays three prices, each observed in
-this round:
+One `u64` cannot be both. Concretely, the counter variant pays three prices, each
+observed:
 
 1. **Derived identity repeats.** `Kernel::fence` computes
-   `incarnation = max(recovered, floor).next()` (`src/kernel.rs:446-449`). Uniqueness
+   `incarnation = max(recovered, floor).next()`. Uniqueness
    is then inherited from the log's memory of the last value — which is exactly what
    a restore destroys. Restore the log and the point together and the next recovery
    reopens the same number; the abandoned capability revives once the restored view
-   counter reaches its id. Pinned by the test named above.
+   counter reaches its id.
 2. **The fence needs a durable write before any capability is published.** Because
    identity is derived, an unrecorded bump does not survive, so the second restart
    repeats the identity — the residual documented as "an unrecorded fence does not
@@ -44,7 +40,7 @@ this round:
    uniqueness true.
 3. **A host cannot inject a random identity.** `RecoveryPoint.incarnation_floor` is
    a *lower bound on what the log must already hold*, not an identity to adopt.
-   Measured against this tree:
+   Measured on the counter variant:
 
    ```
    Err(IncarnationRegressed { durable: Incarnation(1), floor: Incarnation(6840143423593250818) })
@@ -87,7 +83,7 @@ identity would never repeat either. That reasoning fails on two counts:
   that same log therefore open the same sequence value, and if identity were derived
   from the counter, the identity repeats — G1 fails while G2 is working correctly.
 - **G2 says nothing about recovery within one log.** Choosing a fresh incarnation each
-  time is a separate act. The counter variant in PR #1 had to add `persist_fence` — an
+  time is a separate act. The counter variant had to add `persist_fence` — an
   extra durable write whose only job was to make the number change — precisely because
   ordering did not supply uniqueness.
 
@@ -171,7 +167,7 @@ Normative rules on this surface:
   reuse a kernel can observe; the rest is the host's entropy obligation (§6).
 - **A3** The identity check MUST precede every other reference check except
   `ForeignStore`, and MUST report a distinct error. Order stays: store → incarnation →
-  epoch → view → content/order (`src/kernel.rs:642-646` today).
+  epoch → view → content/order.
 - **A4** `RollbackSeq` MUST NOT appear in a capability, a view, or any accepted
   projection keyed by capability. It is store state, not identity.
 - **A5** Recovery MUST NOT write. A refusal (`ForeignStore`, `RollbackDetected`,
@@ -249,14 +245,14 @@ exact counterexample of §10. This is the property the counter variant cannot ha
 
 A host may want a restart treated as continuous: the operator's session continues and
 a client's references keep working. The way to get that is **not** to re-present the
-old identity — that is what A8 forbids and what I1 rules out, and an earlier draft of
+old identity — that is what A8 forbids and what R1 rules out, and an earlier draft of
 this section contradicted both by offering it as an opt-in "continuity mode". Reusing
 an identity to preserve continuity would also hand back exactly the revival
 counterexample of §10, with the host's blessing and no diagnosis.
 
 Continuity is instead a **remapping** performed by the host:
 
-1. recovery mints a fresh identity and opens the store under it (I1, A2);
+1. recovery mints a fresh identity and opens the store under it (R1, A2);
 2. the host re-issues the views it needs and receives new capabilities;
 3. the host translates its own stable handles — session ids, message ids, its
    persisted handle table — onto the new capabilities.
@@ -315,19 +311,19 @@ source.
 
 | id | invariant | prevents |
 |---|---|---|
-| I1 | Two recoveries of one store never share an incarnation (E1–E3, A2, A8). | revival of an abandoned capability |
-| I2 | Within one hosted kernel, the incarnation never changes; no operation rewrites it. | a capability changing meaning mid-life |
-| I3 | A pre-recovery reference fails `StaleIncarnation`, before epoch/view/content are even examined. | ambiguous diagnosis, stale acceptance |
-| I4 | A reference from another store fails `ForeignStore`, checked first. | cross-store aliasing |
-| I5 | `recover` with `rollback_floor: Some(f)` where `recovered.rollback_seq < f` fails `RollbackDetected`. | silent adoption of a stale log |
-| I6 | The floor never exceeds the newest durable `rollback_seq` (host ordering, C1). | false rollback refusals |
-| I7 | A refusal leaves the log and floor untouched and adopts nothing (A5). | half-adopted recovery |
-| I8 | Adopting a new identity never resurrects a capability from an earlier one, including after a self-consistent restore. | the §10 counterexample |
-| I9 | `rollback_floor: None` yields G1 and never G2, with no other behavioural difference (A6). | coupling the axes |
-| I10 | Recovered durable views from an older incarnation remain *loadable* and their refs *fail*. A payload written before the presentation lease existed may hold more views than the kernel now keeps: recovery still loads it and trims the set to the newest `kernel::MAX_RETAINED_VIEWS`, so the store stays readable and only the presentations beyond the lease are gone (their refs fail as any evicted view's do). | bricking a legitimate store |
-| I11 | Identity reuse of the recovered value fails `IdentityReuse` (A2). | silent collision from a stuck source |
-| I12 | A torn tail is discarded and never advances the floor (C5). | detecting a rollback that did not happen |
-| I13 | No API accepts an identity from a previous recovery; continuity is host remapping (§6.3), not adoption (A8). | a mode switch that re-creates the §10 revival |
+| R1 | Two recoveries of one store never share an incarnation (E1–E3, A2, A8). | revival of an abandoned capability |
+| R2 | Within one hosted kernel, the incarnation never changes; no operation rewrites it. | a capability changing meaning mid-life |
+| R3 | A pre-recovery reference fails `StaleIncarnation`, before epoch/view/content are even examined. | ambiguous diagnosis, stale acceptance |
+| R4 | A reference from another store fails `ForeignStore`, checked first. | cross-store aliasing |
+| R5 | `recover` with `rollback_floor: Some(f)` where `recovered.rollback_seq < f` fails `RollbackDetected`. | silent adoption of a stale log |
+| R6 | The floor never exceeds the newest durable `rollback_seq` (host ordering, C1). | false rollback refusals |
+| R7 | A refusal leaves the log and floor untouched and adopts nothing (A5). | half-adopted recovery |
+| R8 | Adopting a new identity never resurrects a capability from an earlier one, including after a self-consistent restore. | the §10 counterexample |
+| R9 | `rollback_floor: None` yields G1 and never G2, with no other behavioural difference (A6). | coupling the axes |
+| R10 | Recovered durable views from an older incarnation remain *loadable* and their refs *fail*. A payload written before the presentation lease existed may hold more views than the kernel now keeps: recovery still loads it and trims the set to the newest `kernel::MAX_RETAINED_VIEWS`, so the store stays readable and only the presentations beyond the lease are gone (their refs fail as any evicted view's do). | bricking a legitimate store |
+| R11 | Identity reuse of the recovered value fails `IdentityReuse` (A2). | silent collision from a stuck source |
+| R12 | A torn tail is discarded and never advances the floor (C5). | detecting a rollback that did not happen |
+| R13 | No API accepts an identity from a previous recovery; continuity is host remapping (§6.3), not adoption (A8). | a mode switch that re-creates the §10 revival |
 
 ---
 
@@ -355,7 +351,7 @@ identity mechanism is used.
 
 ## 10. Counterexample, preserved
 
-The sequence, exactly as measured on PR #1 head (counter variant, `persist_fence`
+The sequence, exactly as measured on the counter variant (`persist_fence`
 called, so the "unrecorded fence" residual does not apply):
 
 1. `bootstrap(StoreId(1))`, one accepted fold → log `L1` (incarnation 1), point `floor 1`.
@@ -381,15 +377,14 @@ Under this specification the same sequence ends at step 5 with a **fresh identit
 - G2 is absent (`rollback_floor: None`) or misses detection (the floor was restored),
   which is the *declared* limit, not a surprise.
 
-The counter-variant test stays in the suite: it is the regression that catches anyone
-reintroducing derivation, and it is the only executable record of the difference
-between the two axes.
+The counter-variant sequence above remains the regression rationale: it catches anyone
+reintroducing derivation, and it records the difference between the two axes.
 
 ---
 
 ## 11. Migration from the prototype
 
-| today | specification |
+| counter variant (prototype) | specification |
 |---|---|
 | `RecoveryPoint.incarnation_floor: Incarnation` | `RecoveryPoint.rollback_floor: Option<RollbackSeq>` |
 | `Kernel::fence` derives `max(recovered, floor).next()` | deleted; `recover` takes the identity |
@@ -399,8 +394,9 @@ between the two axes.
 | session continuity via a recorded identity | host remapping onto freshly issued capabilities (§6.3) |
 | tests pinning counter derivation | keep as counter-variant regression, plus new random-identity cases |
 
-Estimated size: ~120–200 library lines and ~200–300 test lines on top of the current
-prototype, no new dependency (the host supplies entropy; the crate stays deterministic).
+Estimated at specification time: ~120–200 library lines and ~200–300 test lines on
+top of the prototype, no new dependency (the host supplies entropy; the crate stays
+deterministic).
 
 ---
 

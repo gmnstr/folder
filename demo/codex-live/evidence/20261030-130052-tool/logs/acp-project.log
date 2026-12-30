@@ -1,6 +1,0 @@
-turn 1: input=2 items/494 chars appended=2 history=2 items/494 chars projection=2 items/494 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0
-turn 2: input=4 items/541 chars appended=2 history=4 items/541 chars projection=4 items/541 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0
-turn 3: input=6 items/896 chars appended=2 history=6 items/896 chars projection=6 items/896 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0
-turn 4: input=8 items/926 chars appended=2 history=8 items/926 chars projection=8 items/926 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0
-turn 5: input=10 items/991 chars appended=2 history=10 items/991 chars projection=10 items/991 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0
-turn 6: input=12 items/1042 chars appended=2 history=12 items/1042 chars projection=12 items/1042 chars (summaries=0) blocks=[] refs=0/0 valid epoch=1 hist_rev=0 kernel_rev=0 commit_rev=0

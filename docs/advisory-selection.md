@@ -152,7 +152,8 @@ takes `&dyn Estimator` as a parameter rather than a policy field, because a poli
 data — cloneable, comparable, storable — while the size model is behaviour the host owns.
 `select` is that same call with `CharsPerToken`; there is one selection algorithm, not two. The
 estimator is advisory throughout: the kernel takes no cost, `ProposalDef` and `Op` carry no cost
-field, and no kernel path reads a token count (`docs/kernel-v2-contract.md:206-215`, D8).
+field, and no kernel path reads a token count (see `docs/kernel-v2-contract.md`, decision D8:
+"Budget, nudge and tier are policy, and the host states them").
 
 **The figure reported is gross, and the floor is a floor on gross.** `SelectedSpan::estimated_release`
 is the sum of `estimator.tokens` over the covered message contents and nothing else.
@@ -185,8 +186,8 @@ not exist yet. "At least `min_release` estimated tokens come out" is the whole c
 up independently, while `source_text` is the newline join of the same contents. For four
 nine-character messages the sum is 12 and the join measures 10 — the join is shorter because a
 separator is not content. The per-message sum is the number that means "what leaves the
-projection", so it is the one the floor compares and the one `tests/policy.rs` pins at
-`:138-145`.
+projection", so it is the one the floor compares and the one
+`tests/policy.rs::the_policy_proposes_the_gap_between_a_summary_and_the_recent_tail` pins.
 
 **The deficit saturates at zero.** `budget::headroom(view, limit, estimator)` is
 `limit.saturating_sub(view_tokens(view, estimator))`: usage at or above the limit is zero headroom,
@@ -310,8 +311,8 @@ restates no message at all.
 Children must be **adjacent in the history**, with no loose message between one child's stretch
 and the next. The kernel does not require that: a rollup over messages one–two and five–six
 commits, and the block it makes renders a span containing messages three and four while
-covering neither (`the_kernel_still_accepts_a_rollup_the_policy_would_refuse`, measured on CT
-104). A summary that stands for a stretch it does not own is exactly the shape this layer
+covering neither (`the_kernel_still_accepts_a_rollup_the_policy_would_refuse`). A summary
+that stands for a stretch it does not own is exactly the shape this layer
 exists to avoid, so the policy refuses to build one (`a_rollup_over_non_adjacent_blocks_is_refused`)
 and leaves such a plan to a caller who writes it by hand.
 

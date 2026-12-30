@@ -1,6 +1,0 @@
-mock: listening on 127.0.0.1:18002, records in /tmp/acp-live/evidence/20261030-130542-folds/mock-requests, tool turn = off
-mock: request 1 (/v1/responses) -> "ack one"
-mock: request 2 (/v1/responses) -> "ack two"
-mock: request 3 (/v1/responses) -> "ack three"
-mock: request 4 (/v1/responses) -> "ack four"
-mock: request 5 (/v1/responses) -> "ack five"
