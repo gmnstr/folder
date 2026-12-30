@@ -101,8 +101,8 @@ Output:
 
 ```text
 committed, durable at Some(CommitRev(1))
-verbatim: message 1
 summary of 3 messages: messages 2 to 4, summarised by the host
+verbatim: message 1
 verbatim: message 5
 ```
 
