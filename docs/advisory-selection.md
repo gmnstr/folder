@@ -2,7 +2,7 @@
 
 **Status:** Phase 3 slice, additive, still advisory. It changes no kernel rule and no
 contract file. `src/policy.rs` was untouched by this slice, and `next_fold` still means
-exactly what `docs/compression-slice.md` says it means. Inside the advisory layer this slice adds a
+exactly what the compression-slice note says it means. Inside the advisory layer this slice adds a
 policy field and a function — `SelectionPolicy::min_release` and `selection::select_with`
 — which adds to a type the layer owns and changes no kernel contract.
 

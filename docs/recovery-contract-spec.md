@@ -5,10 +5,10 @@ and `recover_state`; adoption via the private `adopt`). Originally specified
 2026-10-30.
 **Reviews:** the recovery/identity portion of `docs/contract.md` (C1–C6).
 **Authority:** this document is normative for recovery identity and rollback state.
-`docs/store-identity-and-view-fencing.md` is retained as the historical record of the
-counter variant that preceded it — implementable evidence of what was built and what
-failed, not a specification. Where the two disagree, this document governs and the
-older one is the artifact being corrected.
+The earlier fencing note recording the counter variant that preceded it is an internal
+historical record — evidence of what was built and what failed, not a public
+specification. Where the two disagree, this document governs and the older note is the
+artifact being corrected.
 **Counterexample preserved:** the self-consistent-restore revival, measured by a
 dispatcher-side probe (not committed).
 

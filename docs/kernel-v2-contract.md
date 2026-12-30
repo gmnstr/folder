@@ -586,8 +586,9 @@ files and is the durable authority (`docs/durable-store.md` §1).
     close this without writing during recovery, which the spec forbids and which
     would make recovery depend on a write. The obligation is the host's — mint a
     fresh identity per recovery (spec E1) — and §3's owner table now says so. A
-    host that derives identities from, say, the commit revision would violate K1
-    here while passing every other test.
+    host that derives identities from, say, the commit revision would violate K8
+    here (and R1 in `docs/recovery-contract-spec.md`) while passing every other
+    test.
 
 ## 6. As built (stage 2–3 record)
 
@@ -866,8 +867,7 @@ its copies and the epoch it was written in, and only its status changes.
   invalidated: `b_prime_survives_a_rewrite_that_invalidates_its_producer` builds a
   block whose own sources are untouched and whose producer is invalidated, and shows
   it stays live while both the producer and the rollup that consumed it become
-  tombstones — the R1 shape, stated from the semantics because the original review
-  findings are not in the tree.
+  tombstones.
 * **A copy reuses the summary of the block it copies.** A copy stands for that block
   and nothing else, so `Op::Decompose` with `copy_of` requires the part's summary to
   equal the copied block's summary; a different text is refused with

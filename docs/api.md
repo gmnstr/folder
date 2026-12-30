@@ -254,7 +254,7 @@ trusted-assembler surface unchanged).
 The first compression vertical slice is in: explicit-range folding with a
 caller-supplied summary, complete source accounting at acceptance, and a
 model-visible rendering, driven end to end from a Codex rollout transcript.
-Full rules, non-goals and gaps: [`docs/compression-slice.md`](compression-slice.md).
+Full fold rules and residual limitations: [`docs/kernel-v2-contract.md`](kernel-v2-contract.md).
 
 - `Op::FoldRange { range: FoldRange { start, end }, .. }` composes with the
   existing `Op::Fold`; `Fold` keeps its explicit source list and meaning.
@@ -263,10 +263,13 @@ Full rules, non-goals and gaps: [`docs/compression-slice.md`](compression-slice.
   (`RangeError`, surfaced as `Fault::Range`).
 - `accept` refuses a proposal that forgets, duplicates or invents a disposition
   (`Fault::Commit(CommitError)`) *before* mutating state.
-- `Kernel::render(&history)` returns the model-visible `Vec<Rendered>`: one
-  summary at its first covered position, retained messages verbatim, omitted
-  messages gone with their reason still on record, and messages appended after
-  the commit rendered verbatim.
+- `Kernel::render(&history)` returns the model-visible `Vec<Rendered>`: every
+  covered block's summary once, in the single leading summary zone (ascending
+  `BlockId` / commit order) ahead of the unfolded verbatim messages, retained
+  messages verbatim, omitted messages gone with their reason still on record,
+  and messages appended after the commit rendered verbatim. A summary's `at`
+  is its earliest-cover provenance marker, not its render position
+  ([`docs/kernel-v2-contract.md`](kernel-v2-contract.md) D12).
 - `Kernel::render` refuses a history from a later epoch
   (`ProjectionError::StaleEpoch`): a rewrite has to be reconciled first, and an
   invalidating rewrite withdraws the summary instead of printing it.
@@ -495,10 +498,10 @@ lifetime that is never derived from remembered state, and `RollbackSeq(u64)` is 
 optional external floor. `Host::bootstrap_with` / `Host::recover` /
 `Host::recovery_point` are the fenced surface; recovery checks store, then
 incarnation reuse (`IdentityReuse`), then the rollback floor, adopts durable state
-verbatim, and **writes nothing** to the log. Durable views survive the restart (recovery
-spec §8 I10): they stay loadable so a host can still read what the model was
-shown, but every reference inside them carries the dead incarnation and fails
-`WrongIncarnation`. `Host::recover` is the only fenced restart entry point — there
+verbatim, and **writes nothing** to the log. Durable views survive the restart
+([`docs/recovery-contract-spec.md`](recovery-contract-spec.md) §8, R10): they stay loadable
+so a host can still read what the model was shown, but every reference inside them
+carries the dead incarnation and fails `WrongIncarnation`. `Host::recover` is the only fenced restart entry point — there
 is no two-argument variant that keeps the old lifetime, because that hands the host
 back the capabilities the crash was supposed to kill. The *unfenced* constructors
 are still public and are the trusted-assembler surface recorded in
@@ -539,18 +542,18 @@ obligation, stated in `docs/kernel-v2-contract.md` §3 and pinned by
   accidental corruption; it is not a defence against a malicious writer.
 - **Store identity is carried, not derived.** Every message and block reference
   and every render view carries `store: StoreId` and `incarnation: Incarnation`,
-  and `Kernel::check_scope` refuses a foreign one with `RefError::WrongStore`
-  (`src/kernel.rs:817-821`). What remains open is *provenance of the identity
-  itself*: `Kernel::new` uses the fixed pair `StoreId(0)`/`Incarnation(0)`, and
+  and the scope check (`Kernel::check_scope` in `src/kernel.rs`) refuses a
+  foreign one with `RefError::WrongStore`. What remains open is *provenance of the
+  identity itself*: `Kernel::new` uses the fixed pair `StoreId(0)`/`Incarnation(0)`, and
   nothing derives a store id from the durable bytes, so two stores bootstrapped
   through the default issue equal references and validate each other's
   (`documented_boundary_cross_store_refs_collide_without_a_store_id`). Isolating
   stores, imports, backups or rollbacks therefore requires a caller-supplied
   identity on both sides — supported through `Kernel::with_identity` and
   `Host::bootstrap_with`, not enforced by the kernel. View fencing over a live
-  recovery lifetime is the other half of that gap; both are evaluated with
-  options, estimates and proposed contract wording in
-  [`docs/store-identity-and-view-fencing.md`](store-identity-and-view-fencing.md).
+  recovery lifetime is the other half of that gap; both remain open, under the
+  recovery identity rules in
+  [`docs/recovery-contract-spec.md`](recovery-contract-spec.md).
 - `Host::reconcile` records a rewrite transition durably. A reconciliation attempt
   before a rewrite is a *verdict*, not a durability failure: it returns
   `Reconciliation::Rejected(NotARewrite)` with `None` and writes no journal record
@@ -614,7 +617,7 @@ examples/store_scale.rs  file-backed store scale harness (measurement, not a gua
 tests/                 integration suites; each file names what it discriminates
 demo/codex-rollout-sample.jsonl  demo/summary.txt
 mutants.sh             mutation check (see verification.md)
-docs/contract.md  docs/compression-slice.md
+docs/contract.md
 docs/advisory-selection.md
 docs/kernel-v2-contract.md  docs/recovery-contract-spec.md
 ```
