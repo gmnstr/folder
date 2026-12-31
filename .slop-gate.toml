@@ -1,0 +1,44 @@
+version = 1
+
+# Policy: every rule is merge-blocking (`error`), and structural erosion is held
+# at 50% — no more than half of total function mass may sit in functions whose
+# cyclomatic complexity exceeds the cutoff.
+#
+# Thresholds other than `structural_erosion.erosion_limit` are slop-gate's own
+# defaults, kept deliberately: changing a number without measured evidence from
+# this repository would just be a different guess. Raising a limit needs a
+# calibration run, not a hunch.
+
+[rules.function_mass]
+severity = "error"
+
+[rules.near_clone]
+severity = "error"
+
+[rules.lint_suppression]
+severity = "error"
+
+[rules.unsafe_surface]
+severity = "error"
+
+[rules.dependency_surface]
+severity = "error"
+
+[rules.structural_erosion]
+severity = "error"
+erosion_limit = 0.50
+
+# Exact-location exceptions, reviewed one by one. A suppression names one file,
+# one line and one rule; it changes no threshold above, and the rule still fires
+# on every other dependency added anywhere in this repository.
+[[suppressions]]
+rule = "dependency-surface-growth"
+path = "demo/codex-live/project/Cargo.toml"
+line = 14
+reason = "folder-core is this workspace's own kernel crate, consumed as a path dependency (path = \"../../..\") so the demo drives the real kernel and not a copy. A demo of the kernel that did not depend on the kernel would demonstrate nothing."
+
+[[suppressions]]
+rule = "dependency-surface-growth"
+path = "demo/codex-live/project/Cargo.toml"
+line = 15
+reason = "serde_json is the NDJSON codec the folder-project service speaks over stdin/stdout (one JSON request line in, one JSON response line out). It resolves from the committed project/Cargo.lock (1.0.149), introduces no second JSON stack and no network, build or proc-macro surface beyond itoa/memchr already pinned there."

@@ -1,0 +1,135 @@
+name: Slop Gate
+
+# Deterministic, model-free structural gate from mrorigo/slop-gate:
+#   index the protected branch -> check every pull request against that baseline
+#   artifact -> upload SARIF so findings land in code scanning.
+#
+# Policy lives in .slop-gate.toml (all rules blocking, structural erosion capped
+# at 50%). The tool version is pinned: a baseline artifact is bound to its tool,
+# analyzer and policy, so bumping the tag invalidates cached artifacts by design.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+env:
+  SLOP_GATE_RELEASE: v0.7.2
+
+jobs:
+  index-main:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Slop Gate
+        id: slop-gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="slop-gate-x86_64-unknown-linux-gnu.tar.gz"
+          base_url="https://github.com/mrorigo/slop-gate/releases/download/${SLOP_GATE_RELEASE}"
+          mkdir -p "$RUNNER_TEMP/slop-gate/bin"
+          curl --fail --location --retry 3 "$base_url/$asset" --output "$RUNNER_TEMP/$asset"
+          curl --fail --location --retry 3 "$base_url/checksums.sha256" --output "$RUNNER_TEMP/checksums.sha256"
+          checksum="$(awk -v asset="$asset" '$2 == asset { print $1; exit }' "$RUNNER_TEMP/checksums.sha256")"
+          test -n "$checksum"
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/$asset" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/slop-gate/bin"
+          echo "$RUNNER_TEMP/slop-gate/bin" >> "$GITHUB_PATH"
+          # Print the resolved version first: when the pin drifts, the first line
+          # of diagnosis must not require an API call.
+          resolved="$("$RUNNER_TEMP/slop-gate/bin/slop-gate" --version)"
+          echo "$resolved"
+          version="${resolved#slop-gate }"
+          test "$version" != "$resolved"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: mkdir -p .slop-gate
+      - run: slop-gate index --ref HEAD --output .slop-gate/index.json
+      - uses: actions/cache/save@v4
+        with:
+          path: .slop-gate/index.json
+          key: slop-gate-index-${{ github.sha }}-${{ steps.slop-gate.outputs.version }}
+
+  check-pr:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Slop Gate
+        id: slop-gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="slop-gate-x86_64-unknown-linux-gnu.tar.gz"
+          base_url="https://github.com/mrorigo/slop-gate/releases/download/${SLOP_GATE_RELEASE}"
+          mkdir -p "$RUNNER_TEMP/slop-gate/bin"
+          curl --fail --location --retry 3 "$base_url/$asset" --output "$RUNNER_TEMP/$asset"
+          curl --fail --location --retry 3 "$base_url/checksums.sha256" --output "$RUNNER_TEMP/checksums.sha256"
+          checksum="$(awk -v asset="$asset" '$2 == asset { print $1; exit }' "$RUNNER_TEMP/checksums.sha256")"
+          test -n "$checksum"
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/$asset" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/slop-gate/bin"
+          echo "$RUNNER_TEMP/slop-gate/bin" >> "$GITHUB_PATH"
+          resolved="$("$RUNNER_TEMP/slop-gate/bin/slop-gate" --version)"
+          echo "$resolved"
+          version="${resolved#slop-gate }"
+          test "$version" != "$resolved"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Use the base policy
+        # The policy is an input the gate reads from the working tree, so a pull
+        # request could weaken the rules and pass its own weakened policy. Two
+        # steps guard that: this one refuses a pull request that touches the
+        # policy file, and the next one restores the base copy before checking,
+        # so the enforced rules never come from the change under review.
+        id: policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          base='${{ github.event.pull_request.base.sha }}'
+          if ! git cat-file -e "$base:.slop-gate.toml" 2>/dev/null; then
+            echo "::error::the base revision has no .slop-gate.toml, so there is no policy to enforce"
+            exit 1
+          fi
+          if ! git diff --quiet "$base" HEAD -- .slop-gate.toml; then
+            echo "::error::.slop-gate.toml is not part of a pull request; changing the gate needs its own reviewed change"
+            git diff "$base" HEAD -- .slop-gate.toml
+            exit 1
+          fi
+          git show "$base:.slop-gate.toml" | sha256sum
+          git show "$base:.slop-gate.toml" > .slop-gate.toml
+      - uses: actions/cache/restore@v4
+        id: restore-index
+        with:
+          path: .slop-gate/index.json
+          key: slop-gate-index-${{ github.event.pull_request.base.sha }}-${{ steps.slop-gate.outputs.version }}
+      - if: steps.restore-index.outputs.cache-hit != 'true'
+        run: mkdir -p .slop-gate && slop-gate index --ref ${{ github.event.pull_request.base.sha }} --output .slop-gate/index.json
+      - name: Check against the baseline
+        id: check
+        run: |
+          # Findings must still fail the job, but only after the SARIF report has
+          # been uploaded: a failing step would cancel the upload that makes the
+          # finding readable in the code-scanning view.
+          exit_code=0
+          slop-gate check --base ${{ github.event.pull_request.base.sha }} --head HEAD \
+            --index .slop-gate/index.json --format sarif > slop-gate.sarif || exit_code=$?
+          echo "exit=$exit_code" >> "$GITHUB_OUTPUT"
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: slop-gate.sarif
+      - run: exit ${{ steps.check.outputs.exit }}

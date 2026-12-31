@@ -1,0 +1,17 @@
+[package]
+name = "folder-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "A transactional context kernel for agent conversations."
+repository = "https://github.com/gmnstr/folder"
+
+[lib]
+name = "folder_core"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.test]
+debug-assertions = true

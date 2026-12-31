@@ -1,0 +1,15 @@
+[package]
+name = "folder-project"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "folder-project"
+path = "src/main.rs"
+
+[dependencies]
+# The kernel crate at the repository root. The demo consumes it as a path
+# dependency and never modifies it.
+folder-core = { path = "../../.." }
+serde_json = "1.0.149"
